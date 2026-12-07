@@ -36,6 +36,11 @@ without the sibling checkouts beside this one (CI checks out ganita alone; 1.3.1
 were not re-read and exits 0 once the record matches; with the siblings it also regenerates both files from the
 tags and compares them byte for byte. tests/crmath.tcyr and scripts/oracle/cr_verify.py, which need only MPFR,
 prove the values. Stdlib only.
+
+From 1.3.2 (roadmap G-14) a data file's untyped one-line scalar, `var NAME = 0x...;`, is written as `const`: none is
+written or address-taken, so nothing in the vendored code could tell, and no consumer can overwrite one. The tables
+stay `var`s (a const has no storage, and the kernels index the tables through their addresses), and so do code
+files' typed scalars (`var _GCR_CR_INVLN2_H: f64 = ...`): a const takes no type annotation.
 """
 import hashlib
 import os
@@ -118,7 +123,7 @@ OUT_FNS = os.path.join(ROOT, "src", "crmath.cyr")
 # The sha256 of each generated file as this script last wrote it. Rewritten by record() on every write; --check
 # verifies it before anything else, with or without the sibling repos.
 GENERATED_SHA256 = {
-    "src/crmath_data.cyr": "727a8534135a2a2065e8e52ac019ce3f129a3a7d18967bb43c241b64e463dc86",
+    "src/crmath_data.cyr": "3cbcdabc527db51c718e8cce0c6d449dd7c8b181c5e41a6d18fc4cb4316db1c1",
     "src/crmath.cyr": "33022d4b687c5acc802ecc8aa99d4b6766eb5dcfaa6e65e79653ab5a69cbc1c1",
 }
 
@@ -247,7 +252,8 @@ def generate():
         for ref in code_refs(item(src, prim, name)):
             stack.append((prim, ref))
 
-    data_parts, code_parts, nfn, nvar = [], [], {}, 0
+    data_parts, code_parts, nfn, nvar, ncon = [], [], {}, 0, 0
+    scalar_re = re.compile(r"^var (_GCR_\w+) = (0x[0-9A-Fa-f_]+;)", re.M)
     for repo in order:
         chunks_code, chunks_data = [], []
         for path, is_data, segs in src[repo]["files"]:
@@ -261,7 +267,11 @@ def generate():
                     while j >= 0 and segs[j][0] == "free":
                         pre.insert(0, segs[j][3])
                         j -= 1
-                    text = "".join(p + "\n" for p in pre) + seg[3]
+                    item_text = seg[3]
+                    if is_data and seg[1] == "var" and scalar_re.search(item_text):
+                        item_text = scalar_re.sub(r"const \1 = \2", item_text, count=1)   # G-14
+                        ncon += 1
+                    text = "".join(p + "\n" for p in pre) + item_text
                     (chunks_data if is_data else chunks_code).append(text)
                     if seg[1] == "fn":
                         nfn[repo] = nfn.get(repo, 0) + 1
@@ -287,9 +297,10 @@ def generate():
         f"# From {origin['kimiya']} src/mathx_data.cyr, generated there by kimiya's scripts/oracle/mathx_tables.py",
         "# from MPFR 4.2.2 (400-bit values) and exact rationals, with the bit-count properties its code relies on",
         f"# asserted; and {origin['ushma']} src/mathx_data.cyr's TANH_ONE (MPFR's last double whose tanh rounds",
-        f"# below 1). {nvar} tables and constants, renamed `_KM_` / `_US_` → `_GCR_`. Every value is a binary64 bit",
-        "# pattern. scripts/oracle/cr_verify.py re-derives EXP_OVF, EXP_UNF, EXPM1_OVF, EXPM1_M1 and TANH_ONE by",
-        "# bisection on MPFR and checks them against this file. kimiya and ushma are GPL-3.0-only, as ganita is.",
+        f"# below 1). {nvar - ncon} tables and {ncon} constants (`const`), renamed `_KM_` / `_US_` → `_GCR_`. Every value",
+        "# is a binary64 bit pattern. scripts/oracle/cr_verify.py re-derives EXP_OVF, EXP_UNF, EXPM1_OVF, EXPM1_M1",
+        "# and TANH_ONE by bisection on MPFR and checks them against this file. kimiya and ushma are GPL-3.0-only, as",
+        "# ganita is.",
         "", "",
     ]
     fns_head = [
@@ -330,7 +341,8 @@ def generate():
     for path, text in ((OUT_DATA, data_text), (OUT_FNS, fns_text)):
         for no, ln in enumerate(text.split("\n"), 1):
             assert len(ln) <= 120, f"{os.path.basename(path)}:{no} is {len(ln)} columns after renaming"
-    return data_text, fns_text, f"{total_fn} functions ({note}), {nvar} tables, {len(checked)} copies checked"
+    return data_text, fns_text, (f"{total_fn} functions ({note}), {nvar - ncon} tables and {ncon} constants, "
+                                 f"{len(checked)} copies checked")
 
 
 def wrap(text):

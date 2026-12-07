@@ -1,6 +1,6 @@
 # ganita test suite — canonical ganita_* API + back-compat alias parity.
-# Carries its own complete includes (`cyrius test` still prepends [deps].stdlib unless
-# [build] test_standalone = true; a --no-deps build proves the list),
+# Carries its own complete includes (cyrius.cyml sets [build] test_standalone = true from 1.3.2, so
+# `cyrius test` compiles it with this list alone, as a --no-deps build does),
 # mirroring how a consumer pulls lib/ganita.cyr + stdlib (+ stdlib math for
 # the f64 builtin polyfills the transcendental fns need).
 
@@ -6907,5 +6907,132 @@ LINALG_EPS = RV_EPS;
 assert_eq(RV_MS1 == 1 && RV_MD == 1 && RV_MR1 == 1, 1,
   "_linalg_inv_moved: the 2^-1000 corner's factor (sign 1, no swap) is moved, every column checks out: 1");
 assert_eq(RV_MS2 == 1 && RV_MD2 == 1 && RV_MR2 == 0, 1, "  ... the [[2^-500, 2^100], [0, 2^-500]] one's: 0");
+
+test_group("coverage: the private helpers reached only through callers, called directly (1.3.2)");
+# Roadmap G-4: through 1.3.1 these nine were exercised only through their callers. Each row is exact
+# (a power of two, an exact sum, an index), or the helper's own bits with the correctly rounded value
+# beside them. The pow core's pieces are fdlibm's e_pow.c split up (see _gn_pow_pos).
+var CV_OUT = alloc(16);
+_gn_pow_log2(0x4020000000000000, CV_OUT);
+assert_eq(load64(CV_OUT), 0x4008000000000000, "_gn_pow_log2(8): t1 = 3");
+assert_eq(load64(CV_OUT + 8), 0, "_gn_pow_log2(8): t2 = +0");
+_gn_pow_log2(0x4008000000000000, CV_OUT);
+assert_eq(f64_add(load64(CV_OUT), load64(CV_OUT + 8)), 0x3FF95C01A39FBD68, "_gn_pow_log2(3): t1 + t2 = RN(log2 3)");
+_gn_pow_log2(1, CV_OUT);
+assert_eq(f64_add(load64(CV_OUT), load64(CV_OUT + 8)), 0xC090C80000000000, "_gn_pow_log2(2^-1074) = -1074");
+assert_eq(_gn_pow_lpoly(0), 0x3FE3333333333303, "_gn_pow_lpoly(0) = L1");
+assert_eq(_gn_pow_lpoly(0x3FD0000000000000), 0x3FE77786EFA97303, "_gn_pow_lpoly(0.25): Horner in L1..L6");
+assert_eq(_gn_pow_ppoly(0), 0x3FC555555555553E, "_gn_pow_ppoly(0) = P1");
+assert_eq(_gn_pow_ppoly(0x3FD0000000000000), 0x3FC53EB65EF24EE6, "_gn_pow_ppoly(0.25): Horner in P1..P5");
+assert_eq(_gn_pow_exp2(0x4008000000000000, 0, 0x4008000000000000), 0x4020000000000000, "_gn_pow_exp2(3) = 8");
+# RN(sqrt 2) is 0x3FF6A09E667F3BCD: fdlibm's pow tail is within 1 ulp, and here it is one below.
+assert_eq(_gn_pow_exp2(0x3FE0000000000000, 0, 0x3FE0000000000000), 0x3FF6A09E667F3BCC, "_gn_pow_exp2(0.5)");
+assert_eq(_gn_pow_exp2(0xC090C80000000000, 0, 0xC090C80000000000), 1, "_gn_pow_exp2(-1074) = 2^-1074 (scalbn)");
+assert_eq(_gn_pow_pos(0x3FF0000000000000, 0x4415AF1D78B58C40), 0x3FF0000000000000, "_gn_pow_pos(1, 1e20) = 1");
+assert_eq(_gn_pow_pos(0x4000000000000000, 0x4024000000000000), 0x4090000000000000, "_gn_pow_pos(2, 10) = 1024");
+assert_eq(_gn_pow_pos(0x4010000000000000, 0x3FE0000000000000), 0x4000000000000000, "_gn_pow_pos(4, 0.5) = 2");
+assert_eq(_gn_pow_pos(0x4010000000000000, 0xBFE0000000000000), 0x3FE0000000000000, "_gn_pow_pos(4, -0.5) = 0.5");
+assert_eq(_gn_pow_pos(0x4000000000000000, 0xC090C80000000000), 1, "_gn_pow_pos(2, -1074) = 2^-1074");
+var CV_M = ganita_mat_new(2, 2);
+assert_eq(_linalg_mat_scale(CV_M), 0, "_linalg_mat_scale(zero matrix) = +0");
+ganita_mat_set(CV_M, 0, 0, t_d(1));
+ganita_mat_set(CV_M, 0, 1, f64_neg(t_d(3)));
+ganita_mat_set(CV_M, 1, 0, t_d(2));
+ganita_mat_set(CV_M, 1, 1, 0x3FE0000000000000);
+assert_eq(_linalg_mat_scale(CV_M), t_d(3), "_linalg_mat_scale([[1, -3], [2, 0.5]]) = 3, the largest |a_ij|");
+var CV_V = alloc(16);
+store64(CV_V, t_d(3));
+store64(CV_V + 8, t_d(4));
+assert_eq(_linalg_norm2(CV_V, 2), t_d(5), "_linalg_norm2(3, 4) = 5");
+store64(CV_V, 0x7E37E43C8800759C);
+store64(CV_V + 8, 0x7E37E43C8800759C);
+assert_eq(_linalg_norm2(CV_V, 2), 0x7E40E4D50F99B211, "_linalg_norm2(1e300, 1e300) = RN(1e300·√2), no overflow");
+store64(CV_V, 6072);
+store64(CV_V + 8, 8096);
+assert_eq(_linalg_norm2(CV_V, 2), 0x2788, "_linalg_norm2 of subnormals 6072·2^-1074, 8096·2^-1074 = 10120·2^-1074");
+store64(CV_V, 0);
+store64(CV_V + 8, 0x8000000000000000);
+assert_eq(_linalg_norm2(CV_V, 2), 0, "_linalg_norm2(0, -0) = +0");
+var CV_A = ganita_mat_new(4, 4);
+ganita_mat_set(CV_A, 0, 1, t_d(1));
+ganita_mat_set(CV_A, 0, 2, f64_neg(t_d(5)));
+ganita_mat_set(CV_A, 0, 3, t_d(3));
+ganita_mat_set(CV_A, 1, 2, t_d(2));
+ganita_mat_set(CV_A, 1, 3, f64_neg(t_d(2)));
+assert_eq(_linalg_row_max_col(CV_A, 4, 0), 2, "_linalg_row_max_col: row 0's largest |a_0j|, j > 0, is at 2");
+assert_eq(_linalg_row_max_col(CV_A, 4, 1), 2, "_linalg_row_max_col: a tie goes to the lowest j");
+assert_eq(_linalg_row_max_col(CV_A, 4, 2), 3, "_linalg_row_max_col: one candidate left");
+assert_eq(_linalg_row_max_col(CV_A, 4, 3), 4, "_linalg_row_max_col: the last row returns r + 1");
+assert_eq(_ganita_mat_new_raw(0, 3), 0, "_ganita_mat_new_raw(0, 3) = null");
+assert_eq(_ganita_mat_new_raw(3, 0 - 1), 0, "_ganita_mat_new_raw(3, -1) = null");
+assert_eq(_ganita_mat_new_raw(GANITA_MAT_MAX_ELEMS, 2), 0, "_ganita_mat_new_raw past the element cap = null");
+var CV_R = _ganita_mat_new_raw(2, 3);
+assert_eq(CV_R != 0 && ganita_mat_rows(CV_R) == 2 && ganita_mat_cols(CV_R) == 3, 1, "_ganita_mat_new_raw(2, 3): 2x3");
+
+test_group("the _cr tier and tanh_fast return a NaN argument quieted (1.3.2)");
+# Roadmap G-17. Through 1.3.1 every binary64 _cr function and ganita_f64_tanh_fast returned a signalling NaN as
+# it was (hypot_cr aside); the binary32 forms widen, which quiets, and are pinned here too. Exact bits: sign and
+# payload kept, bit 51 (bit 22 in binary32) set. The kernels' special-value rules stand: pow(+1, NaN) = 1.
+var QN_S = 0x7FF0000000000123;
+var QN_SQ = 0x7FF8000000000123;
+var QN_T = 0xFFF4000000000456;
+var QN_Q = 0x7FF8000000000AAA;
+var QN_ONE = 0x3FF0000000000000;
+var QN_S32 = 0x7F800123;
+var QN_ONE32 = 0x3F800000;
+assert_eq(t_fbits(ganita_f64_exp_cr(QN_S)), QN_SQ, "f64 exp_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_expm1_cr(QN_S)), QN_SQ, "f64 expm1_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_ln_cr(QN_S)), QN_SQ, "f64 ln_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_log1p_cr(QN_S)), QN_SQ, "f64 log1p_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_log2_cr(QN_S)), QN_SQ, "f64 log2_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_log10_cr(QN_S)), QN_SQ, "f64 log10_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_sin_cr(QN_S)), QN_SQ, "f64 sin_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_cos_cr(QN_S)), QN_SQ, "f64 cos_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_tan_cr(QN_S)), QN_SQ, "f64 tan_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_acos_cr(QN_S)), QN_SQ, "f64 acos_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_asin_cr(QN_S)), QN_SQ, "f64 asin_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_atan_cr(QN_S)), QN_SQ, "f64 atan_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_tanh_cr(QN_S)), QN_SQ, "f64 tanh_cr(sNaN) quieted, payload kept");
+assert_eq(t_fbits(ganita_f64_exp_cr(QN_T)), 0xFFFC000000000456, "f64 exp_cr(-sNaN): sign kept");
+assert_eq(t_fbits(ganita_f64_exp_cr(QN_Q)), QN_Q, "f64 exp_cr(qNaN) unchanged");
+var QN_SN = 0;
+var QN_CS = 0;
+QN_SN, QN_CS = ganita_f64_sincos_cr(QN_S);
+assert_eq(t_fbits(QN_SN) == QN_SQ && t_fbits(QN_CS) == QN_SQ, 1, "f64 sincos_cr(sNaN): both quieted");
+assert_eq(t_fbits(ganita_f64_atan2_cr(QN_S, QN_ONE)), QN_SQ, "f64 atan2_cr(sNaN, 1) quieted");
+assert_eq(t_fbits(ganita_f64_atan2_cr(QN_ONE, QN_S)), QN_SQ, "f64 atan2_cr(1, sNaN) quieted");
+assert_eq(t_fbits(ganita_f64_atan2_cr(QN_S, QN_T)), QN_SQ, "f64 atan2_cr(sNaN, -sNaN): y's, quieted");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_S, QN_ONE)), QN_SQ, "f64 pow_cr(sNaN, 1) quieted");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, QN_S)), QN_ONE, "f64 pow_cr(1, sNaN) = 1 (C99), unchanged");
+assert_eq(t_fbits(ganita_f64_hypot_cr(QN_S, QN_ONE)), QN_SQ, "f64 hypot_cr(sNaN, 1) quieted (1.3.1)");
+assert_eq(ganita_f64_tanh_fast(QN_S), QN_SQ, "f64 tanh_fast(sNaN) quieted");
+assert_eq(ganita_f64_tanh_fast(QN_Q), QN_Q, "f64 tanh_fast(qNaN) unchanged");
+assert_eq(t_fbits(ganita_f64_exp_cr(QN_ONE)), 0x4005BF0A8B145769, "f64 exp_cr(1) = RN(e): a finite result passes");
+assert_eq(t_fbits(_gcr_api_quiet(QN_T)), 0xFFFC000000000456, "_gcr_api_quiet(-sNaN): bit 51 set, sign, payload kept");
+assert_eq(t_fbits(_gcr_api_quiet(QN_Q)), QN_Q, "_gcr_api_quiet(qNaN) unchanged");
+assert_eq(t_fbits(_gcr_api_quiet(0x7FF0000000000000)), 0x7FF0000000000000, "_gcr_api_quiet(+inf) unchanged");
+assert_eq(t_fbits(_gcr_api_quiet(QN_ONE)), QN_ONE, "_gcr_api_quiet(1) unchanged");
+assert_eq(ganita_f32_exp_cr(QN_S32), 0x7FC00123, "f32 exp_cr(sNaN) quiet");
+assert_eq(ganita_f32_expm1_cr(QN_S32), 0x7FC00123, "f32 expm1_cr(sNaN) quiet");
+assert_eq(ganita_f32_ln_cr(QN_S32), 0x7FC00123, "f32 ln_cr(sNaN) quiet");
+assert_eq(ganita_f32_log1p_cr(QN_S32), 0x7FC00123, "f32 log1p_cr(sNaN) quiet");
+assert_eq(ganita_f32_log2_cr(QN_S32), 0x7FC00123, "f32 log2_cr(sNaN) quiet");
+assert_eq(ganita_f32_log10_cr(QN_S32), 0x7FC00123, "f32 log10_cr(sNaN) quiet");
+assert_eq(ganita_f32_sin_cr(QN_S32), 0x7FC00123, "f32 sin_cr(sNaN) quiet");
+assert_eq(ganita_f32_cos_cr(QN_S32), 0x7FC00123, "f32 cos_cr(sNaN) quiet");
+assert_eq(ganita_f32_tan_cr(QN_S32), 0x7FC00123, "f32 tan_cr(sNaN) quiet");
+assert_eq(ganita_f32_acos_cr(QN_S32), 0x7FC00123, "f32 acos_cr(sNaN) quiet");
+assert_eq(ganita_f32_asin_cr(QN_S32), 0x7FC00123, "f32 asin_cr(sNaN) quiet");
+assert_eq(ganita_f32_atan_cr(QN_S32), 0x7FC00123, "f32 atan_cr(sNaN) quiet");
+assert_eq(ganita_f32_tanh_cr(QN_S32), 0x7FC00123, "f32 tanh_cr(sNaN) quiet");
+var QN_S3 = 0;
+var QN_C3 = 0;
+QN_S3, QN_C3 = ganita_f32_sincos_cr(QN_S32);
+assert_eq(QN_S3 == 0x7FC00123 && QN_C3 == 0x7FC00123, 1, "f32 sincos_cr(sNaN): both quiet");
+assert_eq(ganita_f32_atan2_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 atan2_cr(sNaN, 1) quiet");
+assert_eq(ganita_f32_hypot_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 hypot_cr(sNaN, 1) quiet");
+assert_eq(ganita_f32_pow_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 pow_cr(sNaN, 1) quiet");
+assert_eq(ganita_f32_pow_cr(QN_ONE32, QN_S32), QN_ONE32, "f32 pow_cr(1, sNaN) = 1 (C99)");
+assert_eq(ganita_f32_tanh_fast(QN_S32), 0x7FC00123, "f32 tanh_fast(sNaN) quiet");
 
 var r = assert_summary();

@@ -1,13 +1,18 @@
 # ganita — Roadmap
 
-> Milestone plan through v1.0. State lives in [`state.md`](state.md);
-> this file is the sequencing — what ships, in what order, against
-> what dependency gates.
+> Release plan from 1.4 to the API freeze. State lives in [`state.md`](state.md); this file is the
+> sequencing — what ships, in which release line, against what dependency gates.
 
-ganita is past 1.0 as a *version number* (1.0.0 was the carve out of cyrius
-stdlib on 2026-06-10) but has never had a **frozen API**. That is what the
-milestones below are for: the deprecated `_compat` surface has to go, and the
-canonical surface has to be worth freezing before the ecosystem re-pins onto it.
+ganita is past 1.0 as a *version number* (1.0.0 was the carve out of cyrius stdlib on 2026-06-10)
+but has never had a **frozen API**. The release lines below get the canonical surface worth
+freezing — the range work finished, an allocation-free form for everything that allocates, the
+typed idioms settled, the correctly rounded tier grown — and end in the freeze itself, which waits
+on the consumers to re-pin off the legacy names.
+
+Each open item keeps the G-number it was recorded under (at the 6.7.5 pin, G-1 to G-7, and at
+1.3.1, G-8 to G-18): the CHANGELOG, [`state.md`](state.md) and the
+[1.3.1 audit report](../audit/2026-12-07-v1.3.1-audit.md) cite them. Lines are themes, not dates;
+a line ships as one or more 1.N.x releases, and an item can move when its gate says so.
 
 ## v1.0-freeze criteria
 
@@ -28,193 +33,83 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
       a run). CI runs it under `cyrius fuzz --poison`, which redzones every heap block, and the
       harness sweeps the redzones after every call, so the first write past a block fails at once
       and names the call.
-- [ ] **Test coverage adequate for the surface area** — `cyrius coverage` reports
-      100 % (142/142 at 1.2.12, 180/180 at 1.3.0, 192/192 at 1.3.1; it counts references since
-      cyrius 6.6.8), and every public fn and every `_compat` alias is now called by name. Counted
-      on word boundaries with private helpers included the repo is at 96 % (267/276 at 1.3.1, the
-      vendored crmath kernels reported but not counted; CI's floor is 96). The floor is a floor,
-      not the target: what is still dark is nine private helpers (the pow core's five pieces, three
-      older linalg helpers and `_ganita_mat_new_raw`) reached only through their callers.
-- [ ] **`_compat.cyr` removed** — 55 aliases still ship (53 legacy names plus
-      `f64_cbrt` and `f64_tan`, which arrived with their functions), and they are
-      exported into cyrius's stdlib namespace by the fold. Needs the consumers to
-      re-pin first.
-- [ ] **`ganita_mat_get`/`_set` bounds policy decided and recorded as an ADR** —
-      they are unchecked by design (the per-element accessors a caller's loop calls; since 1.3.1
-      ganita's own factor and solve loops walk row pointers instead,
+- [x] **Test coverage adequate for the surface area** (1.3.2) — `cyrius coverage` reports 100 %
+      (192/192), and counted on word boundaries with every private helper included the repo is at
+      100 % too (277/277 at 1.3.2; CI's floor is 100). The last nine helpers reached only through
+      their callers (the pow core's five pieces, three older linalg helpers and
+      `_ganita_mat_new_raw`) have direct rows from 1.3.2. The vendored crmath kernels are reported,
+      not counted: the tests reach them through the 34 public `_cr` names, and their evidence is
+      the MPFR rows and the sha256 record.
+- [ ] **`_compat.cyr` removed** — 55 aliases still ship (53 legacy names plus `f64_cbrt` and
+      `f64_tan`, which arrived with their functions), and they are exported into cyrius's stdlib
+      namespace by the fold. Needs the consumers to re-pin first (the freeze line, G-2).
+- [ ] **`ganita_mat_get`/`_set` bounds policy decided and recorded as an ADR** — they are
+      unchecked by design (the per-element accessors a caller's loop calls; since 1.3.1 ganita's
+      own factor and solve loops walk row pointers instead,
       [ADR 0008](../adr/0008-hot-loops-walk-pointers.md)), which is a defensible choice, but
-      freezing the API means freezing that choice.
+      freezing the API means freezing that choice (the freeze line, G-3).
 
-## Milestones
+## Shipped
 
-### M0 — Carve (1.0.0) — ✅ shipped 2026-06-10
+- **M0 — Carve (1.0.0, 2026-06-10).** `matrix` + `linalg` moved whole out of cyrius stdlib; the
+  advanced half of `lib/math.cyr` split out as `math_advanced`. `mat_*` → `ganita_mat_*`, with
+  `_compat.cyr` bridging the legacy names. cyrius v6.1.26.
+- **M1 — The f32 tier (1.1.0 – 1.2.0, 2026-09-01).** 27 `ganita_f32_*` helpers so f32 consumers
+  (the *ranga* image-processing port) stop paying a widen-op-narrow round trip, ending with native
+  single-precision `add`/`sub`/`mul`/`div` at 1.2.0; test suites for the f32 and linalg tiers, and
+  the `ganita_f64_pow` domain fix.
+- **M2 — Hardening (1.2.1 – 1.2.3, 2026-09-07).** Toolchain 6.6.0; the `mat_least_squares` null
+  write closed and every internal allocation checked (1.2.2); then the full P(-1) sweep — audit,
+  refactor, optimization, security policy, runnable examples, benchmark baseline
+  ([`docs/audit/`](../audit/)).
+- **1.2.4 – 1.2.15 (to 2026-10-08).** Accuracy sweeps of `math_advanced` against an mpmath oracle,
+  `math_advanced` from 4/13 functions referenced to all of them, the SVD without AᵀA, relative
+  tolerances, and the pin moves to 6.7.5 (*Pin history* below).
+- **1.3.0 — The consumer filings and the correctly rounded tier (2026-12-07).** Toolchain 6.7.5 →
+  **6.7.18**. All eleven filings of 2026-10-31 – 2026-11-16 closed: eigen_sym's relative stop, qr /
+  least_squares near DBL_MAX, pow(−1, huge), gaussian_elim's tolerance over A alone,
+  allocation-free `lu_solve` / `cholesky_solve` and the new `ganita_mat_inv_into`, exact
+  `ganita_f64_fmod` / `ganita_f32_fmod`, the opt-in `ganita_f64_tanh_fast`
+  ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)), the correctly rounded `_cr` tier in f64 and
+  f32 with ganita's own asin ([ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md)), and the
+  special-functions scope decision (*Scope decisions* below).
+- **1.3.1 — The deep audit: 84 findings repaired (2026-12-07).** Toolchain 6.7.18, unchanged.
+  The deep audit ([`docs/audit/2026-12-07-v1.3.1-audit.md`](../audit/2026-12-07-v1.3.1-audit.md))
+  recorded 84 findings against 1.3.0, 41 confirmed and 43 uncertain; each is fixed, or partly fixed
+  with the rest documented. Among them: lu and cholesky's unchecked out-param (a heap overwrite
+  returned as success); least_squares' missing rank verdict; the range work (the lu family and
+  gaussian_elim watch each step for overflow, eigen_sym scales near DBL_MAX, det carries a separate
+  exponent, qr and least_squares lift a matrix below 2^-900); pow for |y| > 2^31 near x = 1 (up to
+  ~710 ulp off) and hypot's +inf just below DBL_MAX; one fresh NaN, 0x7FF8000000000000 on every
+  target (0x7FC00000 in binary32), for the matrix and linalg failure values and every math
+  function's domain errors, and NaN arguments returned quieted; a correctly rounded f32 hypot and
+  the eight missing f32 twins; the factor and solve loops on row pointers with the same bits
+  ([ADR 0008](../adr/0008-hot-loops-walk-pointers.md)); the real fuzz harness under `--poison`
+  (G-1, closing M3, *Coverage to the surface area*); atan in the correctly rounded tier (G-6's
+  first half). Public functions 125 → 137, assertions 9,134 → 10,605.
+- **1.3.2 — Quick items off the 1.3.1 roadmap (2026-12-07).** Toolchain 6.7.18, unchanged. Four
+  small, self-contained items, none changing a result except to quiet a NaN:
+  - **G-4 — coverage to the surface area** ✅: direct rows for the nine private helpers reached
+    only through their callers; word-boundary coverage 267/276 → 277/277, CI floor 96 → 100. That
+    closes the freeze criterion above.
+  - **G-15 — `[build] test_standalone = true`** ✅: `cyrius test` compiles each suite with its own
+    includes, so a test file's missing include fails instead of hiding behind `[deps].stdlib`.
+  - **G-17 — a NaN argument comes back quiet from the `_cr` tier and `tanh_fast`** ✅: the binary64
+    functions pass their kernel's result through a check that sets the quiet bit of a signalling
+    NaN (so each kernel's special-value rules stand: pow(+1, NaN) = 1), and `ganita_f64_tanh_fast`
+    quiets its NaN argument; the binary32 forms already widened, which quiets.
+  - **G-14 — `const` for the vendored constants** ✅: `scripts/vendor_crmath.py` writes the 57
+    untyped scalars of `src/crmath_data.cyr` as `const`; every `_cr` result is unchanged (a hash
+    over a million arguments per function, both data files).
 
-`matrix` + `linalg` moved whole out of cyrius stdlib; the advanced half of
-`lib/math.cyr` split out as `math_advanced`. `mat_*` → `ganita_mat_*`, with
-`_compat.cyr` bridging the legacy names. cyrius v6.1.26.
+## 1.4.x — Linear algebra: the range work finished
 
-### M1 — The f32 tier (1.1.0 – 1.2.0) — ✅ shipped 2026-09-01
+_Gate: nothing external._ The 1.3.1 range work left a known exception or a documented loss in
+each item below; this line removes them. Exit criteria: no linalg function returns a NaN, or a
+non-finite entry whose exact value is finite, with a success status (ADR 0004's last exception
+gone); qr's result near DBL_MAX matches A to rounding; the Known gaps 9, 10, 18 and 19 of
+[`state.md`](state.md) closed or narrowed to what IEEE arithmetic forces.
 
-27 `ganita_f32_*` helpers so f32 consumers (the *ranga* image-processing port)
-stop paying a widen-op-narrow round trip, ending with native single-precision
-`add`/`sub`/`mul`/`div` at 1.2.0. Along the way: test suites for the f32 and
-linalg tiers (0/23 and 2/26 referenced, respectively, before), and the
-`ganita_f64_pow` domain fix.
-
-### M2 — Hardening (1.2.1 – 1.2.3) — ✅ shipped 2026-09-07
-
-Toolchain 6.6.0; the `mat_least_squares` null write closed and every internal
-allocation checked (1.2.2); then the full P(-1) sweep — audit, refactor,
-optimization, security policy, runnable examples, benchmark baseline. Both open
-filings in `docs/development/issues/` closed. See
-[`docs/audit/`](../audit/) for the findings.
-
-### M3 — Coverage to the surface area (1.3.1) — ✅ shipped 2026-12-07
-
-_Gate: nothing external._
-
-> 1.3.0 itself became the consumer-filings release (below): the cyrius 6.7.18 pin, every open
-> filing closed, and the correctly rounded tier. The fuzz harness this milestone names (G-1) moved
-> to a 1.3.x patch, and 1.3.1 shipped it (below).
-
-Close the real coverage gaps rather than the reported percentage. When this
-milestone was written `math_advanced.cyr` was 4/13, the largest untested public
-surface in the repo, and exactly the module whose defects have historically been
-*silent* — `f64_pow` returned NaN for every non-positive base for four releases.
-Releases 1.2.4–1.2.11 have since covered all 15 of its public functions by name,
-with accuracy sweeps against an mpmath oracle behind the rows. What remained here
-was the fuzz harness, a `tests/ganita.fcyr` that drives the real input surface:
-ganita takes no external input, so the thing to fuzz is the argument space —
-dimensions, indices, and bit patterns. 1.3.1 replaced the scaffold with a harness that draws
-dimensions and adversarial bit patterns; its shapes are always valid, and the suite pins the
-refusals of invalid ones. The freeze criterion on coverage stays open on G-4: nine private helpers
-are still reached only through their callers.
-
-### 1.3.0 — The consumer filings and the correctly rounded tier — ✅ shipped 2026-12-07
-
-Toolchain 6.7.5 → **6.7.18**. All eleven filings of 2026-10-31 – 2026-11-16 closed:
-eigen_sym's relative stop, qr / least_squares near DBL_MAX, pow(−1, huge), gaussian_elim's
-tolerance over A alone, allocation-free `lu_solve` / `cholesky_solve` and the new
-`ganita_mat_inv_into`, exact `ganita_f64_fmod` / `ganita_f32_fmod`, the opt-in
-`ganita_f64_tanh_fast` ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)), the correctly rounded
-`_cr` tier in f64 and f32 with ganita's own asin ([ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md)), and the
-special-functions scope decision (in scope, later: see *Scope* below).
-
-### 1.3.1 — The deep audit: 84 findings repaired — ✅ shipped 2026-12-07
-
-Toolchain 6.7.18, unchanged. The deep audit
-([`docs/audit/2026-12-07-v1.3.1-audit.md`](../audit/2026-12-07-v1.3.1-audit.md)) recorded 84
-findings against 1.3.0, 41 confirmed and 43 uncertain; each is fixed, or partly fixed with the rest
-documented, and the work left is under *Later — recorded at 1.3.1* below. Among them: lu and
-cholesky's unchecked out-param (a heap overwrite returned as success); least_squares' missing rank
-verdict; the range work (the lu family and gaussian_elim watch each step for overflow, eigen_sym
-scales near DBL_MAX, det carries a separate exponent, qr and least_squares lift a matrix below
-2^-900); pow for |y| > 2^31 near x = 1 (up to ~710 ulp off) and hypot's +inf just below DBL_MAX;
-one fresh NaN, 0x7FF8000000000000 on every target (0x7FC00000 in binary32), for the matrix and linalg
-failure values and every math function's domain errors (fmod keeps glibc's; the f32 arithmetic
-operators keep IEEE's), and NaN arguments returned quieted; a
-correctly rounded f32 hypot and the eight missing f32 twins; the factor and solve loops on row
-pointers with the same bits (2.9–5.2× faster for the O(n³) loops at 40×40, about 2× for the solves;
-[ADR 0008](../adr/0008-hot-loops-walk-pointers.md)). The fuzz harness is real and runs under
-`--poison` (G-1, closing M3); CI also runs the suites in poison and bounds-checked modes and
-installs a signature-verified toolchain, a weekly workflow runs them on aarch64 under qemu (not a
-gate), and releases publish `dist/`. The correctly rounded tier gains atan (G-6). Public functions
-125 → 137, assertions 9,134 → 10,605. See the [CHANGELOG](../../CHANGELOG.md).
-
-### M4 — Freeze the surface (1.4.0 → v1.0-freeze)
-
-_Gate: consumers re-pinned off the legacy names._
-
-Delete `_compat.cyr`. Record the `mat_get`/`mat_set` bounds policy as an ADR.
-Re-fold into cyrius and confirm the stdlib namespace carries only `ganita_*`.
-
-## Scope decisions
-
-- **Special functions — in scope, later** (decided at 1.3.0 on pramana's request,
-  [`2026-11-15-special-functions-scope-request`](issues/archived/2026-11-15-special-functions-scope-request.md)).
-  lgamma, erf / erfc, the incomplete gamma and beta functions and beta belong in ganita. They arrive
-  as a module seeded from pramana's `src/special.cyr`, with its ADR 009 accuracy bounds and MPFR
-  rows, when a **second** consumer needs them (a physics or signal library needing erfc or lgamma
-  would be one). Until then pramana owns them. The correctly rounded primitives they stand on
-  ship in 1.3.0.
-
-## Out of scope
-
-Deliberately not in ganita, so that nobody adds them by accident:
-
-- **Sparse matrices.** ganita is dense, row-major, one heap block. A sparse tier
-  is a different data structure with a different API and belongs in its own carve.
-- **Complex numbers.** Every value here is an f64 or f32 bit pattern. Complex
-  eigenvalues are the reason `ganita_mat_eigen_sym` is *symmetric*-only.
-- **Iterative solvers** (CG, GMRES) and **preconditioners**. Direct methods only.
-- **Threading or SIMD.** stdlib has `simd.cyr` and `thread.cyr`; a consumer that
-  needs them can build on ganita rather than ganita depending on them.
-- **Complete pivoting.** Partial pivoting only — the O(n³) column search per step
-  buys nothing for the use cases in the ecosystem.
-- **Arbitrary precision.** f64 and f32, nothing else.
-
----
-
-## Later — recorded at the 6.7.5 pin (W2, 2026-10-08)
-
-1.2.15 is the pin and `dist/` only (the W2 stdlib wave: every fold moves to 6.7.5, carrying its
-high items — ganita had none open). Placed here for later:
-
-- **G-1 — a real fuzz harness** (M3) — ✅ 1.3.1. `tests/ganita.fcyr` drives the argument space,
-  and CI runs it under `cyrius fuzz --poison` (see the v1.0-freeze criteria above).
-- **G-2 — delete `_compat.cyr`** (M4). 55 aliases, exported into cyrius's stdlib by the fold;
-  the consumers re-pin first.
-- **G-3 — the `ganita_mat_get` / `_set` bounds policy as an ADR** (M4). The loops' side is
-  recorded: [ADR 0008](../adr/0008-hot-loops-walk-pointers.md) (1.3.1) has ganita's factor and
-  solve loops walk row pointers after their shape checks (POINTER POLICY in `src/matrix.cyr`),
-  which reverses 1.2.4's "deliberately confined to that one loop", and keeps the accessors public
-  and unchecked. Whether they stay unchecked past v1.0 is this item, as that ADR says.
-- **G-4 — coverage to the surface area.** The tool says 192/192 (1.3.1); on word boundaries with
-  private helpers it is 267/276 (96 %), and the nine dark ones are private helpers reached only
-  through callers.
-- **G-6 — the correctly rounded tier's gaps** (1.3.0). atan closed in 1.3.1: `ganita_f64_atan_cr` /
-  `ganita_f32_atan_cr`, the tier's atan2 at (x, 1), 0 mismatches against MPFR on 1.2 million
-  arguments in each format, and the binary32 midpoints found by a scan of all 2^32 arguments. No
-  correctly rounded acosh yet (asin, which no sibling had either, is ganita's own in 1.3.0, from
-  kimiya's acos pieces). An acosh_cr's test rows need room first: `tests/crmath.tcyr`'s static
-  data is 130,768 of the 131,072 bytes past which `cyrius test` warns (about 18 more one-argument
-  rows). When a sibling tags a fix to a vendored function, re-run `scripts/vendor_crmath.py`
-  against the new tag.
-- **G-7 — route `ganita_f64_tanh` through `ganita_f64_tanh_fast`?** The opt-in form is more
-  accurate (at most 1.35 ulp, an error bound, against tanh's 2.18) as well as faster, but adopting
-  it changes every tanh bit for every consumer ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). A
-  decision, not a defect; still undecided at 1.3.1.
-- **G-5 — `_f64_rem_pio2` is a stdlib-private dependency** ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)).
-  It is still a plain `fn` in 6.7.5's `lib/math.cyr`, and cyrius's W2 notes say it must not become
-  `private` in 6.7.6. If cyrius ever restricts it, ganita needs a public reducer from cyrius or
-  its own copy. Still a plain `fn` at the 6.7.18 pin (1.3.1); its large-argument path also reads
-  stdlib's writable `F64_*` constants (see *Upstream* under *Later — recorded at 1.3.1*).
-- **Optional 6.7.x adoption, each only where it makes the code clearer.** The `const` half shipped
-  in 1.3.1. At 1.3.0 ganita's own modules held 71 private bit-pattern knobs in writable `var`s (61
-  in `math_advanced.cyr`, 4 in `linalg.cyr` and the 6 `_GTF_*` tanh_fast coefficients in
-  `crmath_api.cyr`); all are `const` now, with the constants 1.3.1 added beside them
-  (`math_advanced.cyr` holds 71: its 61 and 10 new), and so is the public `GANITA_MAT_MAX_ELEMS`.
-  Besides the two entry files' `var r = main();`, the writable top-level globals left in
-  `src/*.cyr` are `LINALG_EPS`, the caller's tolerance (a `var` by design), and 69 in the generated
-  crmath files: 60 scalar constants (G-14), the 8 tables and impetus's run-time counter
-  (*Upstream*). Still open: `: bool` on the private `_is_` predicates (three left — `_gn_is_inf`,
-  `_gn_is_nan_pat`, `_linalg_is_nan` — since 1.3.1 inlined the other three) and if-expressions in
-  the select-a-value branches; and, a minor, `: bool` on `ganita_mat_is_symmetric` and its
-  `mat_is_symmetric` alias (public names change kind).
-
-## Later — recorded at 1.3.1 (the deep audit, 2026-12-07)
-
-What the 1.3.1 repairs left, and what the audit found upstream. The findings behind each (F-numbers)
-are in [`docs/audit/2026-12-07-v1.3.1-audit.md`](../audit/2026-12-07-v1.3.1-audit.md).
-
-- **G-8 — the remaining `_into` forms** (F048). 1.3.1 added `ganita_mat_det_into`, det's bits into
-  a held `ganita_mat_inv_scratch_bytes(n)` scratch with no allocation. eigen_sym, the SVD family,
-  qr, least_squares and pseudo_inv still take their working memory on every call, and the bump heap
-  never gets it back (each doc's MEMORY line gives the bytes). To add, each with a held scratch:
-  `eigen_sym_into` (16 + 8n² + 8n bytes), a `ganita_mat_svd_scratch_bytes(m, n, want_uv)` with
-  `_into` forms of svd, singular_values, rank and condition, `qr_into` (8m), `least_squares_into`
-  (16 + 8mn + 16m) and `pseudo_inv_into`; and a public `mul_into` writing a held product
-  (`_ganita_mat_mul_into` does, but it is private and checks nothing).
 - **G-9 — an overflow watch for `lu_solve` and `cholesky_solve`** (F010's remainder). From 1.3.1
   gaussian_elim and least_squares watch their substitutions: a component that comes out non-finite
   moves the right-hand side down by 2^-64 and is solved again. These two solve with the caller's
@@ -222,62 +117,14 @@ are in [`docs/audit/2026-12-07-v1.3.1-audit.md`](../audit/2026-12-07-v1.3.1-audi
   representable, and the other components can then turn NaN, all with status 0: lu_solve, on lu's
   factor of 2^1022·[[1, 1], [1, 1 + 2^-27]] with b = (2^999, 1.5·2^999), gives x = (−inf, 8) for an
   exact (−7.99999988, 8). Both docs state the gap.
-- **G-10 — an output lift and an overflow check for `inv` / `inv_into` on an unmoved factor.**
-  Where the elimination did not overflow, an inverse entry that falls below 2^-1022 (in the
-  inverse of a matrix near DBL_MAX, say) is solved in m's own scale and carries subnormal
-  arithmetic's absolute rounding, as LAPACK's dgetri does; solving 2^64 up and scaling back would
-  round it once. And that solve is 1.3.0's, unwatched: an entry above DBL_MAX is ±∞ and can turn
-  others in its column NaN (diag(2^-1000, 2^-1030) gives [[2^1000, NaN], [0, +∞]]). 1.3.1 checks
-  and re-solves the columns of a MOVED factor's inverse (solved again in A's own scale, or
-  refused); the same per-column check on an unmoved factor would cost a scan of each column.
-- **G-11 — optionally, a minimal top shift for `qr` and `least_squares`** (F014). Past 2^1000 they
-  factor A·2^-64, which rounds an entry below about 2^-958 into the subnormal range: normwise
-  negligible, componentwise lossy. The smallest shift that restores the headroom, 2^-(E − 999)
-  for E the exponent of max|a_ij| (1 to 24 binades, not 64), would lose less.
-- **G-12 — `qr`'s reflector-skip tolerance** (F017). A column whose part on and below the diagonal
-  is at most LINALG_EPS·min(max|a_ij|, ||a_k||) is left unreflected, so Q·R matches A in that
-  column only to that bound (1e-12 relative at the default LINALG_EPS), not to rounding. Consider
-  skipping only an exactly zero sub-column, as LAPACK's dlarfg does, so that the backward error
-  stays at rounding level. least_squares shares the step, and its −2 rank verdict is that same test,
-  which it would keep. The 1.3.1 audit report's whole-API differential, run after the merge, found
-  two costs of the column-relative test itself ([state.md](state.md), Known gap 18): row-graded,
-  ill-conditioned least_squares designs that lose a component 1.3.0 solved exactly, and qr returning
-  ±inf in R near DBL_MAX, where the 2^-64 working scale has already rounded a tiny column away
-  (G-11's smaller shift would keep more of it).
-- **G-13 — type `ganita_f32_tanh_fast`?** (F041, deferred at 1.3.1). `x: f32` would change no
-  result for a bit-pattern caller (checked at all 2^32 patterns), and a typed f64 argument would be
-  narrowed, as `ganita_f32_tanh_cr` narrows it, instead of read by its low 32 bits. What it costs:
-  an integer literal in an f32 slot draws a compiler warning, so `tests/ganita.tcyr`'s two literal
-  calls (tanh_fast of +inf and of −0) move into variables first, the assertion that pins the
-  low-32-bit read flips to 0x3F22991F (RN32(tanh 0.75)), and ADR 0006, ADR 0007's 1.3.1 amendment,
-  the `src/crmath_api.cyr` header and the function's doc change with it. The binary64 form stays
-  untyped: typing it would make an untyped caller's `var y = ganita_f64_tanh_fast(x)` an f64
-  binding.
-- **G-14 — `const` for the vendored constants** (F079's generator part). `src/crmath_data.cyr` and
-  `src/crmath.cyr` hold 60 scalar constants as writable `var`s (57 and 3), none written or
-  address-taken. `scripts/vendor_crmath.py` should emit them as `const` (the generated files are
-  not edited by hand), with the bits checked as 1.3.1 checked its own. The 8 tables stay `var`s: at
-  cyrius 6.7.18 a const has no storage, and the kernels read every table through its address. A
-  const takes no type annotation either, which the three `_GCR_CR_INVLN2_*: f64` carry.
-- **G-15 — `[build] test_standalone = true`?** (F052, F075). `cyrius test` prepends
-  `[deps].stdlib` to every suite, so a missing include in a test file stays hidden; CI proves an
-  include list only where it builds with `--no-deps` (`tests/crmath.tcyr`, the raw-include test,
-  the consumer check, the examples). cyrius 6.7.18's `test_standalone` compiles each test with only
-  its own includes. The three suites and the `[build].test` stub already build with `--no-deps`,
-  warning-free.
-- **G-16 — two eigen_sym paths the suite cannot reach** (deferred from 1.3.1's linalg review). On −1
-  nothing is written, because the per-row maxima are allocated before out_vecs is first written
-  (F081); but ALLOC_MAX caps one allocation, and that array (8n bytes) is always smaller than the
-  working copy (16 + 8n²), so only exhausting the heap between the two reaches the path. And the −3
-  exit scales out_vals back from the working scale near DBL_MAX, on an exit no test input reaches.
-  Both were checked by reading the code.
-- **G-17 — quiet a signalling NaN in the `_cr` tier and `tanh_fast`** (found by the 1.3.1 review).
-  math_advanced and math_f32 return a NaN argument quieted from 1.3.1 (F026, F027); the correctly
-  rounded tier and `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast` were not swept, and
-  `ganita_f64_exp_cr`, `ganita_f64_asin_cr` and `ganita_f64_tanh_fast`, for three, return a
-  signalling NaN as it is. The fix is a NaN test in each `src/crmath_api.cyr` wrapper (x | the quiet
-  bit; for the two-argument forms the rule hypot_cr already follows, x's NaN first), with rows in
-  `tests/crmath.tcyr` through the generator.
+- **G-10 — an overflow check and an output lift for `inv` / `inv_into` on an unmoved factor.**
+  That solve is 1.3.0's, unwatched: an entry above DBL_MAX is ±∞ and can turn others in its column
+  NaN (diag(2^-1000, 2^-1030) gives [[2^1000, NaN], [0, +∞]]). 1.3.1 checks and re-solves the
+  columns of a MOVED factor's inverse (solved again in A's own scale, or refused); the same
+  per-column check on an unmoved factor costs a scan of each column. And an inverse entry that
+  falls below 2^-1022 (in the inverse of a matrix near DBL_MAX, say) is solved in m's own scale and
+  carries subnormal arithmetic's absolute rounding, as LAPACK's dgetri does; solving 2^64 up and
+  scaling back would round it once.
 - **G-18 — per-row scales for the watched back substitutions.** After a move, gaussian_elim and
   least_squares solve the remaining rows 2^64 down, rounding once what that takes into the
   subnormals: a later row's b entry, an earlier component's product, and during gaussian_elim's
@@ -287,9 +134,115 @@ are in [`docs/audit/2026-12-07-v1.3.1-audit.md`](../audit/2026-12-07-v1.3.1-audi
   A scale per row would remove it; least_squares has spare scratch for the exponents, gaussian_elim
   none. The refusal with a representable solution (a strongly graded U) is the same limit seen from
   the other side: more moves while every x' stays normal would solve more of those.
+- **G-11 — a minimal top shift for `qr` and `least_squares`** (F014). Past 2^1000 they factor
+  A·2^-64, which rounds an entry below about 2^-958 into the subnormal range: normwise negligible,
+  componentwise lossy, and near DBL_MAX the cause of qr's ±∞ in R for a finite exact entry
+  ([`state.md`](state.md) Known gap 18: [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gives R₀₁ = −∞).
+  The smallest shift that restores the headroom, 2^-(E − 999) for E the exponent of max|a_ij|
+  (1 to 24 binades, not 64), would lose less; norms computed without a global prescale would lose
+  nothing.
+- **G-12 — `qr`'s reflector-skip tolerance** (F017). A column whose part on and below the diagonal
+  is at most LINALG_EPS·min(max|a_ij|, ||a_k||) is left unreflected, so Q·R matches A in that
+  column only to that bound (1e-12 relative at the default LINALG_EPS), not to rounding. Consider
+  skipping only an exactly zero sub-column, as LAPACK's dlarfg does, so that the backward error
+  stays at rounding level. least_squares shares the step, and its −2 rank verdict is that same test,
+  which it would keep. The 1.3.1 whole-API differential found the column-relative test's two costs
+  (Known gap 18): row-graded, ill-conditioned least_squares designs that lose a component 1.3.0
+  solved exactly, and the qr edge G-11 addresses.
+- **G-16 — two eigen_sym paths the suite cannot reach** (deferred from 1.3.1's linalg review). On −1
+  nothing is written, because the per-row maxima are allocated before out_vecs is first written
+  (F081); but ALLOC_MAX caps one allocation, and that array (8n bytes) is always smaller than the
+  working copy (16 + 8n²), so only exhausting the heap between the two reaches the path. And the −3
+  exit scales out_vals back from the working scale near DBL_MAX, on an exit no test input reaches.
+  Both were checked by reading the code; a test hook (an allocation budget, or a forced −3) would
+  pin them.
 
-**Upstream** — fixes that belong to other repos, tracked here. The filing drafts are in the 1.3.1
-audit report; none is filed yet.
+## 1.5.x — An allocation-free form for everything that allocates
+
+_Gate: nothing external._ Exit criterion: every allocating public function has a held-scratch
+form that takes 0 bytes per call, as `lu_solve`, `cholesky_solve`, `inv_into` and `det_into` do,
+each doc's MEMORY line giving the scratch size.
+
+- **G-8 — the remaining `_into` forms** (F048). eigen_sym, the SVD family, qr, least_squares and
+  pseudo_inv still take their working memory on every call, and the bump heap never gets it back
+  (each doc's MEMORY line gives the bytes). To add, each with a held scratch: `eigen_sym_into`
+  (16 + 8n² + 8n bytes), a `ganita_mat_svd_scratch_bytes(m, n, want_uv)` with `_into` forms of
+  svd, singular_values, rank and condition, `qr_into` (8m), `least_squares_into`
+  (16 + 8mn + 16m) and `pseudo_inv_into`; and a public `mul_into` writing a held product
+  (`_ganita_mat_mul_into` does, but it is private and checks nothing).
+
+## 1.6.x — Typed idioms and the decisions that change bits
+
+_Gate: nothing external, but each item is consumer-visible: announce it one line ahead in the
+CHANGELOG._ Exit criterion: the decisions below are taken and recorded (in ADR 0007 for tanh).
+
+- **G-13 — type `ganita_f32_tanh_fast`** (F041, deferred at 1.3.1). `x: f32` would change no result
+  for a bit-pattern caller (checked at all 2^32 patterns), and a typed f64 argument would be
+  narrowed, as `ganita_f32_tanh_cr` narrows it, instead of read by its low 32 bits. What it costs:
+  an integer literal in an f32 slot draws a compiler warning, so a consumer's literal call starts
+  to warn (`tests/ganita.tcyr`'s two, tanh_fast of +inf and of −0, move into variables), the
+  assertion that pins the low-32-bit read flips to 0x3F22991F (RN32(tanh 0.75)), and ADR 0006,
+  ADR 0007's 1.3.1 amendment, the `src/crmath_api.cyr` header and the function's doc change with
+  it. The binary64 form stays untyped: typing it would make an untyped caller's
+  `var y = ganita_f64_tanh_fast(x)` an f64 binding.
+- **G-7 — route `ganita_f64_tanh` through `ganita_f64_tanh_fast`?** The opt-in form is more accurate
+  (at most 1.35 ulp, an error bound, against tanh's 2.18) as well as faster, but adopting it
+  changes every tanh bit for every consumer ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). A
+  decision, not a defect; undecided at 1.3.2.
+- **The rest of the 6.7.x idioms, each only where it makes the code clearer.** The `const` half
+  shipped in 1.3.1 (ganita's own 71 private knobs and `GANITA_MAT_MAX_ELEMS`) and 1.3.2 (G-14: the
+  57 vendored scalars). The writable top-level globals left in `src/*.cyr`, besides the two entry
+  files' `var r = main();`, are `LINALG_EPS`, the caller's tolerance (a `var` by design), and 12 in
+  the generated crmath files: the 3 typed `_GCR_CR_INVLN2_*: f64` scalars (a const takes no type
+  annotation), the 8 tables (a const has no storage, and the kernels read every table through its
+  address) and impetus's run-time counter (*Upstream*). Still open: `: bool` on the private `_is_`
+  predicates (`_gn_is_inf`, `_gn_is_nan_pat`, `_linalg_is_nan`) and if-expressions in the
+  select-a-value branches; and `: bool` on `ganita_mat_is_symmetric` and its `mat_is_symmetric`
+  alias, where a public name changes kind.
+
+## 1.7.x — The correctly rounded tier grows
+
+_Gate: room in the generated suite; a sibling's tag for anything vendored._ Exit criterion: every
+`ganita_f64_*` transcendental with a domain worth rounding correctly has a `_cr` twin in both
+formats.
+
+- **G-6 — the correctly rounded tier's gaps** (1.3.0). atan closed in 1.3.1. No correctly rounded
+  acosh yet (asin, which no sibling had either, is ganita's own in 1.3.0, from kimiya's acos
+  pieces), nor asinh, atanh, sinh or cosh. First make room: `tests/crmath.tcyr`'s static data is
+  130,768 of the 131,072 bytes past which `cyrius test` warns (about 18 more one-argument rows), so
+  the generated suite splits into two files before it grows. When a sibling tags a fix to a
+  vendored function, re-run `scripts/vendor_crmath.py` against the new tag.
+
+## 1.x.x — The freeze (M4 → v1.0-freeze)
+
+_Gate: the consumers re-pinned off the legacy names, and cyrius re-folded onto a current bundle
+(*Upstream*)._ The last 1.x line: once it ships, `ganita_*` is load-bearing, and every later
+release is additive.
+
+- **G-2 — delete `_compat.cyr`.** 55 aliases, exported into cyrius's stdlib by the fold; the
+  consumers re-pin first.
+- **G-3 — the `ganita_mat_get` / `_set` bounds policy as an ADR.** The loops' side is recorded:
+  [ADR 0008](../adr/0008-hot-loops-walk-pointers.md) (1.3.1) has ganita's factor and solve loops
+  walk row pointers after their shape checks (POINTER POLICY in `src/matrix.cyr`), which reverses
+  1.2.4's "deliberately confined to that one loop", and keeps the accessors public and unchecked.
+  Whether they stay unchecked past the freeze is this item, as that ADR says.
+- **Re-fold into cyrius** and confirm the stdlib namespace carries only `ganita_*`.
+
+## Gated, unscheduled
+
+- **Special functions** — in scope, arriving when a second consumer needs them (*Scope decisions*
+  below). They would take a 1.N.x line of their own, after 1.7.x's correctly rounded primitives.
+- **G-5 — `_f64_rem_pio2` is a stdlib-private dependency**
+  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.7.18 pin, and
+  cyrius's W2 notes say it must not become `private`. If cyrius ever restricts it, ganita needs a
+  public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
+  `F64_*` constants (*Upstream*).
+- **The cyrius pin.** It moves only when asked (*Pin history* below has the sequence).
+
+## Upstream
+
+Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3.1 audit report
+(appendix); none is filed yet.
 
 - **impetus — `_im_cr_hypot`'s NaN pair.** With both arguments NaN it returns x + y, so the target
   picks the NaN: x86_64 returns x's, aarch64 y's when x is quiet and y signalling. ganita 1.3.1
@@ -320,7 +273,34 @@ audit report; none is filed yet.
   fold takes 1.3.1, consumers vendor `dist/ganita.cyr` and leave `ganita` out of `[deps].stdlib`
   (README, *Consuming*).
 
-## Moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18)
+## Scope decisions
+
+- **Special functions — in scope, later** (decided at 1.3.0 on pramana's request,
+  [`2026-11-15-special-functions-scope-request`](issues/archived/2026-11-15-special-functions-scope-request.md)).
+  lgamma, erf / erfc, the incomplete gamma and beta functions and beta belong in ganita. They arrive
+  as a module seeded from pramana's `src/special.cyr`, with its ADR 009 accuracy bounds and MPFR
+  rows, when a **second** consumer needs them (a physics or signal library needing erfc or lgamma
+  would be one). Until then pramana owns them. The correctly rounded primitives they stand on
+  ship in 1.3.0.
+
+## Out of scope
+
+Deliberately not in ganita, so that nobody adds them by accident:
+
+- **Sparse matrices.** ganita is dense, row-major, one heap block. A sparse tier
+  is a different data structure with a different API and belongs in its own carve.
+- **Complex numbers.** Every value here is an f64 or f32 bit pattern. Complex
+  eigenvalues are the reason `ganita_mat_eigen_sym` is *symmetric*-only.
+- **Iterative solvers** (CG, GMRES) and **preconditioners**. Direct methods only.
+- **Threading or SIMD.** stdlib has `simd.cyr` and `thread.cyr`; a consumer that
+  needs them can build on ganita rather than ganita depending on them.
+- **Complete pivoting.** Partial pivoting only — the O(n³) column search per step
+  buys nothing for the use cases in the ecosystem.
+- **Arbitrary precision.** f64 and f32, nothing else.
+
+---
+
+## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18)
 
 **1.3.0 moved it to `cyrius = "6.7.18"`** by the same sequence, before any source change: the pin,
 `cyrius deps`, `cyrius lib sync --full --relock` (113 files, 86 changed against 6.7.5, none added

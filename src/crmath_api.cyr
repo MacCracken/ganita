@@ -41,6 +41,12 @@
 # given to ganita_f32_tanh_fast is read by its low 32 bits, not narrowed, and ganita_f64_tanh_fast's result bound to
 # an f32 keeps its low 32 bits. tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
 #
+# NaN RESULTS (1.3.2, roadmap G-17). A NaN argument comes back QUIET, sign and payload kept, as from the rest of
+# ganita (IEEE 754 §6.2): the binary64 functions pass their kernel's result through _gcr_api_quiet, which sets bit 51
+# of a signalling NaN and leaves every other result as it is, so each kernel's special-value rules stand
+# (pow(+1, NaN) = 1); the binary32 forms widen their arguments, which quiets them. Through 1.3.1 the binary64 functions
+# and ganita_f64_tanh_fast returned a signalling NaN argument as it was.
+#
 # ACCURACY, binary64. kimiya's, pramana's and ushma's functions are two-phase (Ziv): a fast path with a proven
 # error bound and a rounding test, then a triple-double accurate path (below 2^-135 relative by its operation
 # count, measured 2^-150), past the hardest-to-round cases known (Lefèvre–Muller: 2^-113 for exp, 2^-118 for ln)
@@ -77,6 +83,18 @@
 #   assumption, met by every pair checked (jantu's powf scan over every base at its exponents, sharira's 216,202
 #   atan2f arguments, scripts/oracle/cr_verify.py's dense and near-midpoint-screened sweeps), not proven for all.
 
+# r with a signalling NaN quieted: bit 51 set, sign and payload kept (1.3.2, roadmap G-17). Any other r, a quiet
+# NaN included, is returned as it is.
+#must_use
+fn _gcr_api_quiet(r: f64): f64 {
+    var b = load64(&r);
+    if ((b & 0x7FF8000000000000) == 0x7FF0000000000000 && (b & 0x0007FFFFFFFFFFFF) != 0) {
+        var q: f64 = b | 0x0008000000000000;
+        return q;
+    }
+    return r;
+}
+
 # ================================================================
 # binary64
 # ================================================================
@@ -85,7 +103,7 @@
 # overflows to +∞, below −745.1332191019411 rounds to +0; subnormal results rounded once. (kimiya's `_km_cr_exp`.)
 #must_use
 fn ganita_f64_exp_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_exp(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_exp(x));
     return r;
 }
 
@@ -93,7 +111,7 @@ fn ganita_f64_exp_cr(x: f64): f64 {
 # 709.782712893384 overflows, below −37.42994775023704 rounds to −1. (kimiya's `_km_cr_expm1`.)
 #must_use
 fn ganita_f64_expm1_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_expm1(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_expm1(x));
     return r;
 }
 
@@ -101,7 +119,7 @@ fn ganita_f64_expm1_cr(x: f64): f64 {
 # (kimiya's `_km_cr_ln`.)
 #must_use
 fn ganita_f64_ln_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_ln(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_ln(x));
     return r;
 }
 
@@ -109,7 +127,7 @@ fn ganita_f64_ln_cr(x: f64): f64 {
 # NaN and x < −1. (pramana's `_pmn_cr_log1p`.)
 #must_use
 fn ganita_f64_log1p_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_log1p(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_log1p(x));
     return r;
 }
 
@@ -117,7 +135,7 @@ fn ganita_f64_log1p_cr(x: f64): f64 {
 # (pramana's `_pmn_cr_log2`.)
 #must_use
 fn ganita_f64_log2_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_log2(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_log2(x));
     return r;
 }
 
@@ -125,7 +143,7 @@ fn ganita_f64_log2_cr(x: f64): f64 {
 # log10(+∞) = +∞, NaN for NaN and x < 0. (kimiya's `_km_cr_log10`.)
 #must_use
 fn ganita_f64_log10_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_log10(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_log10(x));
     return r;
 }
 
@@ -133,14 +151,14 @@ fn ganita_f64_log10_cr(x: f64): f64 {
 # sin(±0) = ±0, NaN for NaN and ±∞. (kimiya's `_km_cr_sin`.)
 #must_use
 fn ganita_f64_sin_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_sin(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_sin(x));
     return r;
 }
 
 # cos x, correctly rounded over the whole double range. cos(±0) = 1, NaN for NaN and ±∞. (kimiya's `_km_cr_cos`.)
 #must_use
 fn ganita_f64_cos_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_cos(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_cos(x));
     return r;
 }
 
@@ -149,7 +167,9 @@ fn ganita_f64_cos_cr(x: f64): f64 {
 #must_use
 fn ganita_f64_sincos_cr(x: f64): (f64, f64) {
     var s, c = _gcr_cr_sincos(x);
-    return (s, c);
+    var qs: f64 = _gcr_api_quiet(s);
+    var qc: f64 = _gcr_api_quiet(c);
+    return (qs, qc);
 }
 
 # tan x, correctly rounded over the whole double range: sin|x|/cos|x| in double-double with a rounding test, else
@@ -157,7 +177,7 @@ fn ganita_f64_sincos_cr(x: f64): (f64, f64) {
 # π/2). (pramana's `_pmn_cr_tan`.)
 #must_use
 fn ganita_f64_tan_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_tan(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_tan(x));
     return r;
 }
 
@@ -165,7 +185,7 @@ fn ganita_f64_tan_cr(x: f64): f64 {
 # |x| > 1. (kimiya's `_km_cr_acos`.)
 #must_use
 fn ganita_f64_acos_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_acos(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_acos(x));
     return r;
 }
 
@@ -173,7 +193,7 @@ fn ganita_f64_acos_cr(x: f64): f64 {
 # ±π/2 (rounded), NaN for NaN and |x| > 1. ganita's own (1.3.0), on kimiya's atan core: see _gcr_cr_asin.
 #must_use
 fn ganita_f64_asin_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_asin(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_asin(x));
     return r;
 }
 
@@ -184,7 +204,7 @@ fn ganita_f64_asin_cr(x: f64): f64 {
 #must_use
 fn ganita_f64_atan_cr(x: f64): f64 {
     var one: f64 = 1.0;
-    var r: f64 = _gcr_cr_atan2(x, one);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_atan2(x, one));
     return r;
 }
 
@@ -193,7 +213,7 @@ fn ganita_f64_atan_cr(x: f64): f64 {
 # atan lands on a subnormal midpoint rounds toward zero. (kimiya's `_km_cr_atan2`.)
 #must_use
 fn ganita_f64_atan2_cr(y: f64, x: f64): f64 {
-    var r: f64 = _gcr_cr_atan2(y, x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_atan2(y, x));
     return r;
 }
 
@@ -225,7 +245,7 @@ fn ganita_f64_hypot_cr(x: f64, y: f64): f64 {
 # (kimiya's `_km_cr_pow`.)
 #must_use
 fn ganita_f64_pow_cr(x: f64, y: f64): f64 {
-    var r: f64 = _gcr_cr_pow(x, y);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_pow(x, y));
     return r;
 }
 
@@ -233,7 +253,7 @@ fn ganita_f64_pow_cr(x: f64, y: f64): f64 {
 # NaN for NaN. (ushma's `_us_cr_tanh`.)
 #must_use
 fn ganita_f64_tanh_cr(x: f64): f64 {
-    var r: f64 = _gcr_cr_tanh(x);
+    var r: f64 = _gcr_api_quiet(_gcr_cr_tanh(x));
     return r;
 }
 
@@ -678,7 +698,7 @@ const _GTF_Q2 = 0x40B2EC102442040C;        #  4.84406305325125486048e3
 #   0.625 <= |x| <= 20  1 - 2/(e^(2|x|) + 1), e^(2|x|) from ganita_f64_exp_cr, the tier's correctly
 #                       rounded exp: plain arithmetic, so every target gives the same bits
 #   |x| > 20            ±1, the correctly rounded value (1 - tanh|x| < 2^-54 from |x| ~ 19.1)
-# Odd bit for bit (computed on |x|, then negated), ±0 kept, ±inf → ±1, a NaN returned as itself. Untyped: bit
+# Odd bit for bit (computed on |x|, then negated), ±0 kept, ±inf → ±1, a NaN returned quieted (1.3.2). Untyped: bit
 # patterns in and out, unlike the `_cr` functions (the header's CALLING CONVENTION), as ganita_f64_tanh.
 # ACCURACY: at most 0.95 ulp below 0.625, 1.35 ulp on [0.625, 2) and 0.57 ulp above. These are first-order error
 # bounds (0.947 just below atanh(1/2), where the result's ulp halves; 1.3452 at 0.625; 0.5625 as e^(2|x|) passes 63),
@@ -692,7 +712,7 @@ const _GTF_Q2 = 0x40B2EC102442040C;        #  4.84406305325125486048e3
 # two f64_exp builtins 49–51 ns), 37 ns on [0.001, 1) and 62 ns from 1 to 20.
 #must_use
 fn ganita_f64_tanh_fast(x): i64 {
-    if (((x >> 52) & 0x7FF) == 0x7FF && (x & 0x000FFFFFFFFFFFFF) != 0) { return x; }
+    if (((x >> 52) & 0x7FF) == 0x7FF && (x & 0x000FFFFFFFFFFFFF) != 0) { return x | 0x0008000000000000; }
     var a = x & 0x7FFFFFFFFFFFFFFF;
     var r = 0;
     if (a > 0x4034000000000000) {

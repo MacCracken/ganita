@@ -37,7 +37,7 @@ cyrius test --bounds          # a[i] subscripts bounds-checked (not raw load64/s
 cyrius fuzz --poison          # the seeded harness, redzones swept after every call
 cyrius bench
 cyrius coverage --min 100     # the floors of ci.yml's two coverage steps,
-./scripts/coverage-honest.sh 96   # which only ever ratchet up
+./scripts/coverage-honest.sh 100  # which only ever ratchet up
 cyrius distlib --all --check && cyrius distlib --all && git diff --exit-code -- dist/
 ./scripts/consumer-check.sh /tmp/consumer-check
 cyrius build --no-deps tests/ganita_raw_include.tcyr /tmp/raw && /tmp/raw   # zero warnings

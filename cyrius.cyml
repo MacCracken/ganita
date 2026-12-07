@@ -10,6 +10,9 @@ cyrius = "6.7.18"
 entry = "src/main.cyr"
 test = "src/test.cyr"
 output = "ganita"
+# Each test compiles with its own includes only (1.3.2, roadmap G-15): `cyrius test` would
+# otherwise prepend [deps].stdlib below and hide a test file's missing include.
+test_standalone = true
 
 # `math` is needed at build time on EVERY target: the polyfills the f64
 # builtins lower to (f64_sin and f64_cos on every target; f64_exp, f64_ln,

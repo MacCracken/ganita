@@ -265,11 +265,12 @@ jobs:
       # 1.2.11: 152/170, the new private kernels each called by name; 89 -> 91 at
       # 1.2.12: 173/190, every new SVD and non-finite helper called by name; 91 -> 93
       # at 1.3.0: 229/246, every new public fn, linalg helper and asin helper called by name;
-      # 93 -> 96 at 1.3.1: 261/271, the audit repairs' helpers each called by name).
+      # 93 -> 96 at 1.3.1: 261/271, the audit repairs' helpers each called by name;
+      # 96 -> 100 at 1.3.2: 276/276, the last nine private helpers called by name, roadmap G-4).
       # The vendored correctly rounded kernels (src/crmath.cyr, src/crmath_data.cyr)
       # are printed but not counted: see the script's header.
       - name: Reference coverage floor (word-boundary)
-        run: ./scripts/coverage-honest.sh 96
+        run: ./scripts/coverage-honest.sh 100
 
       # --- Distribution: ganita's actual product is dist/, not build/ ---------
 
@@ -295,9 +296,10 @@ jobs:
 
       # From 1.2.14 (cyrius 6.6.18 distlib) the bundle carries a compile-verified
       # "# Requires" include block, so `include "dist/ganita.cyr"` alone compiles.
-      # `cyrius test` above also runs this file, but it auto-prepends the
-      # manifest's [deps].stdlib, which would hide a bundle without the block —
-      # so build it here with --no-deps, where the bundle's own includes are the
+      # `cyrius test` above also runs this file, with its own includes alone
+      # since 1.3.2 ([build] test_standalone); through 1.3.1 it prepended the
+      # manifest's [deps].stdlib, which would hide a bundle without the block.
+      # This step keeps building it with --no-deps, where the bundle's own includes are the
       # only stdlib in scope. The 1.2.13 bundle fails this step (F64_HALF undefined).
       - name: Distribution — bundle compiles from a raw include alone
         run: |
@@ -312,9 +314,9 @@ jobs:
 
       # tests/crmath.tcyr is generated (scripts/oracle/gen_crmath_tests.py) and
       # carries its own includes: crmath_data, crmath and crmath_api need nothing
-      # in ganita and no stdlib leaf (docs/adr/0006). `cyrius test` prepends
-      # [deps].stdlib, which would hide a missing include, so build it here with
-      # --no-deps, where its own list is all there is (1.3.1).
+      # in ganita and no stdlib leaf (docs/adr/0006). `cyrius test` compiles it
+      # standalone since 1.3.2 ([build] test_standalone); this step (1.3.1) also
+      # builds it with --no-deps, where its own list is all there is, and runs it.
       - name: Correctly rounded tier — tests/crmath.tcyr builds from its own includes
         run: |
           set -euo pipefail

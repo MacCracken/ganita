@@ -4,6 +4,62 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.3.2] — 2026-12-07 — quick roadmap items: coverage to 277/277, standalone tests, quiet NaNs from the `_cr` tier
+
+Four small, self-contained items off the 1.3.1 roadmap, none changing a result except to quiet a signalling NaN, and
+the roadmap reorganized into release lines from 1.4.x to the freeze.
+- **Assertions:** **10,683** (was 10,605): 2,194 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64 and on aarch64 (qemu), and the same counts pass in poison and bounds-checked mode.
+- **Public functions:** 137, unchanged, plus the 55 aliases (`cyrius coverage` 192/192). Word-boundary coverage
+  267/276 → **277/277** (the nine dark helpers and 1.3.2's own `_gcr_api_quiet`, each called by name); its CI floor
+  96 → **100**.
+- **Bits:** a binary64 `_cr` function, or `ganita_f64_tanh_fast`, given a signalling NaN now returns it quieted;
+  nothing else changes. Every `_cr` result hashes the same over a million arguments per function before and after
+  the `const` change, and the suites pin the rest.
+- **Toolchain:** pin unchanged at cyrius 6.7.18; `lib/` and `cyrius.lock` unchanged.
+
+### Changed
+
+- **A NaN argument comes back quiet from the correctly rounded tier and `tanh_fast`** (roadmap G-17). The binary64
+  `_cr` functions pass their kernel's result through a private check, `_gcr_api_quiet`, that sets bit 51 of a
+  signalling NaN and returns every other result as it is, so each kernel's special-value rules stand (pow(+1, NaN)
+  = 1, atan2 and pow return the NaN their kernel picks); `ganita_f64_tanh_fast` quiets its NaN argument. Through
+  1.3.1 all of them (hypot_cr aside, guarded at 1.3.1) returned a signalling NaN as it was, the same on x86_64 and
+  aarch64. The binary32 forms already returned it quiet: they widen their arguments, which quiets. 48 rows pin every
+  form in both formats, sign and payload kept.
+- **`cyrius test` compiles each suite with its own includes** (G-15): `cyrius.cyml` sets
+  `[build] test_standalone = true`, so a test file's missing include fails its build instead of hiding behind the
+  prepended `[deps].stdlib`. The three suites and the `[build].test` stub already carried complete lists.
+- **The vendored scalar constants are `const`** (G-14, F079's generator part). `scripts/vendor_crmath.py` writes the
+  57 untyped scalars of `src/crmath_data.cyr` as `const`; the 8 tables stay `var`s (a const has no storage, and the
+  kernels index them through their addresses), and so do `src/crmath.cyr`'s 3 typed `_GCR_CR_INVLN2_*: f64` scalars
+  (a const takes no type annotation). `src/crmath.cyr` regenerates byte-identical; the sha256 record and the data
+  file's header ("8 tables and 57 constants") follow.
+
+### Added
+
+- **Direct rows for the last nine private helpers reached only through their callers** (G-4): the pow core's five
+  pieces (`_gn_pow_log2`, `_gn_pow_lpoly`, `_gn_pow_ppoly`, `_gn_pow_exp2`, `_gn_pow_pos`), `_linalg_mat_scale`,
+  `_linalg_norm2`, `_linalg_row_max_col` and `_ganita_mat_new_raw`. 30 rows, each exact (log2(8) = 3, 2^-1074 from
+  pow(2, −1074), norm2 of two subnormals 6072 and 8096 ulps = 10120 ulps, a tie in the pivot search going to the
+  lowest column) or the helper's own bits beside the correctly rounded value (fdlibm's pow tail gives √2 one ulp
+  below RN). The word-boundary count is 277/277, and the v1.0-freeze coverage criterion is met.
+
+### CI
+
+- The word-boundary coverage floor is **100** (`./scripts/coverage-honest.sh 100`), as the tool's has been since
+  1.2.10.
+
+### Documentation
+
+- **The roadmap is reorganized into release lines** and keeps every G-number: 1.4.x finishes the linear-algebra
+  range work (G-9, G-10, G-11, G-12, G-16, G-18), 1.5.x adds an allocation-free form for everything that allocates
+  (G-8), 1.6.x settles the typed idioms and the decisions that change bits (G-13, G-7, `: bool`), 1.7.x grows the
+  correctly rounded tier (G-6, after the generated suite splits for room), and the last 1.x line is the freeze
+  (G-2, G-3, the re-fold). Special functions and G-5 are gated and unscheduled; the upstream items and the pin
+  history carry over.
+- `state.md`, CONTRIBUTING's gate list, the test files' header comments and the CI comments follow.
+
 ## [1.3.1] — 2026-12-07 — deep audit: 84 findings fixed, a few in part; linalg out-params checked, overflow watched; a real fuzz harness
 
 A deep audit of 1.3.0 recorded 84 findings: 41 confirmed (2 high, 5 medium, 32 low, 2 info) and 43 uncertain
