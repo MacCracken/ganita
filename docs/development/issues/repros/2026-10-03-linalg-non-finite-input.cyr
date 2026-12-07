@@ -19,7 +19,7 @@
 # output (frobenius, trace, mat_mul, a NaN in least_squares' b, ...) are not.
 # Finite controls must keep working.
 #
-# Filed with docs/development/issues/2026-10-03-linalg-non-finite-input.md, from the
+# Filed with docs/development/issues/archived/2026-10-03-linalg-non-finite-input.md, from the
 # non-finite audit that followed the SVD family's fix in 1.2.12.
 #
 # Build and run from the ganita repo root:

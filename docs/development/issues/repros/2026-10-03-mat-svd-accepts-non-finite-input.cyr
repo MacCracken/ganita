@@ -15,7 +15,7 @@
 # The repro asks only for "negative", not for a particular code; -2 (contract
 # violation) is the obvious one. A finite control must still succeed.
 #
-# Filed with docs/development/issues/2026-10-03-mat-svd-accepts-non-finite-input.md.
+# Filed with docs/development/issues/archived/2026-10-03-mat-svd-accepts-non-finite-input.md.
 # Found by hisab 3.3.3, whose svd_compute / svd_truncated now refuse a non-finite A
 # themselves before calling ganita; re-measured on ganita 1.2.11 as folded into
 # cyrius 6.6.14.

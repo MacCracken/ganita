@@ -3,10 +3,12 @@
 #   cyrius build docs/examples/04-decompositions.cyr /tmp/ex04 && /tmp/ex04
 #
 # Every check here is a PROPERTY, not a transcribed number: Q^T Q = I,
-# A = QR, sum of eigenvalues = trace, product = determinant, A A+ A = A. A
-# property survives a reimplementation and cannot be satisfied by a
-# plausible-looking wrong answer, which is why ganita's own suite is written
-# this way and why an example should be too.
+# A = QR, A V = V diag(lambda), A = U diag(sigma) V^T, A A+ A = A. A property
+# survives a reimplementation and is hard to satisfy with a plausible-looking
+# wrong answer, which is why ganita's own suite is written this way and why an
+# example should be too. Each check counts: main returns 1 if any fails, so
+# the CI step that runs the examples fails on a wrong answer, not only on a
+# crash.
 #
 # ⚠ ALLOCATION. Every out-param below is allocated by the CALLER, at the size
 # the doc comment states, and every constructor is checked. ganita_mat_qr wants
@@ -25,17 +27,58 @@ include "lib/math.cyr"
 include "src/matrix.cyr"
 include "src/linalg.cyr"
 
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
 # 1e-9 — the tolerance ganita's suite uses for anything that went through a
 # decomposition. Exact equality is the wrong test for these.
 fn tol(): i64 { return f64_div(f64_from(1), f64_from(1000000000)); }
 
-# Print "  [1] <label>" — the flag first so a column of them scans at a glance.
+# Print "  [1] <label>" — the flag first so a column of them scans at a glance —
+# and count a 0 as a failed check.
 fn check(label, ok): i64 {
     syscall(1, 1, "  [", 3);
     fmt_int(ok);
     syscall(1, 1, "] ", 2);
     println(label);
+    if (ok != 1) { FAILED = FAILED + 1; }
     return 0;
+}
+
+# 1 when |a - b| < tol() (false for a NaN), else 0.
+fn close(a, b): i64 {
+    if (f64_lt(f64_abs(f64_sub(a, b)), tol()) == 1) { return 1; }
+    return 0;
+}
+
+# 1 when the binary64 pattern x is a NaN (exponent all ones, fraction not zero).
+fn is_nan(x): i64 {
+    if ((x & 0x7FF0000000000000) != 0x7FF0000000000000) { return 0; }
+    if ((x & 0x000FFFFFFFFFFFFF) == 0) { return 0; }
+    return 1;
+}
+
+# Report a call that failed, with the status it returned (ADR 0001's
+# vocabulary: -1 allocation, -2 contract violation, -3 non-convergence), and
+# give main its exit status.
+fn failed(what, rc): i64 {
+    syscall(1, 1, what, strlen(what));
+    syscall(1, 1, " returned ", 10);
+    fmt_int(rc);
+    println("");
+    return 1;
+}
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
 }
 
 fn main(): i64 {
@@ -45,16 +88,23 @@ fn main(): i64 {
     # something to do; the symmetric eigensolver gets its own matrix below.
     var a = ganita_mat_new(3, 3);
     if (a == 0) { println("mat_new refused"); return 1; }
-    ganita_mat_set(a, 0, 0, f64_from(12)); ganita_mat_set(a, 0, 1, f64_from(0 - 51)); ganita_mat_set(a, 0, 2, f64_from(4));
-    ganita_mat_set(a, 1, 0, f64_from(6));  ganita_mat_set(a, 1, 1, f64_from(167));    ganita_mat_set(a, 1, 2, f64_from(0 - 68));
-    ganita_mat_set(a, 2, 0, f64_from(0 - 4)); ganita_mat_set(a, 2, 1, f64_from(24));  ganita_mat_set(a, 2, 2, f64_from(0 - 41));
+    ganita_mat_set(a, 0, 0, f64_from(12));
+    ganita_mat_set(a, 0, 1, f64_from(0 - 51));
+    ganita_mat_set(a, 0, 2, f64_from(4));
+    ganita_mat_set(a, 1, 0, f64_from(6));
+    ganita_mat_set(a, 1, 1, f64_from(167));
+    ganita_mat_set(a, 1, 2, f64_from(0 - 68));
+    ganita_mat_set(a, 2, 0, f64_from(0 - 4));
+    ganita_mat_set(a, 2, 1, f64_from(24));
+    ganita_mat_set(a, 2, 2, f64_from(0 - 41));
 
     # --- QR (Householder) -------------------------------------------------
     println("QR of A = [12 -51 4; 6 167 -68; -4 24 -41]  (the classic Householder example)");
     var q = ganita_mat_new(3, 3);
     var r = ganita_mat_new(3, 3);
     if (q == 0 || r == 0) { println("mat_new refused"); return 1; }
-    if (ganita_mat_qr(a, q, r) != 0) { println("qr: allocation failed"); return 1; }
+    var qrc = ganita_mat_qr(a, q, r);
+    if (qrc != 0) { return failed("qr", qrc); }
 
     var qt = ganita_mat_transpose(q);
     if (qt == 0) { println("transpose refused"); return 1; }
@@ -66,6 +116,10 @@ fn main(): i64 {
     check("Q R   = A  (the factorisation reconstructs)", ganita_mat_eq(qr, a, tol()));
     syscall(1, 1, "  R is upper triangular: R[1][0] = ", 35); fmt_float(ganita_mat_get(r, 1, 0), 12);
     syscall(1, 1, ", R[2][0] = ", 12); fmt_float(ganita_mat_get(r, 2, 0), 12); println("");
+    # R's lower triangle is what the reflectors left there, so it is zero to
+    # rounding, not by assignment: compare it with 1e-9, not with 0.0.
+    var lower = close(ganita_mat_get(r, 1, 0), f64_from(0)) * close(ganita_mat_get(r, 2, 0), f64_from(0));
+    check("R is zero below the diagonal  (to 1e-9)", lower * close(ganita_mat_get(r, 2, 1), f64_from(0)));
 
     # --- symmetric eigendecomposition (Jacobi) -----------------------------
     # [[2,1],[1,2]] has eigenvalues 3 and 1. eigen_sym returns the ROTATION
@@ -81,16 +135,20 @@ fn main(): i64 {
     var vecs = ganita_mat_new(2, 2);
     if (vals == 0 || vecs == 0) { println("allocation refused"); return 1; }
     var iters = ganita_mat_eigen_sym(sym, vals, vecs);
-    if (iters < 0) { println("eigen_sym failed"); return 1; }
-    syscall(1, 1, "  converged in ", 15); fmt_int(iters); println(" Jacobi rotations");
+    if (iters < 0) { return failed("eigen_sym", iters); }
+    syscall(1, 1, "  converged in ", 15); fmt_int(iters); println(" Jacobi rotation(s)");
     syscall(1, 1, "  lambda = ", 11); fmt_float(load64(vals), 9);
     syscall(1, 1, ", ", 2); fmt_float(load64(vals + 8), 9); println("");
+    # A Jacobi rotation sets the pair it rotates to exactly zero, and a 2x2 has
+    # one pair, so one rotation finishes it.
+    check("one rotation diagonalises a 2x2", iters == 1);
 
-    # Two invariants that hold whatever order the eigenvalues came out in.
+    # Two invariants that hold whatever order the eigenvalues came out in. For a
+    # 2x2 they fix the pair: the sum and the product pin both roots.
     var lsum = f64_add(load64(vals), load64(vals + 8));
     var lprod = f64_mul(load64(vals), load64(vals + 8));
-    check("sum of eigenvalues = trace  (3 + 1 = 4)", f64_lt(f64_abs(f64_sub(lsum, ganita_mat_trace(sym))), tol()));
-    check("product of eigenvalues = det  (3 * 1 = 3)", f64_lt(f64_abs(f64_sub(lprod, ganita_mat_det(sym))), tol()));
+    check("sum of eigenvalues = trace  (3 + 1 = 4)", close(lsum, ganita_mat_trace(sym)));
+    check("product of eigenvalues = det  (3 * 1 = 3)", close(lprod, ganita_mat_det(sym)));
 
     var vt2 = ganita_mat_transpose(vecs);
     if (vt2 == 0) { println("transpose refused"); return 1; }
@@ -98,6 +156,19 @@ fn main(): i64 {
     var i2 = ganita_mat_identity(2);
     if (vtv == 0 || i2 == 0) { println("allocation refused"); return 1; }
     check("eigenvectors are orthonormal  (V^T V = I)", ganita_mat_eq(vtv, i2, tol()));
+
+    # The columns of out_vecs are the eigenvectors, in the order of out_vals:
+    # A V must equal V with column j scaled by lambda_j.
+    var av = ganita_mat_mul(sym, vecs);
+    var vl = ganita_mat_copy(vecs);
+    if (av == 0 || vl == 0) { println("allocation refused"); return 1; }
+    var k = 0;
+    while (k < 4) {
+        var col = k % 2;
+        ganita_mat_set(vl, k / 2, col, f64_mul(ganita_mat_get(vecs, k / 2, col), load64(vals + col * 8)));
+        k = k + 1;
+    }
+    check("each column is an eigenvector  (A V = V diag(lambda))", ganita_mat_eq(av, vl, tol()));
 
     # --- SVD ----------------------------------------------------------------
     # For an m x n input with m >= n: A = U diag(sigma) V^T. out_u is m x n,
@@ -109,11 +180,14 @@ fn main(): i64 {
     var sigma = alloc(24);
     var vt = ganita_mat_new(3, 3);
     if (u == 0 || sigma == 0 || vt == 0) { println("allocation refused"); return 1; }
-    if (ganita_mat_svd(a, u, sigma, vt) != 0) { println("svd: allocation failed"); return 1; }
+    var src = ganita_mat_svd(a, u, sigma, vt);
+    if (src != 0) { return failed("svd", src); }
     syscall(1, 1, "  sigma = ", 10);
     fmt_float(load64(sigma), 6); syscall(1, 1, ", ", 2);
     fmt_float(load64(sigma + 8), 6); syscall(1, 1, ", ", 2);
     fmt_float(load64(sigma + 16), 6); println("   (descending)");
+    var desc = f64_ge(load64(sigma), load64(sigma + 8)) * f64_ge(load64(sigma + 8), load64(sigma + 16));
+    check("sigma is descending and positive", desc * f64_gt(load64(sigma + 16), f64_from(0)));
 
     # |det A| = product of the singular values.
     var sprod = f64_mul(f64_mul(load64(sigma), load64(sigma + 8)), load64(sigma + 16));
@@ -121,23 +195,50 @@ fn main(): i64 {
     # These are ~1e6, so compare RELATIVELY: an absolute 1e-9 is far below the
     # last representable bit at this magnitude and would fail on a correct answer.
     var rel = f64_div(f64_abs(f64_sub(sprod, dabs)), dabs);
-    check("product of singular values = |det A|  (relative, 1e-6)", f64_lt(rel, f64_div(f64_from(1), f64_from(1000000))));
+    var rel_tol = f64_div(f64_from(1), f64_from(1000000));
+    check("product of singular values = |det A|  (relative, 1e-6)", f64_lt(rel, rel_tol));
+
+    # U diag(sigma) V^T rebuilds A.
+    var us = ganita_mat_copy(u);
+    if (us == 0) { println("allocation refused"); return 1; }
+    k = 0;
+    while (k < 9) {
+        var c = k % 3;
+        ganita_mat_set(us, k / 3, c, f64_mul(ganita_mat_get(u, k / 3, c), load64(sigma + c * 8)));
+        k = k + 1;
+    }
+    var usv = ganita_mat_mul(us, vt);
+    if (usv == 0) { println("mul refused"); return 1; }
+    check("U diag(sigma) V^T = A  (the factorisation reconstructs)", ganita_mat_eq(usv, a, tol()));
 
     # --- rank, condition, pseudo-inverse -------------------------------------
-    # rank returns a COUNT, or -1 if a working allocation failed — a rank is
-    # never negative, so the two can never be confused. condition returns an
-    # f64: -1.0 for a singular matrix, NaN if an allocation failed.
+    # rank returns a COUNT, or a negative status (-1 allocation, -2 contract
+    # violation, -3 the SVD's non-convergence, passed through): a rank is never
+    # negative, so the two can never be confused. condition returns an f64:
+    # -1.0 for a singular matrix, and NaN for any failure (a refused argument,
+    # an allocation, the SVD's), so NaN never reads as an answer.
     println("");
-    syscall(1, 1, "rank(A, 1e-9) = ", 16); fmt_int(ganita_mat_rank(a, tol())); println("   (full rank 3)");
-    syscall(1, 1, "cond(A)       = ", 16); fmt_float(ganita_mat_condition(a), 6);
+    var rk = ganita_mat_rank(a, tol());
+    syscall(1, 1, "rank(A, 1e-9) = ", 16); fmt_int(rk); println("   (full rank 3)");
+    check("rank(A) = 3", rk == 3);
+    var cond = ganita_mat_condition(a);
+    syscall(1, 1, "cond(A)       = ", 16); fmt_float(cond, 6);
     println("   (sigma_max / sigma_min)");
+    var ratio = f64_div(load64(sigma), load64(sigma + 16));
+    var crel = f64_div(f64_abs(f64_sub(cond, ratio)), ratio);
+    var ctol = f64_div(f64_from(1), f64_from(1000000000000));
+    check("cond(A) = sigma_max / sigma_min  (relative, 1e-12)", f64_lt(crel, ctol));
 
     var pinv = ganita_mat_pseudo_inv(a);
-    if (pinv == 0) { println("pseudo_inv: allocation failed"); return 1; }
-    var apa = ganita_mat_mul(ganita_mat_mul(a, pinv), a);
+    if (pinv == 0) { println("pseudo_inv returned null (refused, or an allocation failed)"); return 1; }
+    var ap = ganita_mat_mul(a, pinv);
+    if (ap == 0) { println("mul refused"); return 1; }
+    var apa = ganita_mat_mul(ap, a);
     if (apa == 0) { println("mul refused"); return 1; }
-    # A A+ A = A is the first Moore-Penrose condition. Relative again: A's
-    # entries reach 167, so squared terms land near 1e6.
+    # A A+ A = A is the first Moore-Penrose condition. Its entries are A's, at
+    # most 167 in magnitude, so 1e-9 is about a 6e-12 relative test on the
+    # largest. A NaN compares false with everything, so `d > worst` alone never
+    # keeps one and a NaN result would print 0 and pass: is_nan keeps it.
     var i = 0;
     var worst = f64_from(0);
     while (i < 3) {
@@ -145,14 +246,16 @@ fn main(): i64 {
         while (j < 3) {
             var d = f64_abs(f64_sub(ganita_mat_get(apa, i, j), ganita_mat_get(a, i, j)));
             if (f64_gt(d, worst) == 1) { worst = d; }
+            if (is_nan(d) == 1) { worst = d; }
             j = j + 1;
         }
         i = i + 1;
     }
     syscall(1, 1, "  worst |A A+ A - A| entry = ", 29); fmt_float(worst, 9);
     println("   (Moore-Penrose condition 1)");
+    check("A A+ A = A  (to 1e-9)", f64_lt(worst, tol()));
 
-    return 0;
+    return verdict();
 }
 
 var r = main();

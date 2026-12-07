@@ -19,9 +19,15 @@
 # The failure returns matter. Since 1.2.2 the decompositions also report an
 # allocation failure distinctly: -1 from the status functions, and NaN from
 # ganita_mat_det, because det already uses 0.0 to mean "singular" and must not
-# overload it to mean "the run failed". From 1.3.0 lu_solve and cholesky_solve
-# take no memory at all (y lives in x), so their only failure is -2, a bad
-# argument; a program that factors once can solve as often as it likes.
+# overload it to mean "the run failed". (0.0 is not a verdict on its own, though:
+# an invertible matrix whose determinant underflows, |det| below 2^-1074, can
+# return 0.0 too. lu's sign says whether A is singular.) From 1.3.0 lu_solve and
+# cholesky_solve take no memory at all (y lives in x), so their only failure is
+# -2, a bad argument; a program that factors once can solve as often as it likes.
+#
+# Every value printed below is also CHECKED, and main returns 1 if any check
+# fails, so the CI step that runs the examples fails on a wrong answer, not
+# only on a crash.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -33,6 +39,30 @@ include "lib/math.cyr"
 
 include "src/matrix.cyr"
 include "src/linalg.cyr"
+
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
+# Count a failed check and name it. Silent when ok is 1.
+fn expect(ok, what): i64 {
+    if (ok == 1) { return 0; }
+    FAILED = FAILED + 1;
+    syscall(1, 1, "  ^ FAIL: ", 10);
+    println(what);
+    return 0;
+}
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
+}
 
 # Print a length-n flat f64 array on one line.
 fn show_vec(label, v, n): i64 {
@@ -47,7 +77,8 @@ fn show_vec(label, v, n): i64 {
     return 0;
 }
 
-# |a - b| < 1e-9, the tolerance the test suite uses for inexact results.
+# |a - b| < 1e-9, the tolerance the test suite uses for inexact results. False
+# for a NaN, so a NaN answer fails every check made with it.
 fn close(a, b): i64 {
     var tol = f64_div(f64_from(1), f64_from(1000000000));
     if (f64_lt(f64_abs(f64_sub(a, b)), tol) == 1) { return 1; }
@@ -64,6 +95,12 @@ fn spd_system(): i64 {
     ganita_mat_set(a, 0, 0, f64_from(4)); ganita_mat_set(a, 0, 1, f64_from(1));
     ganita_mat_set(a, 1, 0, f64_from(1)); ganita_mat_set(a, 1, 1, f64_from(3));
     return a;
+}
+
+# 1 when the length-2 vector v is the exact solution [1/11, 7/11], to 1e-9.
+fn is_solution(v): i64 {
+    if (close(load64(v), f64_div(f64_from(1), f64_from(11))) == 0) { return 0; }
+    return close(load64(v + 8), f64_div(f64_from(7), f64_from(11)));
 }
 
 fn main(): i64 {
@@ -91,6 +128,7 @@ fn main(): i64 {
     if (x1 == 0) { println("alloc refused"); return 1; }
     if (ganita_mat_lu_solve(lu, piv, b, x1) != 0) { println("lu_solve: bad factors"); return 1; }
     show_vec("LU        x =", x1, 2);
+    expect(is_solution(x1), "LU's x is [1/11, 7/11]");
 
     # --- route 2: Cholesky ------------------------------------------------
     # A is symmetric and positive-definite, so A = L L^T exists. cholesky
@@ -103,6 +141,7 @@ fn main(): i64 {
     if (x2 == 0) { println("alloc refused"); return 1; }
     if (ganita_mat_cholesky_solve(l, b, x2) != 0) { println("cholesky_solve: bad factor"); return 1; }
     show_vec("Cholesky  x =", x2, 2);
+    expect(is_solution(x2), "Cholesky's x is [1/11, 7/11]");
 
     # --- route 3: Gaussian elimination on [A|b] ---------------------------
     # This one works IN PLACE on an n x (n+1) augmented matrix and leaves the
@@ -119,6 +158,11 @@ fn main(): i64 {
     syscall(1, 1, " ", 1); fmt_float(ganita_mat_get(aug, 0, 2), 6);
     syscall(1, 1, " ", 1); fmt_float(ganita_mat_get(aug, 1, 2), 6);
     println("");
+    var xg = alloc(16);
+    if (xg == 0) { println("alloc refused"); return 1; }
+    store64(xg, ganita_mat_get(aug, 0, 2));
+    store64(xg + 8, ganita_mat_get(aug, 1, 2));
+    expect(is_solution(xg), "Gaussian elimination's x is [1/11, 7/11]");
 
     # --- the cross-check ---------------------------------------------------
     println("");
@@ -133,11 +177,13 @@ fn main(): i64 {
     }
     fmt_int(agree);
     println("   (1 = yes)");
+    expect(agree, "the three routes agree");
 
     # --- determinant and inverse -------------------------------------------
     # det(A) = 4*3 - 1*1 = 11, exactly.
     println("");
     syscall(1, 1, "det(A)     = ", 13); fmt_float(ganita_mat_det(a), 6); println("   (4*3 - 1*1 = 11)");
+    expect(close(ganita_mat_det(a), f64_from(11)), "det(A) = 11");
 
     var inv = ganita_mat_inv(a);
     if (inv == 0) { println("inv: singular or allocation failed"); return 1; }
@@ -149,6 +195,7 @@ fn main(): i64 {
     syscall(1, 1, "A * A^-1 == I: ", 15);
     fmt_int(ganita_mat_eq(prod, i2, tol));
     println("   (the property, not a transcribed number)");
+    expect(ganita_mat_eq(prod, i2, tol), "A * A^-1 = I");
 
     # --- what singular looks like -------------------------------------------
     # Row 2 is exactly twice row 1, so the system has no unique solution. Every
@@ -166,10 +213,19 @@ fn main(): i64 {
     if (slu == 0 || spiv == 0) { println("alloc refused"); return 1; }
     syscall(1, 1, "  mat_lu       -> ", 18); fmt_int(ganita_mat_lu(s, slu, spiv));
     println("   (0 = singular)");
+    expect(ganita_mat_lu(s, slu, spiv) == 0, "lu calls [1 2; 2 4] singular");
     syscall(1, 1, "  mat_inv      -> ", 18); fmt_int(ganita_mat_inv(s));
     println("   (0 = null)");
+    expect(ganita_mat_inv(s) == 0, "inv of [1 2; 2 4] is null");
+    # det is the product of the pivots, rounded, so 0.0 can also be an invertible
+    # matrix whose determinant underflows (|det| below 2^-1074): 1e-20 * I_17
+    # gives 0.0 with lu's sign 1. Here lu says singular too; det == 0 alone is
+    # not the test.
     syscall(1, 1, "  mat_det      -> ", 18); fmt_float(ganita_mat_det(s), 6);
     println("   (0.0 — an answer about the matrix; NaN would mean the run failed)");
+    # Exactly +0.0, compared by its bits, so det's failure value (NaN) fails it.
+    var dbits = ganita_mat_det(s);
+    expect(dbits == 0, "det of [1 2; 2 4] is exactly 0.0");
     # [1 2; 2 4] is positive SEMI-definite: symmetric, det 0, eigenvalues 0 and 5.
     # Semi-definite is not definite, so the contract says 0. Before 1.2.3 this
     # returned 1, put a zero on L's diagonal, and cholesky_solve then divided by
@@ -178,8 +234,9 @@ fn main(): i64 {
     if (sl == 0) { println("mat_new refused"); return 1; }
     syscall(1, 1, "  mat_cholesky -> ", 18); fmt_int(ganita_mat_cholesky(s, sl));
     println("   (0 = not positive-definite — semi-definite counts as not)");
+    expect(ganita_mat_cholesky(s, sl) == 0, "cholesky refuses the semi-definite [1 2; 2 4]");
 
-    return 0;
+    return verdict();
 }
 
 var r = main();

@@ -7,6 +7,11 @@ on:
     branches: [main]
   workflow_call:   # reusable: release.yml gates on this CI workflow
 
+# The gate only reads the repository: no step pushes, comments or publishes, so the
+# token every step (and every compiled test binary) could reach is read-only (1.3.1).
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -19,30 +24,37 @@ jobs:
   build-and-test:
     name: Build & Test
     runs-on: ubuntu-latest
+    env:
+      # The compiler-warning gate's pattern, used by every build-like step below. `cyrius build` prints its
+      # "compile <src> -> <out> [x86_64] " progress prefix WITHOUT a newline, so the first diagnostic shares
+      # that line and a `^warning:` grep never sees it: a build whose only warning was its first one passed
+      # every gate through 1.3.0. The self-test step below proves this pattern still fires.
+      WARN_RE: '(^|[[:space:]])warning:'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # nothing here pushes; keep the token out of .git/config
 
       # The `[package].cyrius` pin is the single source of truth — no version is
-      # hardcoded in this YAML. Hand it to the UPSTREAM INSTALLER rather than
-      # untarring by hand: the installer lays out
-      # ~/.cyrius/versions/<v>/{bin,lib} and symlinks ~/.cyrius/{bin,lib} at it.
-      # `cyrius deps` requires versions/<v>/lib specifically and errors with
-      # "pins version <v> but it is not installed" if only ~/.cyrius/lib exists,
-      # which is exactly what the previous hand-rolled tar step produced.
-      - name: Install Cyrius toolchain
+      # hardcoded in this YAML. scripts/install-cyrius.sh verifies the release's
+      # Ed25519-signed SHA256SUMS against the pinned release key, checks the
+      # tarball against it, and runs the UPSTREAM INSTALLER from inside that
+      # verified tarball (never one fetched on its own: `main`'s moves under every
+      # run and a tag can be moved), so nothing it runs rests on TLS alone. The
+      # installer lays out ~/.cyrius/versions/<v>/{bin,lib} and symlinks
+      # ~/.cyrius/{bin,lib} at it; `cyrius deps` requires versions/<v>/lib
+      # specifically. See the script's header for what upstream publishes.
+      - name: Install Cyrius toolchain (signature- and checksum-verified)
+        run: bash scripts/install-cyrius.sh
+
+      # Python bytecode is a per-machine cache: a tracked .pyc goes stale on every
+      # other checkout, and a later import rewrites it (1.3.0 shipped one).
+      - name: No tracked Python bytecode
         run: |
-          # pipefail matters here: without it only `sh`'s status counts, so a
-          # failed download pipes empty input to sh, sh exits 0, and the install
-          # silently no-ops until some later step fails for the wrong reason.
-          set -eo pipefail
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          test -n "$CYRIUS_VERSION" || { echo "::error::no [package].cyrius pin found in cyrius.cyml"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
-          echo "CYRIUS_HOME=$HOME/.cyrius" >> "$GITHUB_ENV"
-          echo "CYRIUS_VERSION=$CYRIUS_VERSION" >> "$GITHUB_ENV"
+          set -euo pipefail
+          t=$(git ls-files -- '*.pyc' '*.pyo' '*__pycache__*' | while read -r f; do [ -e "$f" ] && echo "$f"; done || true)
+          if [ -n "$t" ]; then echo "$t"; echo "::error::Python bytecode is tracked — git rm --cached it"; exit 1; fi
+          echo "no tracked bytecode"
 
       # `cyrius version` prints `manifest-pin: X` — and appends
       # `(drift — wrapper is Y)` when the installed compiler is not the pin.
@@ -73,6 +85,21 @@ jobs:
 
       - name: Resolve dependencies
         run: cyrius deps
+
+      # The warning gate below must be able to fire. A one-warning probe (an
+      # unreachable call to an undefined function) builds with exit 0 and its
+      # warning glued to the compile line; the gate's pattern must match it.
+      - name: Warning gate fires on a glued compiler warning
+        run: |
+          set -euo pipefail
+          probe="${RUNNER_TEMP}/warn_probe.cyr"
+          printf '%s\n' 'include "lib/syscalls.cyr"' 'fn never(): i64 { return gate_probe_missing(1); }' \
+            'fn main(): i64 { return 0; }' 'var r = main();' 'syscall(SYS_EXIT, r);' > "$probe"
+          out=$(cyrius build --no-deps "$probe" "${RUNNER_TEMP}/warn_probe" 2>&1)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq "$WARN_RE" || {
+            echo "::error::the warning gate's pattern does not match a compiler warning any more"; exit 1; }
+          echo "warning gate fires"
 
       # ganita vendors the WHOLE pinned snapshot into lib/. Verify by comparing
       # the trees — a green `cyrius lib sync --full` is not by itself proof.
@@ -140,9 +167,9 @@ jobs:
           mkdir -p build
           out=$(cyrius build src/main.cyr "build/${{ github.event.repository.name }}" 2>&1)
           printf '%s\n' "$out"
-          if printf '%s\n' "$out" | grep -q '^warning:'; then
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
             echo "::error::build emitted compiler warnings"
-            printf '%s\n' "$out" | grep '^warning:'
+            printf '%s\n' "$out" | grep -E "$WARN_RE"
             exit 1
           fi
 
@@ -159,15 +186,63 @@ jobs:
           set -euo pipefail
           if ! out=$(cyrius test 2>&1); then printf '%s\n' "$out"; echo "::error::tests failed"; exit 1; fi
           printf '%s\n' "$out"
-          if printf '%s\n' "$out" | grep -q '^warning:'; then
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
             echo "::error::test build emitted compiler warnings"; exit 1
           fi
 
-      - name: Fuzz
-        run: cyrius fuzz
+      # The same suites with every alloc() redzoned (CYRIUS_POISON): a heap write
+      # one word past a block fails with exit 86 even when it changes no result
+      # the suites assert (lu writing piv[n] passes the plain run). assert_summary()
+      # sweeps every live block before it reports.
+      - name: Test — poison mode (heap redzones)
+        run: |
+          set -euo pipefail
+          if ! out=$(cyrius test -D CYRIUS_POISON 2>&1); then
+            printf '%s\n' "$out"; echo "::error::tests failed in poison mode"; exit 1; fi
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            echo "::error::poison-mode test build emitted compiler warnings"; exit 1
+          fi
 
+      # Bounds-checked mode checks `a[i]` subscripts on typed arrays, slices and
+      # pointers — in ganita that is the crmath tier's fixed tables and the few
+      # typed scratch arrays. It does NOT see matrix or linalg storage (raw
+      # load64/store64); the poison steps cover heap blocks.
+      - name: Test — bounds-checked mode
+        run: |
+          set -euo pipefail
+          if ! out=$(cyrius test --bounds 2>&1); then
+            printf '%s\n' "$out"; echo "::error::tests failed in bounds-checked mode"; exit 1; fi
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            echo "::error::bounds-mode test build emitted compiler warnings"; exit 1
+          fi
+
+      # tests/ganita.fcyr is a seeded, deterministic harness (1.3.1): ~2 million
+      # calls with adversarial values across the matrix, linalg, f64, _cr and f32
+      # surfaces, each checked against its documented contract, and a
+      # poison_sweep() after every call — so under --poison a heap write past any
+      # block fails at once, naming the call. It asserts a floor on the checks it
+      # makes, so it cannot decay back into the no-op scaffold it replaced.
+      - name: Fuzz — poison mode
+        run: |
+          set -euo pipefail
+          if ! out=$(cyrius fuzz --poison 2>&1); then printf '%s\n' "$out"; echo "::error::fuzz failed"; exit 1; fi
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            echo "::error::fuzz build emitted compiler warnings"; exit 1
+          fi
+
+      # Warning-gated like every other build since 1.3.1 (the bench file's one
+      # warning, a discarded #must_use tanh_fast result, is fixed).
       - name: Bench harness compiles and runs
-        run: cyrius bench
+        run: |
+          set -euo pipefail
+          if ! out=$(cyrius bench 2>&1); then printf '%s\n' "$out"; echo "::error::bench failed"; exit 1; fi
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            echo "::error::bench build emitted compiler warnings"; exit 1
+          fi
 
       # 100 %: every public fn is referenced from the tests. Never lower it to
       # make a red build green; a new uncalled fn fails here until a test calls it.
@@ -189,11 +264,12 @@ jobs:
       # Both must pass. Raise this whenever real coverage lands (88 -> 89 at
       # 1.2.11: 152/170, the new private kernels each called by name; 89 -> 91 at
       # 1.2.12: 173/190, every new SVD and non-finite helper called by name; 91 -> 93
-      # at 1.3.0: 229/246, every new public fn, linalg helper and asin helper called by name).
+      # at 1.3.0: 229/246, every new public fn, linalg helper and asin helper called by name;
+      # 93 -> 96 at 1.3.1: 261/271, the audit repairs' helpers each called by name).
       # The vendored correctly rounded kernels (src/crmath.cyr, src/crmath_data.cyr)
       # are printed but not counted: see the script's header.
       - name: Reference coverage floor (word-boundary)
-        run: ./scripts/coverage-honest.sh 93
+        run: ./scripts/coverage-honest.sh 96
 
       # --- Distribution: ganita's actual product is dist/, not build/ ---------
 
@@ -229,15 +305,34 @@ jobs:
           bin="${RUNNER_TEMP}/ganita_raw_include"
           out=$(cyrius build --no-deps tests/ganita_raw_include.tcyr "$bin" 2>&1) || {
             printf '%s\n' "$out"; echo "::error::tests/ganita_raw_include.tcyr does not compile from the bundle alone"; exit 1; }
-          if printf '%s\n' "$out" | grep -q '^warning:'; then
-            printf '%s\n' "$out" | grep '^warning:'; echo "::error::raw-include build emitted compiler warnings"; exit 1
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            printf '%s\n' "$out" | grep -E "$WARN_RE"; echo "::error::raw-include build emitted compiler warnings"; exit 1
           fi
           "$bin"
+
+      # tests/crmath.tcyr is generated (scripts/oracle/gen_crmath_tests.py) and
+      # carries its own includes: crmath_data, crmath and crmath_api need nothing
+      # in ganita and no stdlib leaf (docs/adr/0006). `cyrius test` prepends
+      # [deps].stdlib, which would hide a missing include, so build it here with
+      # --no-deps, where its own list is all there is (1.3.1).
+      - name: Correctly rounded tier — tests/crmath.tcyr builds from its own includes
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/crmath_no_deps"
+          out=$(cyrius build --no-deps tests/crmath.tcyr "$bin" 2>&1) || {
+            printf '%s\n' "$out"; echo "::error::tests/crmath.tcyr needs more than its own includes"; exit 1; }
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            printf '%s\n' "$out" | grep -E "$WARN_RE"; echo "::error::crmath build emitted compiler warnings"; exit 1
+          fi
+          "$bin" > /dev/null
 
       # Documentation that is VERIFIED rather than asserted. Every file in
       # docs/examples/ is a real program against the real API, so an example
       # that stopped being true fails the gate instead of quietly becoming a
-      # lie. Added at 1.2.3 with the examples themselves.
+      # lie. Added at 1.2.3 with the examples themselves. Built with --no-deps
+      # (1.3.1): `cyrius build` prepends [deps].stdlib even to a file with its
+      # own includes, so only --no-deps proves the list a reader copies. Each
+      # example checks the results it prints and exits 1 on a mismatch.
       - name: Examples build and run
         run: |
           set -euo pipefail
@@ -245,11 +340,11 @@ jobs:
           for f in docs/examples/*.cyr; do
             [ -e "$f" ] || continue
             out="${RUNNER_TEMP}/$(basename "$f" .cyr)"
-            log=$(cyrius build "$f" "$out" 2>&1) || {
+            log=$(cyrius build --no-deps "$f" "$out" 2>&1) || {
               echo "::error file=$f::example failed to build"; printf '%s\n' "$log"; exit 1; }
-            if printf '%s\n' "$log" | grep -q '^warning:'; then
+            if printf '%s\n' "$log" | grep -Eq "$WARN_RE"; then
               echo "::error file=$f::example emitted compiler warnings"
-              printf '%s\n' "$log" | grep '^warning:'; exit 1
+              printf '%s\n' "$log" | grep -E "$WARN_RE"; exit 1
             fi
             set +e; "$out" > /dev/null 2>&1; rc=$?; set -e
             test "$rc" -eq 0 || { echo "::error file=$f::example exited $rc, expected 0"; exit 1; }
@@ -258,3 +353,50 @@ jobs:
           done
           test "$n" -gt 0 || { echo "::error::no examples found — docs/examples/*.cyr is empty"; exit 1; }
           echo "$n example(s) build clean and exit 0"
+
+      # Every filed defect leaves a self-proving program in
+      # docs/development/issues/repros/ whose exit code is its verdict: 0 once
+      # fixed. They are regression witnesses, so they run here (about 10 s).
+      - name: Archived repros build and exit 0
+        run: |
+          set -euo pipefail
+          n=0
+          for f in docs/development/issues/repros/*.cyr; do
+            [ -e "$f" ] || continue
+            out="${RUNNER_TEMP}/repro_$(basename "$f" .cyr)"
+            log=$(cyrius build "$f" "$out" 2>&1) || {
+              echo "::error file=$f::repro failed to build"; printf '%s\n' "$log"; exit 1; }
+            if printf '%s\n' "$log" | grep -Eq "$WARN_RE"; then
+              echo "::error file=$f::repro emitted compiler warnings"
+              printf '%s\n' "$log" | grep -E "$WARN_RE"; exit 1
+            fi
+            set +e; "$out" > "${out}.log" 2>&1; rc=$?; set -e
+            test "$rc" -eq 0 || { cat "${out}.log"; echo "::error file=$f::repro exited $rc, expected 0"; exit 1; }
+            echo "ok  $f"
+            n=$((n + 1))
+          done
+          test "$n" -gt 0 || { echo "::error::no repros found in docs/development/issues/repros/"; exit 1; }
+          echo "$n repro(s) build clean and exit 0"
+
+      # The two generated sources must be what their generators write.
+      # tests/crmath.tcyr is regenerated from MPFR (libmpfr, through ctypes;
+      # ubuntu runners carry it with gcc, installed here if not) and compared
+      # with the committed file, the MPFR version its header names masked: a
+      # correctly rounded value does not depend on that version, so a runner
+      # image with another MPFR is not a stale file. src/crmath.cyr and
+      # src/crmath_data.cyr are checked against the sha256 record
+      # scripts/vendor_crmath.py keeps (the sibling repos it vendors from are
+      # not checked out here, so it does not re-read their tags).
+      - name: Generated files are current (MPFR oracle, crmath vendor record)
+        run: |
+          set -euo pipefail
+          python3 -I -B -c 'import ctypes.util, sys; sys.exit(0 if ctypes.util.find_library("mpfr") else 1)' || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq libmpfr6; }
+          python3 -I -B scripts/oracle/mpfr_ref.py
+          python3 -I -B scripts/oracle/gen_crmath_tests.py . --check
+          python3 -I -B scripts/vendor_crmath.py . --check
+
+      # The project sweep: fmt, lint and docs over src/ AND tests/ (the Lint step
+      # above covers src/ only), then the tests and benches once more.
+      - name: cyrius audit
+        run: cyrius audit

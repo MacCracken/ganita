@@ -1,6 +1,6 @@
 # ADR 0002 — `GANITA_MAT_MAX_ELEMS` is a policy limit, kept below the allocator's
 
-**Status**: Accepted
+**Status**: Accepted (amended at 1.3.1, see the end)
 **Date**: 2026-09-16
 **Version**: 1.2.6
 
@@ -98,3 +98,24 @@ vocabulary of [ADR 0001](0001-failure-vocabulary.md) for no protection it lacks.
 keep the overflow guard, but it would drop the memory bound entirely, and a caller
 who sizes a matrix from untrusted input would get multi-gigabyte allocations where
 today they get a null.
+
+## Amendment — 1.3.1 (2026-12-07)
+
+**`GANITA_MAT_MAX_ELEMS` is a `const`**, with the same value. Through 1.3.0 it was a
+`var`, so "changing it is a decision" held only by convention: a runtime
+assignment, or a second top-level `var` of the same name (cyrius keeps the last
+definition), changed it with no edit to `src/matrix.cyr`. A value past
+`(2^63 - 16) / 8` undid job 1 as well: with the cap at `0x7FFFFFFFFFFFFFFF`,
+`ganita_mat_new(2^30, 2^31)` wrapped `16 + rows*cols*8` to 16 bytes and
+zero-filled off the heap (F004 of the
+[1.3.1 audit](../audit/2026-12-07-v1.3.1-audit.md)). The compiler now refuses an
+assignment, an address-of and a redeclaration, so a change is an edit to the
+constant and a superseding ADR, as decided above. Both pinned assertions are
+unchanged.
+
+One consequence reaches consumers: a program with an older ganita still in scope
+beside 1.3.1's bundle (cyrius 6.7.18's `lib/ganita.cyr` is 1.2.15, where the cap
+is a `var`) no longer compiles, in either include order: "already declared as a
+top-level const". Through 1.3.0 the two copies built, with duplicate-definition
+warnings and the last definition winning. The README's
+[Consuming](../../README.md#consuming) section says to keep one.

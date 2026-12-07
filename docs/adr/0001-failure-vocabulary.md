@@ -1,6 +1,6 @@
 # ADR 0001 — One failure vocabulary across the matrix and linalg surface
 
-**Status**: Accepted (amended at 1.2.12, see the end)
+**Status**: Accepted (amended at 1.2.12, 1.3.0 and 1.3.1, see the end)
 **Date**: 2026-09-07
 **Version**: 1.2.3
 
@@ -41,7 +41,7 @@ Both are real answers about the matrix. Overloading either to also mean "the run
 failed" would report a perfectly invertible matrix as singular — a wrong answer
 dressed as a right one.
 
-**`ganita_mat_lu` is the one exception** (one of three — see the 1.2.12 amendment). Its successful returns are the
+**`ganita_mat_lu` is the one exception** (one of four — see the 1.2.12 and 1.3.0 amendments). Its successful returns are the
 permutation sign `+1` and `-1`, so it has no negative to spend. It folds a
 contract violation into its existing `0` ("cannot decompose"), which is what a
 caller already tests for.
@@ -71,8 +71,9 @@ meaningful count (`rank`, `eigen_sym`'s rotations), so positive values are taken
   ## Consequences
 
   - Callers get one rule instead of forty.
-  - `< 0` is a valid universal failure test on status functions — `mat_lu` excepted,
-  and that exception is documented at both sites.
+  - `< 0` is a valid universal failure test on status functions — `lu`, `cholesky`,
+  `gaussian_elim` and `inv_into` excepted (they fail with `0`; see the amendments), and each
+  exception is documented at its function.
   - Adding a new failure kind means adding `-4`, not inventing a local convention.
   - NaN-returning failures require callers to test with a NaN predicate rather than
   `==`, because NaN compares false against everything including itself. That is a
@@ -119,3 +120,61 @@ The rule is now: `< 0` on every status function except `lu`, `cholesky`, `gaussi
 their forward-substitution vector per call, and so could return `-1`. From 1.3.0 they solve in
 `out_x` and take no memory, so `-1` is no longer returned; `-2` is unchanged. A caller testing `< 0`
 or `!= 0` is unaffected.
+
+## Amendment — 1.3.1 (2026-12-07)
+
+Found by the [1.3.1 audit](../audit/2026-12-07-v1.3.1-audit.md). The vocabulary stands; these
+record what its codes now cover.
+
+**More contract violations, each in the function's own failure shape.** A mis-shaped out-param
+(`lu`, `cholesky`: `0`, before anything is written); overlapping out-params (`qr`, `svd`,
+`eigen_sym`: `-2`; `lu`, `inv_into`, `cholesky`: `0`); a `LINALG_EPS` outside its valid range
+([ADR 0004](0004-non-finite-input.md)); an infinite `rank` tolerance (`-2`); a `submatrix` window
+whose extent wraps i64 (null); and the null arguments that were still dereferenced.
+`ganita_mat_print` now returns `0`, or `-2` for a null `m` with nothing printed; `frobenius`,
+`max_norm` and `dot` (n > 0) return NaN; `from` returns null; `set_row` and `set_col` return `-2`
+for a null `data`. The raw accessors `rows`, `cols`, `get` and `set` stay unchecked by design
+(SECURITY.md).
+
+**`least_squares`' `-2`** also means the design is rank-deficient, or numerically so at
+`LINALG_EPS` (full column rank is now a documented precondition; `pseudo_inv` gives the
+minimum-norm solution), or that its back substitution overflows with no move left (at
+x' = x·2^-64; for A below 2^-900, back at b's own scale): a component above about 2^1088 always
+does, and a product or partial sum can for a representable x when R is strongly graded. On `-2`,
+`out_x` is not written. Through 1.3.0 both cases returned `0` with a NaN, an infinite or a wrong x.
+
+**`gaussian_elim`'s `0`** also means an elimination, b's column after its move, or a back
+substitution that overflows even with the 2^64 of room: growth 2^64 past the first overflow, y =
+L^-1·P·b past about 2^1088, or a component, product or partial sum past about 2^1088 (a component
+above it always; a strongly graded U with x representable too, which `lu` factors); and a pivot that
+the move rounds to 0 (singular, as `lu`). A step that would overflow only in the caller's scale is
+not a failure: it moves to the working scale and the elimination goes on.
+
+**`det`.**
+- NaN also when the elimination overflows even in the working scale, the case `lu` refuses with `0`.
+  `0.0` also when the move into the working scale rounds a pivot to 0, which `lu` calls singular.
+- `0.0` does not mean only "singular" (it never did; 1.3.1 documents it). A nonsingular matrix
+  whose determinant underflows to zero returns `0.0` too (the smallest positive double is 2^-1074;
+  1e-20·I_17 is one, though `lu` factors it with sign 1), and one whose determinant is above
+  DBL_MAX returns ±∞. `0.0` is still an answer, never a failure, but whether A is singular is for
+  `lu`'s sign, or `condition`, to say.
+- `ganita_mat_det_into(m, scratch)` (1.3.1), `det` into held scratch with no allocation, returns
+  what `det` returns, and NaN also for a null scratch or one that overlaps `m`. A refusal of bad
+  input writes nothing to the scratch; an elimination that overflows even in the working scale has
+  already used it.
+
+**`inv`'s null and `inv_into`'s `0`** also mean that, after the move into the working scale, a
+column of the inverse overflows even in A's own scale (an entry above DBL_MAX, or a product past
+about 2^1088): the one case where their verdict and `lu`'s part. Nothing is written, in place too.
+
+**Fewer refusals.** `rank`, `condition` and `pseudo_inv` take a wide A from 1.3.1, through A^T,
+so a wide input is no longer their `-2`, NaN and null; `svd`, whose out-params are shaped for
+m ≥ n, still refuses one with `-2`.
+
+**One failure NaN.** The NaN these functions create as their failure value (`trace`, `det`,
+`det_into`, `condition`, `frobenius`, `max_norm`, `dot`) is `0x7FF8000000000000` on every target.
+Through 1.3.0 `trace`, `det` and `condition` made it with `f64_div(0, 0)`, whose sign is the
+target's: `0xFFF8000000000000` on x86_64, `0x7FF8000000000000` on aarch64 (`det_into` is new, and
+`frobenius`, `max_norm` and `dot` dereferenced a null). A NaN that arithmetic makes from the
+caller's values (a NaN entry carried through, inf − inf) is still the target's, so the
+NaN-predicate test above is still how a caller tests.

@@ -1,0 +1,380 @@
+# 06 — correctly rounded math, exact fmod, a fast tanh, and solves that take no memory
+#
+#   cyrius build docs/examples/06-correctly-rounded-and-allocation-free.cyr /tmp/ex06 && /tmp/ex06
+#
+# THE _cr TIER (ADR 0006). ganita_f64_<f>_cr and ganita_f32_<f>_cr return the
+# IEEE-754 round-to-nearest-even of the EXACT value, for every argument, with the
+# same bits on every target. It is opt-in: ganita_f64_sin and friends keep their
+# own bits, and a caller that needs reproducible or provably best answers calls
+# the _cr name. Every expected pattern below was worked out without ganita: by
+# MPFR (scripts/oracle/mpfr_ref.py), by exact arithmetic, or by the C library's
+# fmod.
+#
+# EXACT fmod. ganita_f64_fmod / ganita_f32_fmod are C's fmod: x - n*y with the
+# truncated quotient n taken exactly, so the result is exact.
+#
+# A FAST tanh (ADR 0007). ganita_f64_tanh_fast is within 1 ulp of the correctly
+# rounded value for activation-function loops; ganita_f32_tanh_fast is correctly
+# rounded outright.
+#
+# NO MEMORY PER CALL. ganita_mat_inv_into inverts into caller memory with caller
+# scratch, and ganita_mat_lu_solve can solve in place in the right-hand side.
+# Neither allocates, so a loop that factors or inverts many times does not grow
+# the bump heap; alloc_used() below proves it.
+#
+# Every value printed is also CHECKED, and main returns 1 if any check fails,
+# so the CI step that runs the examples fails on a wrong answer, not only on a
+# crash. The include list follows [lib].modules: the three tier modules
+# (crmath_data, crmath, crmath_api) depend on nothing else in ganita and on no
+# stdlib leaf, and are needed only for the _cr names and tanh_fast.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/math.cyr"
+
+include "src/matrix.cyr"
+include "src/linalg.cyr"
+include "src/math_advanced.cyr"
+include "src/math_f32.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
+
+# One-byte scratch for the hex printers, allocated in main.
+var HEXBUF = 0;
+
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
+# Count a failed check and name it. Silent when ok is 1.
+fn expect(ok, what): i64 {
+    if (ok == 1) { return 0; }
+    FAILED = FAILED + 1;
+    syscall(1, 1, "  ^ FAIL: ", 10);
+    println(what);
+    return 0;
+}
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
+}
+
+# 1 when the bit patterns a and b are identical. Its parameters are untyped, so
+# a typed f64 passed in arrives as its bits: this is how to compare one exactly.
+fn same(a, b): i64 {
+    if (a == b) { return 1; }
+    return 0;
+}
+
+# Print the low `nib` hex digits of v as 0x..., most significant first. `>>` is
+# the logical shift, so a pattern with its sign bit set prints as it is.
+fn hexn(v, nib): i64 {
+    syscall(1, 1, "0x", 2);
+    var shift = (nib - 1) * 4;
+    while (shift >= 0) {
+        var d = (v >> shift) & 0xF;
+        var ch = 48 + d;                      # '0'..'9'
+        if (d > 9) { ch = 55 + d; }           # 'A'..'F'
+        store8(HEXBUF, ch);
+        syscall(1, 1, HEXBUF, 1);
+        shift = shift - 4;
+    }
+    return 0;
+}
+
+# Print "<label><binary64 pattern><note>" as one line.
+fn show64(label, v, note): i64 {
+    syscall(1, 1, label, strlen(label));
+    hexn(v, 16);
+    println(note);
+    return 0;
+}
+
+# Print "<label><binary32 pattern><note>" as one line.
+fn show32(label, v, note): i64 {
+    syscall(1, 1, label, strlen(label));
+    hexn(v, 8);
+    println(note);
+    return 0;
+}
+
+# 1 when the binary64 pattern x is a NaN (exponent all ones, fraction not zero).
+fn is_nan(x): i64 {
+    if ((x & 0x7FF0000000000000) != 0x7FF0000000000000) { return 0; }
+    if ((x & 0x000FFFFFFFFFFFFF) == 0) { return 0; }
+    return 1;
+}
+
+# The distance in ulps between two finite binary64 values of the same sign:
+# adjacent doubles differ by one in the bit pattern. Different signs count as
+# far apart.
+fn ulps(a, b): i64 {
+    if ((a >> 63) != (b >> 63)) { return 1000000; }
+    if (a > b) { return a - b; }
+    return b - a;
+}
+
+# |a - b| < 1e-9, false for a NaN.
+fn close(a, b): i64 {
+    if (f64_lt(f64_abs(f64_sub(a, b)), f64_div(f64_from(1), f64_from(1000000000))) == 1) { return 1; }
+    return 0;
+}
+
+# The largest |(m * x)[i][j] - I[i][j]| over an n x n product, computed in place:
+# it allocates nothing, so it can run inside a loop whose memory is measured.
+fn residual(m, x, n): i64 {
+    var worst = f64_from(0);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var s = f64_from(0);
+            var l = 0;
+            while (l < n) {
+                s = f64_add(s, f64_mul(ganita_mat_get(m, i, l), ganita_mat_get(x, l, j)));
+                l = l + 1;
+            }
+            if (i == j) { s = f64_sub(s, f64_from(1)); }
+            if (f64_gt(f64_abs(s), worst) == 1) { worst = f64_abs(s); }
+            if (is_nan(s) == 1) { worst = s; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return worst;
+}
+
+# Fill the 3x3 m with A + k*I, A = [4 -2 1; -2 4 -2; 1 -2 4] (symmetric
+# positive-definite, so A + k*I is invertible for every k >= 0).
+fn fill(m, k): i64 {
+    ganita_mat_set(m, 0, 0, f64_from(4 + k));
+    ganita_mat_set(m, 0, 1, f64_from(0 - 2));
+    ganita_mat_set(m, 0, 2, f64_from(1));
+    ganita_mat_set(m, 1, 0, f64_from(0 - 2));
+    ganita_mat_set(m, 1, 1, f64_from(4 + k));
+    ganita_mat_set(m, 1, 2, f64_from(0 - 2));
+    ganita_mat_set(m, 2, 0, f64_from(1));
+    ganita_mat_set(m, 2, 1, f64_from(0 - 2));
+    ganita_mat_set(m, 2, 2, f64_from(4 + k));
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    HEXBUF = alloc(8);
+    if (HEXBUF == 0) { println("alloc refused"); return 1; }
+
+    # --- the _cr tier, in ganita's untyped bit-pattern style ----------------
+    # An untyped argument holding an f64's bits lands in the typed parameter as
+    # that f64, and the result comes back as its bits. `var e = ...` takes f64
+    # as its type from the call, so compare it through an untyped parameter
+    # (`same`, above): against an integer literal the compiler warns that the
+    # comparison mixes f64 and integer operands.
+    println("Correctly rounded, called with bit patterns:");
+    var one = f64_from(1);
+    var two = f64_from(2);
+    var half = f64_div(one, two);
+    var e = ganita_f64_exp_cr(one);
+    var ln2 = ganita_f64_ln_cr(two);
+    var root2 = ganita_f64_pow_cr(two, half);
+    var five = ganita_f64_hypot_cr(f64_from(3), f64_from(4));
+    show64("  exp_cr(1)       = ", e, "");
+    show64("  ln_cr(2)        = ", ln2, "");
+    show64("  pow_cr(2, 0.5)  = ", root2, "   (= f64_sqrt(2))");
+    show64("  hypot_cr(3, 4)  = ", five, "   (5.0)");
+    expect(same(e, 0x4005BF0A8B145769), "exp_cr(1) is RN(e)");
+    expect(same(ln2, 0x3FE62E42FEFA39EF), "ln_cr(2) is RN(ln 2)");
+    # sqrt is correctly rounded by IEEE 754 itself, and 2^0.5 IS sqrt(2), so a
+    # correctly rounded pow must agree with it bit for bit.
+    expect(same(root2, f64_sqrt(two)), "pow_cr(2, 0.5) is sqrt(2), bit for bit");
+    expect(same(five, f64_from(5)), "hypot_cr(3, 4) is exactly 5");
+
+    # --- the same tier from typed code --------------------------------------
+    # The binary64 functions are typed (f64 parameters, an f64 result), for ports
+    # of typed code.
+    # Pass a variable or an f64 expression, not a bare integer literal: the
+    # compiler warns that a literal keeps its integer bits. sincos returns both
+    # values from one reduction.
+    println("");
+    println("Correctly rounded, called from typed code:");
+    var x: f64 = 0.5;
+    var s: f64 = ganita_f64_sin_cr(x);
+    var sn, cs = ganita_f64_sincos_cr(x);
+    show64("  sin_cr(0.5)     = ", s, "");
+    show64("  sincos_cr(0.5)  = ", sn, "   (sin)");
+    show64("                    ", cs, "   (cos)");
+    expect(same(s, 0x3FDEAEE8744B05F0), "sin_cr(0.5) is RN(sin 0.5)");
+    expect(same(sn, 0x3FDEAEE8744B05F0), "sincos_cr's sine is sin_cr's");
+    expect(same(cs, 0x3FEC1528065B7D50), "sincos_cr's cosine is RN(cos 0.5)");
+
+    # --- binary32 ------------------------------------------------------------
+    # The binary32 functions take x: f32 and return the binary32 pattern in the
+    # low 32 bits of an i64, like the rest of the f32 tier (example 05). A typed
+    # f32 and an untyped pattern (f32_from) are accepted alike. A typed f32 given
+    # to a BINARY64 function, though, is read by its bits, not widened, and the
+    # compiler does not warn: f32_to it first.
+    println("");
+    println("Correctly rounded in binary32:");
+    var xf: f32 = 0.5;
+    var e32 = ganita_f32_exp_cr(f32_from(one));
+    var sin32 = ganita_f32_sin_cr(xf);
+    var ln32 = ganita_f32_ln_cr(f32_from(two));
+    show32("  f32 exp_cr(1)   = ", e32, "");
+    show32("  f32 sin_cr(0.5) = ", sin32, "");
+    show32("  f32 ln_cr(2)    = ", ln32, "");
+    expect(e32 == 0x402DF854, "f32 exp_cr(1) is RN32(e)");
+    expect(sin32 == 0x3EF57744, "f32 sin_cr(0.5) is RN32(sin 0.5)");
+    expect(ln32 == 0x3F317218, "f32 ln_cr(2) is RN32(ln 2)");
+
+    # --- fmod is exact --------------------------------------------------------
+    # The forms people write instead round the quotient: 1/0.1 rounds to 10.0,
+    # so x - floor(x/y)*y (or trunc) gives 0 for fmod(1, 0.1), whose exact
+    # answer is 1 - 9*0.1 = 0.09999999999999995 (0.1 is not exactly a tenth). A
+    # zero result keeps x's sign, and so does every other result: it is the
+    # remainder of TRUNCATED division.
+    println("");
+    println("fmod, exact:");
+    var tenth = f64_div(one, f64_from(10));
+    var fm = ganita_f64_fmod(one, tenth);
+    var naive = f64_sub(one, f64_mul(f64_floor(f64_div(one, tenth)), tenth));
+    var neg6 = ganita_f64_fmod(f64_from(0 - 6), f64_from(3));
+    var sgn = ganita_f64_fmod(f64_div(f64_from(11), two), f64_from(0 - 2));
+    var zero_div = ganita_f64_fmod(one, f64_from(0));
+    show64("  fmod(1, 0.1)            = ", fm, "   (0.09999999999999995..., exact)");
+    show64("  1 - floor(1/0.1)*0.1    = ", naive, "   (0: the quotient rounded to 10)");
+    show64("  fmod(-6, 3)             = ", neg6, "   (-0.0)");
+    syscall(1, 1, "  fmod(5.5, -2)           = ", 28); fmt_float(sgn, 1); println("   (x's sign, not y's)");
+    syscall(1, 1, "  fmod(1, 0) is a NaN     : ", 28); fmt_int(is_nan(zero_div)); println("");
+    expect(same(fm, 0x3FB9999999999996), "fmod(1, 0.1) is exactly 1 - 9*0.1");
+    expect(same(naive, 0), "the rounded-quotient form gives 0 there");
+    expect(same(neg6, 0x8000000000000000), "fmod(-6, 3) is -0.0");
+    expect(same(sgn, f64_div(f64_from(3), two)), "fmod(5.5, -2) is 1.5");
+    expect(is_nan(zero_div), "fmod(1, 0) is a NaN");
+    var fm32 = ganita_f32_fmod(f32_from(one), f32_from(tenth));
+    show32("  f32 fmod(1, 0.1)        = ", fm32, "   (1 - 9 * 0.1f, exact)");
+    expect(fm32 == 0x3DCCCCCB, "f32 fmod(1, 0.1f) is exactly 1 - 9*0.1f");
+
+    # --- tanh_fast: within 1 ulp of the correctly rounded tanh ----------------
+    # The opt-in form for activation functions such as GELU, where tanh is the
+    # per-element cost. Checked here over GELU's [-3, 3] in steps of 1/16.
+    println("");
+    var worst = 0;
+    var k = 0 - 48;
+    while (k <= 48) {
+        var tx = f64_div(f64_from(k), f64_from(16));
+        var d = ulps(ganita_f64_tanh_fast(tx), ganita_f64_tanh_cr(tx));
+        if (d > worst) { worst = d; }
+        k = k + 1;
+    }
+    syscall(1, 1, "tanh_fast vs tanh_cr over [-3, 3]: worst ", 41); fmt_int(worst); println(" ulp");
+    expect(worst <= 1, "tanh_fast is within 1 ulp of tanh_cr on [-3, 3]");
+    expect(same(ganita_f64_tanh_fast(f64_from(25)), one), "tanh_fast(25) is exactly 1");
+    # The binary32 form is correctly rounded for every binary32 argument.
+    var diff32 = 0;
+    k = 0 - 256;
+    while (k <= 256) {
+        var t32 = f32_from(f64_div(f64_from(k), f64_from(64)));
+        if (ganita_f32_tanh_fast(t32) != ganita_f32_tanh_cr(t32)) { diff32 = diff32 + 1; }
+        k = k + 1;
+    }
+    syscall(1, 1, "f32 tanh_fast != f32 tanh_cr on [-4, 4]: ", 41); fmt_int(diff32); println(" of 513");
+    expect(diff32 == 0, "f32 tanh_fast equals f32 tanh_cr");
+
+    # --- solving in place: factor once, solve many times, no memory -----------
+    # lu_solve's out_x may BE b: b is permuted in place and y and x overwrite
+    # it. Nothing is allocated, so the heap does not grow however often it runs.
+    # A = [1 2 3; 4 5 6; 7 8 10] makes partial pivoting swap rows, so the
+    # in-place permutation of b is exercised too.
+    println("");
+    var a = ganita_mat_new(3, 3);
+    var lu = ganita_mat_new(3, 3);
+    var piv = alloc(24);
+    var b = alloc(24);
+    if (a == 0 || lu == 0 || piv == 0 || b == 0) { println("allocation refused"); return 1; }
+    k = 0;
+    while (k < 9) {
+        ganita_mat_set(a, k / 3, k % 3, f64_from(k + 1));
+        k = k + 1;
+    }
+    ganita_mat_set(a, 2, 2, f64_from(10));
+    if (ganita_mat_lu(a, lu, piv) == 0) { println("lu: singular"); return 1; }
+    var used = alloc_used();
+    var bad = 0;
+    k = 0;
+    while (k < 100) {
+        # b = A * (k, 1, -k), exact in f64 for these small integers.
+        store64(b, f64_from(2 - 2 * k));
+        store64(b + 8, f64_from(5 - 2 * k));
+        store64(b + 16, f64_from(8 - 3 * k));
+        if (ganita_mat_lu_solve(lu, piv, b, b) != 0) { bad = bad + 1; }
+        if (close(load64(b), f64_from(k)) == 0) { bad = bad + 1; }
+        if (close(load64(b + 8), one) == 0) { bad = bad + 1; }
+        if (close(load64(b + 16), f64_from(0 - k)) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    var grew = alloc_used() - used;
+    syscall(1, 1, "100 in-place lu_solves: wrong answers ", 38); fmt_int(bad);
+    syscall(1, 1, ", heap growth ", 14); fmt_int(grew); println(" bytes");
+    expect(bad == 0, "each in-place solve returns 0 and recovers (k, 1, -k)");
+    expect(grew == 0, "in-place lu_solve takes no memory");
+
+    # --- inverting into held memory ----------------------------------------------
+    # inv_into(m, out, scratch): out is an n x n matrix and scratch at least
+    # ganita_mat_inv_scratch_bytes(n) bytes, both held across calls. It returns
+    # 1 on success and 0 on any failure, with out untouched: test it with == 0,
+    # not < 0 (it is one of ADR 0001's four exceptions that fail with 0).
+    var n = 3;
+    var sbytes = ganita_mat_inv_scratch_bytes(n);
+    var scratch = alloc(sbytes);
+    var out = ganita_mat_new(n, n);
+    var mk = ganita_mat_new(n, n);
+    if (scratch == 0 || out == 0 || mk == 0) { println("allocation refused"); return 1; }
+    syscall(1, 1, "inv_into scratch for 3x3: ", 26); fmt_int(sbytes); println(" bytes, held for every call");
+    expect(sbytes == 16 + 8 * n * (n + 3), "inv_scratch_bytes(3) is 16 + 8n(n + 3)");
+    used = alloc_used();
+    bad = 0;
+    k = 0;
+    while (k < 100) {
+        fill(mk, k);
+        if (ganita_mat_inv_into(mk, out, scratch) != 1) { bad = bad + 1; }
+        if (close(residual(mk, out, n), f64_from(0)) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    grew = alloc_used() - used;
+    syscall(1, 1, "100 inverses of A + kI: wrong answers ", 38); fmt_int(bad);
+    syscall(1, 1, ", heap growth ", 14); fmt_int(grew); println(" bytes");
+    expect(bad == 0, "each inv_into returns 1 and (A + kI) * out = I");
+    expect(grew == 0, "inv_into takes no memory");
+    # The same algorithm and the same bits as ganita_mat_inv, which allocates.
+    var inv = ganita_mat_inv(mk);
+    expect(inv != 0, "inv(A + 99I) exists");
+    if (inv != 0) { expect(ganita_mat_eq(out, inv, f64_from(0)), "inv_into's bits are inv's"); }
+    # A singular m: 0, and out keeps what it held.
+    var sing = ganita_mat_new(n, n);
+    var keep = ganita_mat_copy(out);
+    if (sing == 0 || keep == 0) { println("allocation refused"); return 1; }
+    ganita_mat_set(sing, 0, 0, one); ganita_mat_set(sing, 0, 1, two); ganita_mat_set(sing, 0, 2, f64_from(3));
+    ganita_mat_set(sing, 1, 0, two); ganita_mat_set(sing, 1, 1, f64_from(4)); ganita_mat_set(sing, 1, 2, f64_from(6));
+    ganita_mat_set(sing, 2, 0, one); ganita_mat_set(sing, 2, 1, one); ganita_mat_set(sing, 2, 2, one);
+    var rc = ganita_mat_inv_into(sing, out, scratch);
+    syscall(1, 1, "inv_into of a singular matrix -> ", 33); fmt_int(rc); println("   (0, out untouched)");
+    expect(rc == 0, "inv_into refuses a singular matrix with 0");
+    expect(ganita_mat_eq(out, keep, f64_from(0)), "out is untouched on failure");
+
+    return verdict();
+}
+
+var r = main();
+syscall(SYS_EXIT, r);

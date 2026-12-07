@@ -23,7 +23,7 @@
 # column -- and check the other columns as above. A sigma that comes back at rounding
 # level instead (backward-stable too) must have a unit U column like any normal sigma.
 #
-# Filed with docs/development/issues/2026-10-03-mat-svd-no-convergence-on-tiny-columns.md.
+# Filed with docs/development/issues/archived/2026-10-03-mat-svd-no-convergence-on-tiny-columns.md.
 # Found by hisab 3.3.3 (its svd_truncated now maps this -1 onto
 # Err(HSB_ERR_NO_CONVERGENCE)), re-measured on ganita 1.2.11 as folded into cyrius 6.6.14.
 #

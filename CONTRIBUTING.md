@@ -4,25 +4,64 @@
 
 1. Install the Cyrius toolchain. The pin in `cyrius.cyml` (`[package].cyrius`) is the
    single source of truth — CI reads it from there and no version is hardcoded in YAML.
+   `bash scripts/install-cyrius.sh` (from the repo root) is how CI installs it (1.3.1): it
+   checks the release's Ed25519-signed `SHA256SUMS` against a pinned key and the x86_64
+   Linux tarball against `SHA256SUMS`, then runs the installer from inside that tarball,
+   into `$CYRIUS_HOME` (default `~/.cyrius`).
 2. `cyrius deps` — resolve dependencies (ganita declares stdlib leaves only).
 3. `cyrius build src/main.cyr build/ganita` — the smoke entry point; it exits **42**.
 4. `cyrius test` — runs `[build].test` plus every `tests/*.tcyr`.
 
 ## What the gate checks
 
-`.github/workflows/ci.yml` is the contract. Before opening a PR, run it locally:
+`.github/workflows/ci.yml` is the contract; where this list and ci.yml disagree, ci.yml
+wins. Before opening a PR, run its steps locally:
 
 ```sh
-cyrius fmt <file> --check     # per file — cyrfmt reads only argv[1]
-cyrius lint src/*.cyr         # always exits 0; gate on the reported counts
-cyrius vet src/main.cyr
-cyrius build src/main.cyr build/ganita   # must emit zero `warning:` lines
-cyrius test && cyrius fuzz && cyrius bench
-cyrius coverage --min 94       # and ./scripts/coverage-honest.sh 58 — the floors ci.yml gates on
-cyrius distlib --all --check && cyrius distlib --all
+git ls-files -- '*.pyc' '*.pyo' '*__pycache__*'   # none that still exists on disk
+cyrius version                # "manifest-pin: <pin>", with no drift note
+cyrius version --project      # = VERSION, as are the CHANGELOG heading and every dist/ header
+cyrius deps
+# the warning gate's self-test: a probe with one unreachable call to an undefined
+# function must build with a warning that '(^|[[:space:]])warning:' matches
+diff -rq lib ~/.cyrius/versions/<pin>/lib     # lib/ is the pinned snapshot, file for file
+for f in src/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr docs/examples/*.cyr; do
+    cyrius fmt "$f" --check   # one file per call: cyrfmt reads only argv[1]
+done
+cyrius lint src/*.cyr         # always exits 0; gate on its counts: 0 warnings, 0 untracked deferrals
+cyrius vet src/main.cyr       # "N deps, 0 untrusted, 0 missing"
+cyrius build src/main.cyr build/ganita && ./build/ganita   # zero warnings; exits 42
+cyrius test                   # zero warnings, here and in the next three
+cyrius test -D CYRIUS_POISON  # every alloc() redzoned: a write past a block exits 86
+cyrius test --bounds          # a[i] subscripts bounds-checked (not raw load64/store64)
+cyrius fuzz --poison          # the seeded harness, redzones swept after every call
+cyrius bench
+cyrius coverage --min 100     # the floors of ci.yml's two coverage steps,
+./scripts/coverage-honest.sh 96   # which only ever ratchet up
+cyrius distlib --all --check && cyrius distlib --all && git diff --exit-code -- dist/
 ./scripts/consumer-check.sh /tmp/consumer-check
-cyrius audit                  # must exit 0 — it audits docs in tests/ too
+cyrius build --no-deps tests/ganita_raw_include.tcyr /tmp/raw && /tmp/raw   # zero warnings
+cyrius build --no-deps tests/crmath.tcyr /tmp/crmath && /tmp/crmath > /dev/null   # zero warnings
+for f in docs/examples/*.cyr; do  # each builds with zero warnings and exits 0
+    cyrius build --no-deps "$f" /tmp/example && /tmp/example > /dev/null || echo "FAIL $f"
+done
+for f in docs/development/issues/repros/*.cyr; do  # the same, built without --no-deps
+    cyrius build "$f" /tmp/repro && /tmp/repro > /dev/null || echo "FAIL $f"
+done
+python3 -I -B scripts/oracle/mpfr_ref.py   # the MPFR oracle's self-checks (needs libmpfr)
+python3 -I -B scripts/oracle/gen_crmath_tests.py . --check   # tests/crmath.tcyr is current
+# src/crmath*.cyr against their sha256 record, and with the sibling repos checked out
+# beside this one, against what their tags give
+python3 -I -B scripts/vendor_crmath.py . --check
+cyrius audit                  # must exit 0
 ```
+
+"Zero warnings" means no line matching ci.yml's `WARN_RE`, `(^|[[:space:]])warning:`.
+`cyrius build` prints its `compile <src> -> <out>` progress line without a newline, so the
+first diagnostic lands on that line, where a `^warning:` pattern never sees it.
+
+ci.yml runs `cyrius audit` (1.3.1), which checks the doc-comment rule below (`cyrius lint`
+does not) and reads `tests/` as well as `src/`.
 
 `dist/ganita.cyr` is a build artifact that is nonetheless committed: it is what cyrius
 folds into its stdlib as `lib/ganita.cyr` (the sandhi pattern). Regenerate it with
@@ -36,6 +75,10 @@ folds into its stdlib as `lib/ganita.cyr` (the sandhi pattern). Regenerate it wi
 - **Do not modify `lib/`** — it is a vendored copy of the pinned stdlib snapshot, and CI
   compares it tree-for-tree against `~/.cyrius/versions/<pin>/lib`. Change the pin and
   re-run `cyrius lib sync --full` instead.
+- **Do not hand-edit the generated files.** `src/crmath.cyr` and `src/crmath_data.cyr` come
+  from `scripts/vendor_crmath.py` (sibling code at its git tags), and `tests/crmath.tcyr`
+  from `scripts/oracle/gen_crmath_tests.py` (MPFR). Change the generator and regenerate;
+  each file's header gives the command.
 - **New public functions need a doc comment on the line immediately above `fn`.** A
   section banner documents only the first function beneath it; `cyrius audit` counts the
   rest as undocumented, and it audits `tests/` as well as `src/`.

@@ -12,7 +12,7 @@
 # counts the inputs where 1.2.15 and 1.2.4 disagree in any bit. That is evidence the two forms
 # differ, not a verdict on which is right: 1.2.11 measured the new form as the more accurate one.
 #
-# Filed with docs/development/issues/2026-11-09-tanh-cost-on-gelu-consumers.md.
+# Filed with docs/development/issues/archived/2026-11-09-tanh-cost-on-gelu-consumers.md.
 #
 # Build and run from the ganita repo root:
 #   cyrius build docs/development/issues/repros/2026-11-09-tanh-cost-on-gelu-consumers.cyr /tmp/tanhcost
@@ -32,10 +32,18 @@ include "lib/math.cyr"
 include "dist/ganita.cyr"
 include "lib/bench.cyr"
 
-# ganita 1.2.4's ganita_f64_tanh, verbatim apart from the name.
+# 1.2.4's private constant and NaN test, local since 1.3.1 renamed ganita's (_GN_TINY, _gn_is_nan_pat).
+var RP_TINY = 0x3E50000000000000;   # 2^-26
+
+fn rp_is_nan(v): i64 {
+    if ((v & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) { return 1; }
+    return 0;
+}
+
+# ganita 1.2.4's ganita_f64_tanh, verbatim apart from the names.
 fn tanh_124(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
-    if (f64_lt(f64_abs(x), _F64_TINY) == 1) { return x; }
+    if (rp_is_nan(x) == 1) { return x; }
+    if (f64_lt(f64_abs(x), RP_TINY) == 1) { return x; }
     if (f64_gt(x, f64_from(20)) == 1) { return f64_from(1); }
     if (f64_lt(x, f64_from(0 - 20)) == 1) { return f64_from(0 - 1); }
     var ex = f64_exp(x);

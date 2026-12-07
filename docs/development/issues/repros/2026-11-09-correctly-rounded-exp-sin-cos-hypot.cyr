@@ -15,7 +15,7 @@
 # rounded. The expected values are MPFR's.
 #
 # Found by impetus's Cyrius port (its corrected oracle, ADR 0011 and its hypot, pow and atan2 amendments). Filed with
-# docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md.
+# docs/development/issues/archived/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md.
 #
 # Build and run from the ganita repo root:
 #   cyrius build --no-deps docs/development/issues/repros/2026-11-09-correctly-rounded-exp-sin-cos-hypot.cyr /tmp/crm

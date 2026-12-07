@@ -4,6 +4,532 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-12-07 — deep audit: 84 findings fixed, a few in part; linalg out-params checked, overflow watched; a real fuzz harness
+
+A deep audit of 1.3.0 recorded 84 findings: 41 confirmed (2 high, 5 medium, 32 low, 2 info) and 43 uncertain
+(7 medium, 27 low, 9 info), none refuted, and 171 areas clean. Every finding is fixed, or partly fixed with the
+remainder documented; Known gaps, below, lists what is left. The two high ones: `ganita_mat_lu` and
+`ganita_mat_cholesky` wrote past an undersized out-param and returned success, and `ganita_mat_least_squares`
+answered a rank-deficient design with status 0. The report is
+[`docs/audit/2026-12-07-v1.3.1-audit.md`](docs/audit/2026-12-07-v1.3.1-audit.md); the ids in parentheses below are
+its finding numbers. All 22 archived repros build warning-free and exit 0.
+- **Assertions:** **10,605** (was 9,134): 2,116 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64 and on aarch64 (qemu), and the same counts pass in poison (`-D CYRIUS_POISON`) and
+  bounds-checked (`--bounds`) mode.
+- **Public functions:** 125 → 137, plus the 55 aliases (`cyrius coverage` 192/192). Word-boundary coverage
+  267/276; its CI floor 93 → 96.
+- **Bits:** results move only in the classes below; every other result keeps 1.3.0's bits, checked differentially
+  (each section says on what). The audit report's whole-API differential of 1.3.1 against 1.3.0 (the 125 public
+  functions the two share, about 57.75 million calls, x86_64) found changes in these classes and nowhere else, but
+  not every moved result is closer to the exact one (the last item but one). It ran on the merged tree; the fixes
+  to the range code that followed a second review (see the lu family, back-substitution, det and subnormal-end items
+  under Fixed) change results only inside these classes, checked against 1.3.0 on that review's corpora.
+  - **NaNs.** On x86_64 the NaN ganita creates in these cases is 0x7FF8000000000000 where it was
+    0xFFF8000000000000 (aarch64 already gave it): the failure value of trace, det and condition; asin and acos
+    outside [−1, 1], acosh below 1, atanh outside [−1, 1], tan(±∞) and pow of a negative base to a non-integer
+    (the f32 forms give 0x7FC00000, where f32 tan and pow gave 0xFFC00000; f32 sqrt, ln and log2 of a negative
+    number and f32 sin and cos of ±∞ now give it too, after the differential). A signalling NaN argument now comes
+    back quieted from sinh, cosh, tanh, acos, acosh, atanh, cbrt, atan2 and hypot (asin, asinh and tan already
+    quieted it), and from f32 exp, exp2, cbrt, sign, clamp, min and max; pow returns its NaN argument, quieted,
+    instead of a fresh one, and so does f32 pow; and `ganita_f64_hypot_cr` of a quiet NaN x and a signalling NaN y
+    returns x's NaN on aarch64 too.
+  - **Linear algebra.** The lu family (lu, det, inv, inv_into) and gaussian_elim only where 1.3.0's elimination
+    overflowed; gaussian_elim and least_squares where 1.3.0's x was not finite; det where a partial product left
+    the normal range; eigen_sym when it is scaled (max|a| past 2^(1022 − ⌈log₂ n⌉)) and wherever 1.3.0's θ²
+    overflowed (values, vectors and the rotation count); qr and least_squares on a matrix with a column 1.3.0
+    skipped and 1.3.1 reflects, or below 2^-900 (least_squares also for a b below 2^-900); least_squares' new −2;
+    pseudo_inv, rank and condition of a wide A. Statuses change otherwise only for misuse (mis-shaped, overlapping
+    or null arguments, an invalid `LINALG_EPS`, rank's tol = +∞, a submatrix window that wraps) and for cholesky in
+    place, which now works. `print`'s text changes only for |v·100| ≥ 2^63.
+  - **f64.** pow for |y| > 2^31 with x within 2^-20 of 1 and x − 1 of more than 29 significant bits; asinh and
+    acosh on (2^26, 2^1023), nearly always to the correctly rounded value; hypot only where it returned +∞ for a
+    finite answer.
+  - **f32.** hypot only where 1.3.0 misrounded, each time to the correctly rounded value.
+  - **Not always closer.** The differential found three outcomes these classes do not promise. Of least_squares'
+    moved solutions that were not refused, 94 at the default `LINALG_EPS` (beside 5,535 more accurate and 4,643
+    about as accurate) and 46 more at `LINALG_EPS` = 0 are less accurate than 1.3.0's, on row-graded,
+    ill-conditioned designs: A = [[1, 0], [2^-100, 2^200]] with b = (1, 2^300) gave x₀ = 1, exact, and gives −0
+    (both normwise backward stable). qr of a matrix with an entry near DBL_MAX beside a column tiny against it can
+    return ±∞ in R where the exact entry is finite (94 of the differential's qr cases). And 203 acosh and 18 asinh
+    results that 1.3.0 rounded correctly are one ulp off (Fixed — f64 math). Known gaps has the first two.
+  - **Unchanged:** the pointer walks, fmod's ten-binade step, cosh's single exp, the inlined classification and
+    helpers, and every private-constant change; f32 cbrt, trunc, min, max, clamp and the comparators (all 2^32
+    patterns, or 20 million pairs and 10 million triples, signalling NaNs aside); f32 tanh_cr and tanh_fast (all
+    2^32 patterns).
+- **Toolchain:** pin unchanged at cyrius 6.7.18; `lib/` and `cyrius.lock` unchanged, `cyrius.cyml` only in its
+  comments.
+
+### Security and memory safety
+
+- **`ganita_mat_lu` and `ganita_mat_cholesky` overwrote the heap and returned success** (F001, CWE-787). Through
+  1.3.0 both took n from m alone: a 1×1 or 2×8 `out_lu` for a 4×4 m had factor bits written over the next
+  allocation's header, and lu returned success; a 1×2 `out_l` for a 3×3 m was zero-filled for 9 words, and cholesky
+  returned 1. Both now return 0, with nothing written, unless the out-param is n×n; no other matrix out-param was
+  unchecked. A flat array (`out_piv`, `b`, `out_x`, `out_vals`, `out_sigma`, a scratch, the data of `from`,
+  `set_row` and `set_col`, `dot`'s arrays) carries no length: its length is the caller's guarantee, as the docs
+  and SECURITY.md now say.
+- **Null pointers no longer fault** (F003): `frobenius`, `max_norm` and `dot` (n > 0) return NaN, `from` returns
+  null before allocating, `print` returns −2, and `set_row` and `set_col` with null data return −2; each
+  dereferenced it. `ganita_mat_rows` and `_cols` remain unchecked accessors, like `get` and `set` (SECURITY.md).
+- **`ganita_mat_submatrix` read outside the matrix** (F020; CWE-190 into CWE-125). An inverted range was refused
+  only because r1 − r0 came out non-positive, and that subtraction wraps: `submatrix(m, 2^63 − 1, 0, −2^63, 3)`
+  passed with an extent of 1 and returned a well-formed 1×3 read from near m. The order of the ends is now checked.
+- **Overlapping out-params are refused** (F006), each in its function's failure shape: qr's `out_q` and `out_r`,
+  any two of svd's `out_u`, `out_sigma` and `out_vt`, eigen_sym's `out_vals` and `out_vecs`, lu's `out_piv` and
+  `out_lu`, inv_into's scratch over `out` or m, det_into's over m, and cholesky's `out_l` partly over m. Through
+  1.3.0 `qr(A, Q, Q)`, `svd(A, U, s, U)` and `inv_into(A, B, B)` returned success with a wrong answer, and
+  `eigen_sym(B, v, v)` returned 9 with v's header overwritten by eigenvalue bits. The documented in-place forms,
+  which SECURITY.md lists, are not overlaps.
+- **`LINALG_EPS` is checked** (F005): finite, ≥ 0 and < 1. lu (and through it det, det_into, inv and inv_into),
+  gaussian_elim, qr, least_squares, eigen_sym, pseudo_inv and condition refuse any other value at entry, before
+  writing or allocating. Under a NaN or +∞ factor 1.3.0's qr returned 0 with R = A and Q = I and least_squares a
+  wrong x with status 0; under a NaN or negative one lu called [[1, 2], [2, 4]] non-singular and a 1×1 eigen_sym
+  rotated at an index past its matrix, a write out of bounds.
+- **Refusals allocate and write nothing** (F078, F081): inv, pseudo_inv, rank and condition refuse non-finite
+  input before allocating (a refused 8×8 cost 720, 1,120, 64 and 64 bytes), and qr and eigen_sym take their
+  working memory before their first write, so a −1 leaves the out-params as the caller had them.
+- **`GANITA_MAT_MAX_ELEMS` is a `const`** (F004), with the same value. As a `var`, one assignment or a second
+  top-level declaration ("last definition wins") could lift the CWE-190 guard: with the cap at 2^63 − 1,
+  `ganita_mat_new(2^30, 2^31)` wrapped its byte count to 16 and zero-filled off the heap. Assigning it, taking its
+  address or redeclaring it is now a compile error. So a program that includes this bundle beside cyrius 6.7.18's
+  own `lib/ganita.cyr` (ganita 1.2.15) no longer compiles, in either order ("'GANITA_MAT_MAX_ELEMS' is already
+  declared as a top-level const"), where through 1.3.0 the two copies drew one duplicate-function warning per
+  shared function and the last definition won.
+- **Thread safety is documented** (F080, F043), in SECURITY.md's new section and at `LINALG_EPS`: `LINALG_EPS` is
+  one process-wide variable, to be set before threads start; a held scratch or out-param belongs to one call at a
+  time; matrices are not locked; and the one global written at run time is the test counter of the hypot_cr slow
+  path, which no result reads.
+
+### Fixed — linear algebra contracts
+
+- **`ganita_mat_least_squares` has a rank verdict** (F011): −2, before `out_x` is written, when a column's part
+  orthogonal to the earlier ones is at most LINALG_EPS·min(max|a_ij|, ‖a_k‖), that is when the design is
+  rank-deficient or numerically so at LINALG_EPS. Through 1.3.0 it returned 0: A = 0 gave x = (NaN, +∞),
+  [[1, 1], [1, 1], [1, 1]] with b = (1, 2, 3) gave (−1.1e15, 1.1e15), and an exactly full-rank but numerically
+  dependent 3×3 came back with a relative error of 7. Full column rank is now a documented precondition;
+  `ganita_mat_pseudo_inv(A)`·b is the minimum-norm solution.
+- **`ganita_mat_cholesky(A, A)` factors in place** (F002), as LAPACK's dpotrf does, bit-identical to out of place.
+  Through 1.3.0 it zeroed A before reading it and called every SPD A "not positive-definite".
+- **`ganita_mat_rank(A, +∞)` is −2** (F015), as `eq` and `is_symmetric` refuse that tolerance. The idiom the docs
+  recommend, LINALG_EPS·frobenius(A), overflows to +∞ for a full-rank 0.75·DBL_MAX·I₂ whose σ₁ is finite, and rank
+  answered 0.
+- **`pseudo_inv`, `rank` and `condition` take a wide A** (F016), through Aᵀ without forming it, bit for bit the
+  transpose route; `svd` keeps −2. least_squares sent under-determined callers to pseudo_inv, which refused them.
+- **The failure NaN is 0x7FF8000000000000 on every target** (F025): trace's, det's and condition's (x86_64 gave
+  0xFFF8000000000000), and the new null-guard NaNs of frobenius, max_norm and dot.
+- **`ganita_mat_print`** (F019) prints an entry whose hundredths overflow i64, |v| from about 9.22e16, in
+  `fmt_float(v, 2)` form. 1e17 printed as 9223372036854775807/100, and so did 1e300: the text +∞ had printed
+  before 1.2.12.
+- **Documented** (F018, F021, F048): what "singular" means in each family, and that the families can disagree
+  about one matrix; that eigen_sym's values come back unsorted, in the converged diagonal's order (diag(1, 5, 3)
+  gives (1, 5, 3)); and every allocating function's bytes per call.
+
+### Fixed — linear algebra range and accuracy
+
+- **The lu family and gaussian_elim watch each elimination step** (F010).
+  - **Before:** a step whose result passed DBL_MAX, from the input's own size or from pivot growth, overflowed.
+    inv([[1e308, −1e308], [1e308, 1e308]]) was [[1e-308, 0], [−0, 0]] for an exact 5e-309·[[1, 1], [−1, 1]],
+    det(1e308·[[1, −1, −1], [1, 1, 1], [1, 1, 0.5]]), condition 9, was 0.0, and gaussian_elim of the first with
+    b = (0, 2e307) returned 1 with x = (0, 0) for (0.1, 0.1).
+  - **Now:** a step that can overflow is first computed without storing. If it would, the factor moves into the
+    working scale A·2^-64 at that step and the elimination goes on there; U comes back ±∞ only for an exact entry
+    above DBL_MAX. W₂₆ (unit diagonal, −1 below it, last column 1) times 2^999 factors as times 2^1001 does: det
+    +∞, its exact 2^25999 rounded, and inv exact. An elimination that overflows in the working scale too is refused
+    (lu, inv_into and gaussian_elim 0, inv null, det NaN; W₉₀·2^999), and a pivot the move rounds to 0, finished or
+    the step's own, makes the matrix singular (lu 0, det 0.0, inv null): that needs `LINALG_EPS` = 0, or growth
+    past about 2^1995.
+  - **The inverse after a move:** inv and inv_into check every column before writing. A column that overflows as
+    2^64·A⁻¹ is solved again against 2^-64·e_k, in A's own scale, and one that overflows even there refuses the
+    inverse (inv null, inv_into 0, nothing written, in place too) though lu factors the matrix: an entry above
+    DBL_MAX, or a product past about 2^1088. Under `LINALG_EPS` = 0, blockdiag(2^1023·[[1, 1], [1, −1]], 2^-1000)
+    gives inv[2][2] = 2^1000 with zeros above it, where 1.3.0 had that column right and the 2×2 block wrong.
+  - **Unchanged:** an elimination that did not overflow in 1.3.0 keeps its bits, at any input scale, and so does
+    an inverse from a factor that never moved (Known gaps). Moving down rounds an entry below 2^-958 once (one at
+    or below 2^-1011 to 0).
+- **gaussian_elim and least_squares watch their back substitution** (F010, F014). An x_i that comes out ±∞ or NaN
+  moves the rest of the substitution down by 2^-64 (least_squares first back to b's own scale where A was lifted)
+  and row i is solved again. The components already solved keep their values and each is scaled back once at the
+  end, so a component above DBL_MAX is ±∞ and every component solved before the first move is the unwatched
+  substitution's: 2^1022·[[1, 1], [1, 1 + 2^-27]] with b = (2^999, 1.5·2^999) gives (−7.99999988, 8), not
+  (−∞, 8), and diag(1, 2^-30) with b = (1, 2^1000) gives (1, +∞), not (NaN, +∞). A move rounds, once, what it
+  takes into the subnormals: the b entry of each row still to solve, an earlier component's product in a later
+  sum, and during gaussian_elim's elimination b's column (Known gaps). The refusal (gaussian_elim 0; least_squares
+  −2, `out_x` untouched) comes when the substitution, or gaussian_elim's b column after its move, overflows even
+  with the 2^64 of room. A component above about 2^1088 always does — 1.3.0's least_squares returned 0 with
+  (NaN, +∞) for diag(1, 2^-600) and b = (1, 2^1005) — and so can a representable solution of a strongly graded U
+  or under pivot growth in b: U = [[2^984, 2^1023, 0], [0, 2^984, 2^1023], [0, 0, 2^984]] with b = (0, 0, 2^1023),
+  x = (2^117, −2^78, 2^39), is refused though lu factors U, and solved exactly at 2^-100 times the system.
+  lu_solve and cholesky_solve do not watch theirs (Known gaps).
+- **det carries a separate exponent** (F013) once a partial product leaves the normal range: diag(1e11 ×29,
+  0.2 ×20) was +∞ for a determinant near 1.05e305, and diag(2e-6 ×57, 1e6 ×3) was 0.0, "singular", for 1.44e-307,
+  with lu's sign 1. A determinant whose partial products all stay normal keeps its bits, and so does one whose
+  partial products were all exact (a subnormal pivot times ±1): the exponent is applied inside the last product,
+  which rounds once, into the subnormals included. 0.0 and ±∞ are still what
+  a determinant out of range rounds to (1e-20·I₁₇ gives 0.0): lu's sign, or condition, says whether A is singular.
+- **eigen_sym near DBL_MAX** (F009): past 2^(1022 − k), k = ⌈log₂ n⌉, the working copy is scaled by 2^-s, s = k + 2
+  rounded up to even, and the values are scaled back, so an eigenvalue above DBL_MAX is ±∞, never NaN. Through
+  1.3.0 [[−1e308, 1e308], [1e308, 1e308]] gave NaN values with status 1 (exact ±1.414e308), [[0.5e308, 1e308],
+  [1e308, 0]] values 17 % and 28 % off, and 2^1021 times the 10×10 [[0, J₅], [J₅, 0]] values 0.1 % off.
+- **eigen_sym's rotation keeps its coupling for a large θ** (F012): past |θ| = 2^27, t = 1/(2θ) without forming θ²,
+  and a θ that overflows takes t = a_pq/(a_qq − a_pp). Above about 2^512 θ² overflowed and t was ±0:
+  [[1e200, 0.1], [0.1, 1e-200]] gave (1e200, 1e-200) for an exact 9.9e-201. The bits are 1.3.0's wherever θ² was
+  finite; where it overflowed, the values, vectors and rotation count can change, which is common with
+  LINALG_EPS = 0 and with widely graded matrices, not only near DBL_MAX.
+- **qr and least_squares also judge a column against its own norm** (F017). A column is reflected when its tail
+  exceeds LINALG_EPS·max|a_ij|, 1.3.0's test, or else LINALG_EPS·‖a_k‖. Through 1.3.0 a full-rank column whose
+  entries all sat below 1e-12 of max|a_ij| was never reflected: [[1, s], [1, 2s], [1, 4s]], s = 1e-13, kept
+  R[2][1] at 14 times |R[1][1]|, least_squares of it with b = (0, 0, 1) gave x = (3.52, −1.37e13) for
+  (−0.5, 3.57e12), and qr([[1e-13, 1], [1e-13, 1]]) had max|Q·R − A| = 2.0e-13 (now 3.3e-16). No column 1.3.0
+  reflected is skipped. Reflecting one 1.3.0 skipped is not always closer: on a row-graded, ill-conditioned design
+  it can lose a component 1.3.0 solved exactly, and beside an entry near DBL_MAX it can leave ±∞ in R for a finite
+  exact entry (Bits; Known gaps).
+- **qr and least_squares at the subnormal end** (F014): a matrix below 2^-900 is factored as A·2^960, exactly.
+  least_squares lifts b with it, by the largest 2^e ≤ 2^960 that keeps b at or below 2^1000, and Q^T·b's first n
+  words again after the reflections, so its working x' stays near x: diag(2^-910, 2^-910) with b = (2^41,
+  1.1·2^-1022) is exact.
+  qr([[3e-320, 1e-320], [4e-320, 2e-320]]) had max|QᵀQ − I| = 7.3e-5, a deep-subnormal 3×2 had max|Q| = 1.0204
+  (now below 1, with Q·R exact), and least_squares of [[2e-320, 1e-320], [1e-320, 3e-320]] with
+  b = (1e-320, 2e-320) was 1.5e-4 off (0.2, 0.6).
+- **Checked:** the moved results against exact arithmetic (fractions, or 3000-digit decimals). Differentials
+  against 1.3.0 (163,000 seeded calls; 14,400 and 8,528 matrices across the range) found changes only in the
+  classes listed under **Bits**, and a differential of 148,147 calls before and after the pointer walks found none.
+  The audit report's whole-API differential, run after the merge (200,000 matrix cases, at the default
+  `LINALG_EPS` and at 0, out of place and in every documented in-place form), found changes only in those classes
+  too, and the two outcomes under Known gaps.
+
+### Fixed — f64 math
+
+- **`ganita_f64_pow` was up to ~710 ulp off for |y| > 2^31 with x within 2^-20 of 1** (F022), and some results were
+  +∞ for a finite answer, or finite past overflow. fdlibm's branch takes x − 1 to have 20 trailing zeros, so that
+  ivln2_h·(x − 1) is exact; the product rounds whenever x − 1 has more than 29 significant bits, and |y·log₂ x|
+  carries that error into the exponent. x − 1 is now split so the product is exact. Over about 360,000
+  MPFR-checked inputs from the band the largest error falls from 710 to 0.80 ulp (0.83 at an input outside that
+  sample, whose bits did not move), the correctly rounded share rises from 69.4 % to 93.6 %, and the 53 spurious
+  +∞ and 15 spurious finite results are gone; 2 of the 94,813 results that moved went farther from MPFR,
+  subnormal ones at a rounding midpoint. Where x − 1 has at most 29 significant bits the bits are 1.3.0's.
+- **`ganita_f64_hypot` no longer overflows just below DBL_MAX** (F023). Its scaled form is up to about 1.9 ulp off,
+  so within about 1.4 ulp below DBL_MAX its rounding could pass the overflow threshold:
+  hypot(0x7FA1FC2E756694D4, 0x7FEFFAF1BF665EB8), DBL_MAX − 0.88 ulp, was +∞. A +∞ from that form is now recomputed
+  in double-double, and overflow decided exactly against DBL_MAX + ½ ulp (`_gn_hypot_top`: plain arithmetic, no
+  call into the tier). Against an exact integer oracle: 0 wrong results on 99,329 rare-path pairs, and 19,085
+  spurious +∞ gone among 349,759 pairs near DBL_MAX; only results that were +∞ change. A test row that called
+  hypot(3e-116, 4e-116) exact now says it pins bits 0.8 ulp below the exact value.
+- **`ganita_f64_asinh` and `ganita_f64_acosh` take ln(2|x|) on (2^26, 2^1023)** (F024), one rounding where
+  ln|x| + ln 2 took two. They were up to about 0.98 ulp off there and stepped down an ulp across 2^26; they are
+  now monotone across it, and within 0.500 ulp on the repair's MPFR sample. Not everywhere: the audit report's
+  whole-API differential measured 0.5134 ulp for acosh just above 2^26, where ln(2x) leaves out acosh's −1/(4x²),
+  about 1/64 ulp there, and 0.5003 for asinh; 203 acosh and 18 asinh results that 1.3.0 rounded correctly are now
+  one ulp off.
+- **NaN conventions** (F025, F026), stated in the module header. A NaN made from non-NaN arguments is
+  0x7FF8000000000000 on every target (the f32 forms give 0x7FC00000): asin and acos outside [−1, 1], acosh below 1,
+  atanh outside [−1, 1], tan(±∞), pow of a negative base to a non-integer. A NaN argument comes back quieted, sign
+  and payload kept; through 1.3.0 sinh, cosh, tanh, cbrt, acos, acosh, atanh, atan2 and hypot returned a
+  signalling one as it was, and pow returned a fresh NaN. With two NaN arguments pow returns its base's, atan2 y's
+  and hypot x's. fmod keeps glibc's bits.
+- `ganita_f64_hypot`'s doc no longer says "no overflow protection", stale since 1.2.4 (F028).
+- **Checked:** everything else in math_advanced keeps 1.3.0's bits over 14 million inputs (1 million per
+  function), 1.8 million f32-forwarder inputs and 1.2 million fmod pairs, and x86_64 and aarch64 agree on every NaN
+  and every pure-arithmetic result.
+
+### Fixed — f32 tier
+
+- **`ganita_f32_hypot` is correctly rounded** (F031). The legs square exactly in binary64, one sqrt follows, and a
+  value on a binary32 rounding boundary is settled exactly (TwoSum, Sterbenz). 1.3.0 narrowed `ganita_f64_hypot`
+  and misrounded at and near binary32 midpoints: about 1 exact tie in 8, 11,874 of 44,903 constructed
+  near-midpoint pairs and 625 of 1,350,001 MPFR rows. hypot(0x7F7FC5D0, 0x7D2C8FF8), exactly the overflow
+  threshold 2^128 − 2^103, was FLT_MAX instead of +∞. It now has 0 mismatches against MPFR (those 1,350,001
+  rows), against exact verdicts (633,111 constructed rows) and against `ganita_f32_hypot_cr` (30,003,267 pairs).
+  The NaN and ∞ rules are unchanged.
+- **Signalling NaNs come back quiet** (F027; IEEE 754 §6.2), sign and payload kept, from exp, exp2, cbrt, sign,
+  clamp (for a NaN x), and min and max (when both operands are NaN). abs and neg stay sign-bit operations.
+- **A domain error is 0x7FC00000 on every target** (F025, completed by the integrator): sqrt, ln and log2 of a
+  negative number (−∞ included) and sin and cos of ±∞ return it themselves. Through 1.3.0 they returned the
+  builtin's default NaN narrowed, 0xFFC00000 on x86_64 and 0x7FC00000 on aarch64; ±0 and NaN arguments are
+  unchanged (sqrt(−0) = −0, ln(−0) = −∞). The TIER 0 operators (add, sub, mul, div, and lerp on them) keep IEEE
+  arithmetic's own NaN, as C's float operators do. 17 rows pin it, the same on x86_64 and aarch64.
+- **`ganita_f32_clamp`'s doc is exact about zeros** (F035). In the order −0 < +0, a zero x below a zero lo or above
+  a zero hi takes the bound's sign: clamp(−0, +0, 1) = +0 and clamp(+0, −1, −0) = −0, where Rust, C++ and
+  `f64_clamp` keep x. A zero x on the inner side keeps its own. lo > hi returns hi, and a NaN bound is ignored.
+  The bits are 1.3.0's; 14 rows pin them, and clamp equals min(max(x, lo), hi) on all 2,744 triples of 14 edge
+  values.
+- **Each binary32 midpoint misround is named** (F030): ln (5 arguments), exp2 (2), atan (2), sin (2), cos (4) and
+  acos (2), plus atan2's subnormal and pow's cases, each doc pointing to the `_cr` form (atan's to the new
+  `ganita_f32_atan_cr`). Call examples are bit patterns: the correctly rounded exp2 is
+  `ganita_f32_pow_cr(0x40000000, x)`. The bits stay: an exact fix needs the tier, or tables that rest on
+  toolchain-dependent scans.
+- **The native-vs-widened note says what can be observed** (F033). One + − × ÷ gives the same bits native or
+  widened (50,000,000 pairs checked), so no single result shows the tier is native; rounding per call does. lerp
+  differs from 1.1.x on about 1 input in 6 (15.7 % of 10^6 triples, a, b, t uniform in [0, 1)), usually by 1 ulp
+  (1.2 % by more), and by far more under cancellation: lerp(1e8, 1, 1) is +0, where 1.1.x gave 1.0. New lerp rows
+  fail on a widened or a fused form.
+
+### Fixed — correctly rounded tier
+
+- **`ganita_f64_hypot_cr` of two NaNs returns x's, quieted, on every target** (F038). impetus's kernel returns x + y
+  there, and aarch64 gives a signalling NaN priority, so for a quiet x and a signalling y it returned y's (9 of 9
+  such pairs under qemu). x86_64's bits are unchanged (a 64-pair NaN grid, and 20 million random pairs).
+  `tests/crmath.tcyr` pins 12 rows of hypot's NaN arguments bit for bit; without the guard, 3 fail on aarch64.
+- **tanh_fast's error bound is a bound** (F040): at most 0.95 ulp below 0.625, 1.35 on [0.625, 2) and 0.57 above,
+  first-order bounds attained to 0.914, 1.3448 and 0.5618 ulp. 1.3.0's 0.83, 1.33 and 0.55 were the maxima of a
+  sample, which 0x3FE4000000193037 exceeds at 1.3448 ulp. `gen_crmath_tests.py` checks its tanh_fast rows against
+  the figures in the doc comment. No bit changed.
+- **The calling convention is stated correctly** (F042): an untyped value crosses by its bits; an unannotated
+  `var y = ganita_f64_<f>_cr(…)` is an f64 binding, so arithmetic and comparisons with y on the left are binary64
+  (`y + 1` leaves y as it is; `load64(&y)` gives the pattern); a typed f64 given to a binary32 function is
+  narrowed; a typed f32 given to a binary64 function is not widened, and nothing warns; only some integer literals
+  warn. ADR 0006 matches.
+- **The binary32 midpoint inventory lists asin's and atan's two each** (F044), in `src/crmath_api.cyr` and
+  `scripts/oracle/f32_midpoints.py`.
+- **`tests/crmath.tcyr` carries its own includes** (F075), `lib/io.cyr` among them, and builds with
+  `cyrius build --no-deps`; CI builds it so.
+
+### Added
+
+- **`ganita_mat_det_into(m, scratch)`** (F048): det's bits with 0 bytes allocated, on a held
+  `ganita_mat_inv_scratch_bytes(n)` scratch. det allocates 16 + 8n(n + 1) bytes a call, 112 B at 3×3.
+- **`ganita_mat_singular_values(m, out_sigma)`** (F082): the values-only SVD for any shape, svd's σ bit for bit.
+- **`ganita_f32_sinh`, `_cosh`, `_tanh`, `_asin`, `_acos`, `_asinh`, `_acosh`, `_atanh`** (F034): f32 twins of the
+  f64 functions (widen, `ganita_f64_*`, narrow), so every f64 transcendental now has one. Within 1 ulp, not proven
+  correctly rounded; their docs point to `ganita_f32_asin_cr`, `_acos_cr`, `_tanh_cr` and `_tanh_fast`.
+- **`ganita_f64_atan_cr`, `ganita_f32_atan_cr`** (F083; the atan half of roadmap G-6): the tier's correctly rounded
+  atan2 at (x, 1). 0 mismatches against MPFR on 1.2 million arguments in each format, and on 200,038 binary64 ones
+  with the accurate path forced. The scan of all 2^32 binary32 arguments finds two midpoints, ±0x3D8D6B23,
+  tie-broken to ±0x3D8D31C3 (`ganita_f32_atan` gives ±0x3D8D31C2). The tier is now 17 functions in both formats.
+- **Example 06** (F056), `docs/examples/06-correctly-rounded-and-allocation-free.cyr`: the `_cr` tier in both
+  formats, called untyped and typed; exact fmod; tanh_fast; and inv_into with held scratch beside an in-place
+  lu_solve, the heap measured to show no growth.
+- **Tests:** 634 new assertions in `tests/ganita.tcyr` and 737 in `tests/crmath.tcyr`. Linear algebra: out-param
+  shapes, overlaps, null guards, the LINALG_EPS refusals, exact failure-NaN bits, the range and overflow watches,
+  eigen_sym's phase 2 and zero-diagonal rule (F062), gaussian_elim's scale over all of A (F065), inv_into's out
+  shape per dimension (F060), the zero matrix (F064), cholesky_solve's zero diagonal (F066), 1.3.0 bit-identity
+  pins (F073) and pinned hashes over the pointer walks. f64: the NaN conventions, pow's band, hypot on both sides
+  of the overflow threshold, asinh and acosh across 2^26, fmod's NaN x, |x| = |y|, subnormal and ten-binade paths
+  (F063), pow past |y| = 2^64 and at z = 1024 (F068). f32: the twins against MPFR, hypot's 40,000 near-midpoint
+  pairs judged in integers (1.3.0 misrounded 309), lerp rows a widened or fused form fails, the comparators' NaN
+  guards and sign steps (F069), clamp's zeros. The tier: rows reaching every fallback site of each binary64
+  function, each candidate of a two-candidate site wrong for some row (F058; 36 of 36 site mutants killed),
+  tanh_fast's golden rows (F061), asin across 2^-26 (F067), atan, hypot's NaN pairs and typed-boundary canaries.
+- **Benchmark rows:** 32 in `tests/ganita.bcyr` (lu, det_into, inv_into, cholesky and qr at 40×40 and
+  gaussian_elim at 40×41; lu, det and det_into at 3×3; least_squares at 400×40; singular_values at 20×20; copy,
+  transpose, submatrix and is_symmetric at 100×100; fmod's widest gap and random patterns; asinh, cosh, hypot and
+  pow; the rewritten f32 functions beside the forms they replaced, and f32 hypot_cr), and atan_cr's in
+  `tests/crmath.bcyr`.
+
+### Changed
+
+- **POINTER POLICY reversed** (F045; [ADR 0008](docs/adr/0008-hot-loops-walk-pointers.md)): the factor and solve
+  loops walk hoisted row and column pointers after checking every shape, as the multiply has since 1.2.4
+  (`src/matrix.cyr`). 1.2.4's reason for confining pointers to the multiply no longer holds (Corrections, below).
+  The accessors stay for setup, cold paths and the O(n²) passes beside an O(n³) one.
+- **Private constants are `const`, and private names leave stdlib's prefixes** (F079). math_advanced holds 71
+  consts (its 61 vars and 10 new), renames 13 `_F64_*` / `_f64_*` names to `_GN_*` / `_gn_*`, inlines
+  `_f64_is_int` and `_f64_int_is_odd` away, and reads private const copies of stdlib's F64_ONE, F64_TWO, F64_HALF,
+  F64_PI, F64_PI_2, F64_PI_4 and F64_LN2, so a consumer that writes those globals no longer moves math_advanced's
+  own arithmetic (the stdlib code it calls still reads them; Known gaps).
+  math_f32's `_f32_key`, `_f32_is_nan` and `_f32_cmp_key` are inlined (F047), and its privates are `_gn_f32_*` /
+  `_GN_F32_*`. linalg's private constants and tanh_fast's Cephes coefficients are const. No `_F64_*`, `_f64_*` or
+  `_f32_*` name is defined in `src/` any more. Bit-identical.
+- **`ganita_f32_tanh_cr` is `ganita_f64_tanh_fast` narrowed** (F037), x itself below 2^-27 and ±1 from 10, with the
+  same bits at all 2^32 arguments: RN64(tanh x) stays at least 5 binary64 ulps from every binary32 midpoint on
+  [2^-27, 10), and tanh_fast is within 1 ulp of RN64. ADRs 0006 and 0007 are amended: tanh_fast must stay within 4
+  binary64 ulps of RN64 at binary32 arguments.
+- **qr and least_squares share one Householder step** (F084), `_linalg_house_step`, bit-identical, without its dead
+  `vnorm > tol` guard.
+- **Cost and range, documented:** `lu_solve` and `cholesky_solve` re-scan a held factor for non-finite words on
+  every call, about a third of a solve at n = 10 to 100 (F049), and do not watch their substitutions;
+  both hypot_cr docs note the slow path's test counter (F043); `ganita_f32_hypot_cr`'s doc points to
+  `ganita_f32_hypot`, which gives its bits on every pair checked (30,003,267), about 14 times faster.
+- **`dist/` regenerated:** `dist/ganita.cyr` grows to 14,526 lines (was 12,451); `dist/ganita.deps` lists the same
+  three leaves, now as alloc, fmt, math.
+
+### Performance
+
+Bit-identical, except where a fix above says otherwise.
+- **The factor and solve loops** (F045), best of 5 interleaved runs on one core, two runs, against the get/set form:
+  lu 1.7–1.9× at 3×3 and 4.6–5.0× at 40×40; det and det_into 1.6–1.7× at 3×3 and 4.5–5.0× at 40×40; inv_into
+  1.6–1.7× and 3.0–3.4×; inv 3.4× at 60×60; cholesky 3.2–3.4× at 40×40; gaussian_elim 5.0–5.2× at 40×41; qr
+  3.4× at 40×40; least_squares 1.8–1.9× at 1000×3 and 3.3–3.5× at 400×40; lu_solve 1.9–2.0× and
+  cholesky_solve 2.0–2.2× at n = 40; eigen_sym 2.5× at n = 20, 2.9–3.5× at 40 and 2.9–3.0× at 80. Control rows
+  of untouched code (mat_mul, rank, svd, copy) read 0.97–1.06×. A 148,147-call differential found 0 differences.
+- **The whole-matrix walks** (F020): copy, neg and submatrix skip the zero fill, and mat_new's fill, from, add, sub,
+  scale, transpose, copy, neg, submatrix, max_norm and is_symmetric walk pointers. Best of 10 interleaved runs at
+  100×100 against 1.3.0: submatrix 6.5×, transpose 5.7×, max_norm 4.1×, is_symmetric 3.4×, copy 2.9×, neg 2.5×,
+  mat_new 1.7×, from 1.6×, add 1.4×, scale 1.25×. pseudo_inv's raw allocation measured 0.97–1.03× and was not
+  taken.
+- **f64**, on x86_64, interleaved against the 1.3.0 bodies:
+  - `ganita_f64_fmod` (F007) takes one exact `(mx << 10) % my` per ten binades of exponent gap where 1.3.0 stepped
+    one binade at a time. In thread CPU time on Zen 3, best of 25: fmod(DBL_MAX, 2^-1074) 4.4 → 0.67 µs (6.6×)
+    with the core's SMT sibling idle, 9.1 → 0.79 µs (12×) with it busy; random finite bit patterns 0.77 →
+    0.13 µs. A gap of 10 binades or fewer is up to 8 % slower (one more compare). Bit-identical to 1.3.0 and to
+    glibc on 1.2 million pairs covering every gap from 0 to 2097.
+  - asinh 1.33–1.35× above 1e8 (99 → 74 ns), cosh 1.17–1.20× on [22, 500) and 1.32× on [500, 709) (95 → 71 ns)
+    (F029); hypot 1.49× (68 → 46 ns) and pow 1.17–1.19× (342 → 292 ns), classifying their arguments inline on the
+    magnitude bits (F046).
+- **f32**, the bench rows, pinned, three runs, ns a call against the 1.3.0 form (F031, F032, F036, F047): hypot
+  14–16 vs 40, and about 14× faster than hypot_cr's 200–208; cbrt 59–61 vs 131–136, deciding its own binary32
+  rounding; trunc 3.2–3.7 vs 14.0–14.3 on negative inputs, now one f64_trunc; clamp to [0, 1] 10.1–10.4 vs 43–48
+  and min 8.1–9.2 vs 20.0–20.7, with the NaN test and ordering key inline.
+- **`ganita_f32_tanh_cr`** about 2× faster on [−3, 3] (F037).
+
+### CI, fuzzing and tooling
+
+- **A real fuzz harness** (F008; roadmap G-1). `tests/ganita.fcyr` was a `cyrius init` scaffold that passed by doing
+  nothing. It is now seeded and deterministic: 8 seeds × 15,000 iterations, 2,166,538 calls and 9,180,156 contract
+  checks over 14 families of calls, round-robin in 15 slots (the LU family takes two), with n = 1..8, valid shapes
+  with adversarial values (range ends, subnormals, ±0, NaN payloads, ±∞, singular and graded matrices). It checks
+  ADR 0001's vocabularies, ADR 0004's refusals with nothing written, backward-error bounds, the documented
+  bit-identities, fmod against an exact integer reference, the f64 functions against the `_cr` tier and the f32
+  arithmetic against the same operations in f64; it asserts a floor of 5 million checks and prints a digest. CI runs
+  it as `cyrius fuzz --poison`, which redzones every heap block, and the harness sweeps the redzones after every
+  call: 0 failures, and 0 over 48 seeds (12,998,214 calls, 55,077,417 checks), plain and poisoned.
+  - Its bounds tightened as 1.3.1's fixes landed: Q's entries at every scale (F014), pow within 1 ulp of pow_cr for
+    every y (F022), hypot within 2 ulp everywhere (F023), rank(A, +∞) = −2 (F015), and no NaN in a success from
+    gaussian_elim or least_squares. qr's and least_squares' residual bounds keep a LINALG_EPS term by design.
+    gaussian_elim's verdict is lu's, except that it may refuse a system whose substitution, or b's column, overflows
+    even with 2^64 of room, which the harness accepts only where lu_solve of the same b gives a non-finite component
+    or one of at least 2^1000; inv_into's refusal of an inverse that overflows after a move is accepted only where
+    lu_solve of a unit vector does the same.
+- **New CI steps:** the suites in poison and bounds-checked mode; the fuzz harness under `--poison`, in place of the
+  plain run; every archived repro built and run to exit 0 (F071); the MPFR oracle's self-checks;
+  `gen_crmath_tests.py --check`, which now ignores the MPFR version its header names, and
+  `vendor_crmath.py --check`; `cyrius audit`; a `--no-deps` build of `tests/crmath.tcyr` (F075); a self-test that
+  the warning gate still fires; and a guard against tracked Python bytecode (F039). The examples build with
+  `--no-deps` (F052).
+- **The warning gate missed a build's first warning** (F057), which `cyrius build` prints on its progress line. CI
+  and `scripts/consumer-check.sh` match `(^|[[:space:]])warning:` in every build-like step, the bench step now
+  included (its one warning, a discarded `#must_use` result, is fixed).
+- **CI installs the toolchain through `scripts/install-cyrius.sh`** (F076), which verifies the release's
+  Ed25519-signed SHA256SUMS against a pinned key, checks the tarball against it, and runs the installer shipped
+  inside that tarball; through 1.3.0 CI piped `main`'s install.sh into sh. Workflow tokens are read-only, only the
+  release job may write, and checkouts no longer keep the token in `.git/config`.
+- **Releases publish `dist/ganita.cyr`, `dist/ganita.deps` and SHA256SUMS** (F077), after checking the bundle's
+  version header against the tag; through 1.3.0 they uploaded `build/*`, the smoke binary.
+- **`.github/workflows/aarch64.yml`** (F070) cross-builds the suites and runs them under qemu-user, weekly and on
+  demand. It is not a merge or release gate.
+- **`scripts/vendor_crmath.py --check`** verifies a sha256 record of `src/crmath.cyr` and `src/crmath_data.cyr`
+  first, so a hand edit fails without the sibling repos checked out, where it exited 0 "unverified" (F059).
+- **Scripts:** `bench-history.sh` parses bench names that contain `: ` and appends nothing from a failed run (F072);
+  `coverage-honest.sh` runs Python isolated (`-I -B`), so a stray `glob.py` no longer turns the count into 0/0, and
+  its header carries no count to go stale (F074, F055). A tracked `scripts/oracle/__pycache__/*.pyc` is removed and
+  Python bytecode is ignored (F039).
+- **Oracles:** atan joins `mpfr_ref.py`, `cr_verify.py` and the binary32 midpoint scan, and `cr_verify.py` fails a
+  binary64 function whose accurate path is never reached.
+- **The suites' own hygiene:** `cyrius audit` checks `tests/` too, and seven test helpers gained the doc comments it
+  requires; `t_ulps` counts values of opposite sign as far apart; a bench row no longer discards a `#must_use`
+  result.
+
+### Documentation
+
+- **Examples check what they print** (F050): each exits 1 on a wrong result, so CI's examples step fails on a wrong
+  answer, not only on a crash, and example 04's pseudo-inverse check catches a NaN its maximum used to drop.
+  Example 03 shows least_squares' −2 for a rank-deficient design, with `out_x` left as it was, and the
+  pseudo-inverse's minimum-norm solution instead (F011). Example 05 shows that one f32 operation gives the same bits
+  native or widened, contrasts a per-call chain with an f64 accumulator, checks lerp against exact values (F033),
+  and no longer writes NUL bytes into its output. The examples build with `--no-deps`.
+- **README's Consuming section** (F053): vendor `dist/ganita.cyr`, which each GitHub release now attaches, and keep
+  `ganita` out of `[deps].stdlib`, because the toolchain's own `lib/ganita.cyr` trails the release (cyrius 6.7.18
+  carries 1.2.15), and from 1.3.1 the two copies together do not compile (F004, above). getting-started points
+  there. README also points to SECURITY.md's thread-safety section.
+- **CONTRIBUTING.md and docs/guides/getting-started.md list the gate as ci.yml runs it** (F051), and the guides,
+  examples and test headers no longer say that `cyrius build` skips `[deps].stdlib` for a file with its own
+  includes (F052).
+- **docs/examples/README.md** explains how values cross the typed `_cr` boundary (F056) and names all eight `[lib]`
+  modules; getting-started's module order, layout table and `_compat` claim are corrected (F028).
+- **SECURITY.md:** the out-param and flat-array contract, the overlap rule and its in-place exceptions,
+  `LINALG_EPS`'s valid range, the thread-safety section, rows and cols as unchecked accessors, why get and set stay
+  unchecked now that ganita's own loops walk pointers, and its size example (F001, F006, F028, F045, F080).
+- **ADRs:** a new one, [0008](docs/adr/0008-hot-loops-walk-pointers.md), records that the hot loops walk pointers
+  after their shape checks (F045). Amended for 1.3.1:
+  - 0001 for what its codes now cover (the new contract refusals, least_squares' −2, gaussian_elim's 0, det and
+    det_into, one failure NaN), with its status line, its four 1/0 exceptions and its Consequences bullet
+    corrected (F055);
+  - 0002 for the `const` cap (F004);
+  - 0004 for `LINALG_EPS` and rank's tolerance as operands, refusal before allocation and the range work, with
+    `inv_into`, `det_into` and `singular_values` among its judges (F055), and for the qr case near DBL_MAX that
+    breaks its rule (Known gaps);
+  - 0006 for atan, the calling convention, `ganita_f32_tanh_cr`, `ganita_f32_hypot`'s changed bits, hypot_cr's
+    NaN pair and counter, and the vendor check; 0007 for tanh_fast's bound, the binary32 tanh_cr built on it, and
+    why both tanh_fast forms stay untyped (F037, F040, F041, F042).
+- **Notes in older documents**, dated and left otherwise as written: the 1.2.3 audit report's evidence that the
+  f32 tier is native (`ganita_f32_add(2^24, 1) = 2^24`, which a widened form gives too; F033), the archived
+  LINALG_EPS issue's 1.2.4 banner (the least_squares half closed only in 1.3.1), the archived performance backlog
+  (eigen_sym's rotations, hoisted in 1.3.1) and the archived correctly rounded tier issue's counts.
+- **state.md and the roadmap** are brought to 1.3.1. The roadmap closes G-1 and atan's half of G-6, and its *Later —
+  recorded at 1.3.1* lists what this release left (G-8 to G-18) and the upstream items.
+- **Dead links** to issue files since moved to `issues/archived/` are fixed in src, tests, scripts and eight repros
+  (F054). Two repros that called private helpers 1.3.1 renamed carry their own bit tests.
+
+### Corrections to earlier entries
+
+The entries below are left as written; these are the places where they are wrong.
+- **[1.3.0], "Where it comes from":** `src/crmath_data.cyr` holds 8 tables and 57 constants, 65 in all, not "65
+  tables" (F055).
+- **[1.3.0], tanh_fast's accuracy:** "at most 1.33 ulp against MPFR over 2,000,000 arguments" was a sample maximum
+  (0.83, 1.33 and 0.55 ulp in the three bands), and the tails exceed it: 1.3448 ulp at 0x3FE4000000193037. The
+  bounds are 0.95, 1.35 and 0.57 ulp (F040). `ganita_f64_tanh`'s 2.09 was its maximum on the same sample; its worst
+  known error is 2.18 ulp, near 0.23.
+- **[1.3.0], "Signatures":** values cross by their bits only while untyped. An unannotated `var y =
+  ganita_f64_<f>_cr(…)` is an f64 binding whose arithmetic and comparisons are binary64, a typed f64 given to a
+  binary32 function is narrowed, and a typed f32 given to a binary64 function is not widened (F042).
+- **[1.2.13], "`rank` still accepts a tolerance of +∞ (answer 0)":** reversed. rank(A, +∞) is −2, because the
+  tolerance the docs recommend overflows to +∞ for ordinary full-rank input (F015).
+- **[1.2.8], "`pow` is within 1 ulp everywhere":** not for |y| > 2^31 with x within 2^-20 of 1, where its fdlibm
+  branch was up to about 710 ulp off from 1.2.8 through 1.3.0; the 1.2.8 sweeps never sampled the band where the
+  error shows (F022).
+- **[1.2.4], "The pointer rewrite is deliberately confined to that one loop — it is the only O(m·n·k) one":** the
+  factorizations are O(n³) too, and walking pointers there measured 2.9–5.2× at n = 40 with the same bits. 1.3.1
+  reverses the policy (F045, [ADR 0008](docs/adr/0008-hot-loops-walk-pointers.md)).
+- **[1.2.3], "Fixed — the out-of-bounds class"** (its audit report: "This sweep closed the class"): lu's and
+  cholesky's out-params stayed unchecked (F001), and a submatrix window whose extent wraps i64 still read outside
+  the matrix (F020). Its "Null arguments were dereferenced throughout. Gated everywhere." missed frobenius,
+  max_norm, dot, from, print, and set_row and set_col's data (F003).
+- **[1.2.2], "the auto-prepend is skipped once a file has includes":** not at the 6.7.18 pin. `cyrius build`
+  prepends `[deps].stdlib` to a file with its own includes, and `cyrius test` does too unless `[build]
+  test_standalone = true`; only a `--no-deps` build proves a file's include list (F052).
+- **[1.2.0], `ganita_f32_lerp`:** its results differ from 1.1.x on about 1 input in 6, sometimes by far more than
+  1 ulp, not "by 1 ULP"; and neither the assertion that pins `lerp(a,b,t) == add(a, mul(sub(b,a), t))` nor the
+  `add(add(2^24, 1), 1)` pair can tell native arithmetic from a form widened per call. 1.3.1 adds lerp rows that
+  can (F033).
+
+### Known gaps
+
+The main ones. [`docs/development/state.md`](docs/development/state.md)'s Known gaps and the audit report's *New
+known gaps* have the rest, and the roadmap's *Later — recorded at 1.3.1* (the G-n items below) what is planned.
+- `ganita_mat_lu_solve` and `ganita_mat_cholesky_solve` do not watch their substitutions: near DBL_MAX a product
+  u_ij·x_j can overflow and leave ±∞ or NaN in x with status 0, as gaussian_elim and least_squares did through
+  1.3.0 (G-9). The inverse of a factor that never moved is 1.3.0's unwatched solve too: an entry above DBL_MAX is
+  ±∞ and can turn others in its column NaN (diag(2^-1000, 2^-1030) gives [[2^1000, NaN], [0, +∞]]; G-10). After a
+  move, inv and inv_into refuse an inverse with a column that overflows even in A's own scale, in range or not,
+  where lu factors the matrix.
+- After a back-substitution move, gaussian_elim and least_squares round once what the move takes into the
+  subnormals, so a component solved after it carries an absolute error that a large coefficient in a later row can
+  amplify: under `LINALG_EPS` = 0, U = [[1, 2^1023, 0], [0, 1, 0], [0, 0, 2^-30]] with b = (1, 2^-1011, 2^1000)
+  gives (1, 0, +∞) for (−4095, 2^-1011, 2^1030), where 1.3.0 gave NaN; and diag(1, 2^-30) with
+  b = (2^-1011, 2^1000) gives (0, +∞) for (2^-1011, 2^1030). Per-row scales would remove it (G-18).
+- The subnormal end of lu, lu_solve, cholesky and gaussian_elim is not lifted (LAPACK dgetrf's floor), and an
+  inverse entry below 2^-1022 carries subnormal rounding (an output lift for inv is G-10). qr's R keeps rounding
+  residue below its diagonal, and in a column qr leaves unreflected Q·R matches A only to the skip test's bound
+  (G-12).
+- Two outcomes of the column-relative skip (F017), found by the audit report's whole-API differential after the
+  merge and not fixed in 1.3.1. On a row-graded, ill-conditioned design least_squares can lose a component 1.3.0
+  solved exactly (the x₀ = −0 under Bits; normwise backward stable either way). And qr of a matrix with an entry
+  near DBL_MAX beside a column tiny against it can return ±∞ in R for a finite exact entry, and a Q·R that no
+  longer matches A: in the 2^-64 working scale that column has lost bits to underflow, and 1.3.1 reflects it where
+  1.3.0 skipped it. [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gives R₀₁ = −∞ for an exact R₀₁ of about
+  −DBL_MAX·(1 − 6.5e-14).
+- `ganita_f64_hypot` can return DBL_MAX where the correctly rounded result is +∞, within its ~1.9-ulp bound; that is
+  kept, since 1.3.1 changes only results that were +∞. `ganita_f64_hypot_cr` is correctly rounded.
+- The f32 functions that narrow an f64 value misround at the binary32 midpoints their docs list (F030); the `_cr`
+  forms are correctly rounded.
+- `ganita_f32_tanh_fast` stays untyped, so a typed f64 given to it is read by its low 32 bits (F041); typing it is
+  left for a later release (G-13).
+- Upstream: stdlib's F64_* globals are writable, and the stdlib code ganita calls still reads them
+  (`_f64_rem_pio2` behind tan, and the sin and cos polyfills behind the f32 sin and cos, on every target; the exp,
+  exp2, ln, log2 and atan polyfills on aarch64); impetus's hypot slow path increments a test counter that is not
+  thread-safe; cyrius neither widens nor warns when a typed f32 reaches an f64 parameter.
+- Not yet allocation-free (G-8): eigen_sym, svd and the functions built on it, qr, least_squares and mat_mul. The
+  aarch64 run, the only one that can fail hypot_cr's NaN-pair pins, is weekly, not a gate.
+
 ## [1.3.0] — 2026-12-07 — toolchain 6.7.18; every open filing closed; a correctly rounded tier, exact fmod, an opt-in fast tanh
 
 All eleven filings of 2026-10-31 – 2026-11-16 are closed and archived, and each repro exits 0 against

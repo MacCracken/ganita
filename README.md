@@ -13,15 +13,18 @@ Written in [Cyrius](https://github.com/MacCracken/cyrius).
 
 ## Status
 
-**1.3.0** — toolchain 6.7.18; every open filing closed; a correctly rounded `_cr` tier in f64 and
-f32 ([ADR 0006](docs/adr/0006-correctly-rounded-tier-is-opt-in.md)); exact `fmod`; an opt-in fast
-tanh ([ADR 0007](docs/adr/0007-tanh-fast-is-opt-in.md)); allocation-free `lu_solve`,
-`cholesky_solve` and `inv_into`. See [`CHANGELOG.md`](CHANGELOG.md) for the full history and
+**1.3.1** — toolchain 6.7.18, unchanged; a deep audit's 84 findings repaired (a few only in
+part, the remainder documented): linalg's out-param, range and rank contracts; `pow` for large y
+with x near 1; an f32 twin of every `ganita_f64_*` transcendental and a correctly rounded
+`ganita_f32_hypot`; a correctly rounded `atan`; a
+[thread-safety contract](SECURITY.md#thread-safety); and a real fuzz harness, which CI runs in
+poison mode. See [`CHANGELOG.md`](CHANGELOG.md) for the full history and
 [`docs/development/state.md`](docs/development/state.md) for the live snapshot.
 Recent releases in brief:
 
 | | |
 |---|---|
+| **1.3.1** | deep audit, 84 findings: `lu` / `cholesky` check their out-param's shape (an undersized one was a heap overwrite returned as success), overlapping out-params are refused, `cholesky(A, A)` works in place; `least_squares` returns `-2` for a rank-deficient design; the lu family and `gaussian_elim` take an overflowing step in a 2^-64 working scale, `eigen_sym` scales near DBL_MAX, `det` keeps a separate exponent; the O(n³) factor loops walk row pointers ([ADR 0008](docs/adr/0008-hot-loops-walk-pointers.md)), 2.9–5.2× faster at 40×40; `pseudo_inv` / `rank` / `condition` take a wide matrix; `ganita_mat_det_into`, `ganita_mat_singular_values`; `ganita_f32_sinh` / `cosh` / `tanh` / `asin` / `acos` / `asinh` / `acosh` / `atanh`; `ganita_f64_atan_cr` / `ganita_f32_atan_cr`; `pow` for y beyond ±2^31 with x near 1 (was up to ~710 ulp off); `ganita_f32_hypot` correctly rounded; `math_advanced`'s f64 functions return a NaN argument quieted, and the NaN they create, like the failure NaN of `det`, `condition` and `trace`, has the same bits on every target; a real fuzz harness, run by CI in poison mode; toolchain 6.7.18 |
 | **1.3.0** | `ganita_f64_*_cr` / `ganita_f32_*_cr` (exp, expm1, ln, log1p, log2, log10, sin, cos, sincos, tan, acos, asin, atan2, hypot, pow, tanh), vendored from kimiya / pramana / ushma / impetus tags (asin ganita's own); `ganita_f64_fmod` / `ganita_f32_fmod` (exact); `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast`; `ganita_mat_inv_into`; `lu_solve` / `cholesky_solve` take no memory; eigen_sym's relative stop; qr / least_squares near DBL_MAX; `pow(-1, huge)`; gaussian_elim judges A alone; toolchain 6.7.18 |
 | **1.2.15** | toolchain 6.7.5 (the W2 stdlib wave) |
 | **1.2.14** | toolchain 6.6.18; `dist/ganita.cyr` carries a compile-verified `# Requires` block (raw-includable); `dist/ganita.deps` 10 leaves → `math alloc fmt` |
@@ -30,7 +33,7 @@ Recent releases in brief:
 | **1.2.11** | `ganita_f64_tan` / `ganita_f32_tan` (fdlibm `k_tan`; tan needs stdlib math ≥ 6.6.9, [ADR 0003](docs/adr/0003-tan-uses-stdlib-rem-pio2.md)); `binomial` refuses only past i64_MAX; `atan2` signed zeros / NaN / (±∞, ±∞); sinh/tanh/atanh/asinh/acosh/asin up to 1.3e8 ulp → ~2; sinh/cosh overflow band 495 → 1 ulp; toolchain 6.6.12 |
 | **1.2.10** | toolchain 6.6.11; `cyrius coverage --min 100` (6.6.11 no longer counts the uncallable `main`) |
 | **1.2.9** | f32 `sin` / `cos` correct past 2^63 (the NaN guard dropped — stdlib's `f64_sin` reduces every finite argument since cyrius 6.6.9); toolchain 6.6.10 |
-| **1.2.8** | `pow` within 1 ulp everywhere — an fdlibm `e_pow` core replaces `exp(y·ln x)` (909 ulp) and the squaring path (772 ulp); toolchain 6.6.9 |
+| **1.2.8** | `pow` within 1 ulp everywhere — an fdlibm `e_pow` core replaces `exp(y·ln x)` (909 ulp) and the squaring path (772 ulp); toolchain 6.6.9. Except one band its sweeps missed, fixed in 1.3.1: y beyond ±2^31 with x within 2^-20 of 1, up to ~710 ulp off through 1.3.0, at most ~0.83 ulp seen since (MPFR, sampled) |
 | **1.2.7** | `pow` answers the C99 Annex F special values (was NaN for every infinite base/exponent off the integral path, and for `pow(1, NaN)`); toolchain 6.6.7 |
 | **1.2.6** | `ganita_f64_cbrt`, correctly rounded for every f64 (and so every f32); `inv`/`qr`/`pseudo_inv` stop discarding scratch; element cap settled by ADR 0002; toolchain 6.6.4 |
 | **1.2.5** | toolchain 6.6.0 → 6.6.2 |
@@ -47,11 +50,11 @@ Recent releases in brief:
 | Module | Public prefix | Surface |
 |--------|---------------|---------|
 | `matrix` | `ganita_mat_*` | dense f64 matrix: new / from / identity / get / set / add / sub / scale / mul / transpose / dot / print |
-| `linalg` | `ganita_mat_*` | copy / neg / row / col / set_row / set_col / submatrix / trace / eq / is_symmetric / frobenius / max_norm · LU / det / inverse / Cholesky / QR / Gaussian-elim / least-squares / eigen-sym / SVD / pseudo-inverse / rank / condition |
+| `linalg` | `ganita_mat_*` | copy / neg / row / col / set_row / set_col / submatrix / trace / eq / is_symmetric / frobenius / max_norm · LU / det / inverse / Cholesky / QR / Gaussian-elim / least-squares / eigen-sym / SVD / singular values / pseudo-inverse / rank / condition |
 | `math_advanced` | `ganita_f64_*`, `ganita_fibonacci`/`ganita_binomial` | transcendental (sinh/cosh/tanh/pow/cbrt/tan/asin/acos/atan2/asinh/acosh/atanh/hypot), exact fmod, number theory |
 | `crmath_data`, `crmath` | private `_gcr_*` | the correctly rounded tier's tables and kernels, vendored by `scripts/vendor_crmath.py` from sibling tags (never edited by hand) |
-| `crmath_api` | `ganita_f64_*_cr`, `ganita_f32_*_cr`, `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast` | the correctly rounded tier: exp / expm1 / ln / log1p / log2 / log10 / sin / cos / sincos / tan / acos / asin / atan2 / hypot / pow / tanh, RN of the exact value, the same bits on every target; and the opt-in fast tanh built on its exp |
-| `math_f32` | `ganita_f32_*` | single-precision scalar tier: native arithmetic (add/sub/mul/div), comparators (lt/le/gt/ge), shape (abs/neg/sign/min/max/clamp/floor/ceil/trunc/round/lerp), sqrt, fmod, and transcendental forwarders |
+| `crmath_api` | `ganita_f64_*_cr`, `ganita_f32_*_cr`, `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast` | the correctly rounded tier: exp / expm1 / ln / log1p / log2 / log10 / sin / cos / sincos / tan / acos / asin / atan / atan2 / hypot / pow / tanh, RN of the exact value, the same bits on every target; and the opt-in fast tanh built on its exp |
+| `math_f32` | `ganita_f32_*` | single-precision scalar tier: native arithmetic (add/sub/mul/div), comparators (lt/le/gt/ge), shape (abs/neg/sign/min/max/clamp/floor/ceil/trunc/round/lerp), sqrt, fmod, and transcendentals (exp/exp2/ln/log2/sin/cos/tan/asin/acos/atan/atan2/sinh/cosh/tanh/asinh/acosh/atanh/pow/hypot/cbrt), a twin of every `ganita_f64_*` one: most widen onto the f64 function and narrow, while hypot and cbrt are correctly rounded by binary32 methods of their own |
 
 ### Back-compat aliases
 
@@ -75,8 +78,9 @@ one internal caller did not, on a caller's matrix that was 0.05 % of the cap.
 [ADR 0001](docs/adr/0001-failure-vocabulary.md): null for the matrix- and
 array-returning functions; **negative** for the status ones (`-1` allocation,
 `-2` contract violation, `-3` non-convergence), so `< 0` is a universal failure
-test; and **NaN** for `det` and `condition` — because `0.0` and `-1.0` are real
-answers *about the matrix* there, and overloading either would report an
+test; and **NaN** for the f64-returning ones (`det`, `det_into`, `condition`, `trace`,
+`frobenius`, `max_norm`, `dot`) — because for `det` and `condition`, `0.0` and `-1.0`
+are real answers *about the matrix*, and overloading either would report an
 invertible matrix as singular. Four functions fail with `0` instead of a
 negative: `ganita_mat_lu`, whose successes are the permutation signs `+1`/`-1`,
 and `ganita_mat_cholesky`, `ganita_mat_gaussian_elim` and `ganita_mat_inv_into`,
@@ -89,31 +93,52 @@ matrix ([ADR 0004](docs/adr/0004-non-finite-input.md)). The full table is in
 ```sh
 cyrius deps                               # resolve stdlib deps (incl. math)
 cyrius build src/main.cyr build/ganita    # compile the smoke (exits 42)
-cyrius test                               # run tests/ganita.tcyr
+cyrius test                               # [build].test + every tests/*.tcyr
 cyrius distlib --all                      # regenerate dist/ganita.cyr (the fold artifact)
 ```
 
 ## Consuming
 
+ganita's product is one bundle, `dist/ganita.cyr`; from 1.3.1 each GitHub release attaches it,
+with `dist/ganita.deps` and their `SHA256SUMS`. It opens with a `# Requires` block that
+includes the stdlib leaves it needs (`math`, `alloc`, `fmt`; `dist/ganita.deps` lists them),
+so a single include compiles wherever those leaves are in your `lib/`:
+
 ```cyrius
-include "lib/math.cyr"     # f64 builtin polyfills (_f64_exp_polyfill, …) + F64 constants
-include "lib/ganita.cyr"
+include "vendor/ganita.cyr"     # this release's dist/ganita.cyr, copied into your tree
 ```
 
-Stdlib `math.cyr` is needed on every target: the `F64_*` constants, the software
-polyfills `f64_exp`/`f64_ln` lower to, and — for `ganita_f64_tan`, `f64_tan` and
-`ganita_f32_tan` — its fdlibm argument reduction `_f64_rem_pio2`, which stdlib math
-has carried **since cyrius 6.6.9**. On an older stdlib everything else still builds
-and behaves the same (x86_64 builds print one `undefined function '_f64_rem_pio2'`
-warning), and a call to tan is a compile-time error.
-See [ADR 0003](docs/adr/0003-tan-uses-stdlib-rem-pio2.md).
+cyrius also folds the bundle into its stdlib as `lib/ganita.cyr`, but a fold trails the
+release: cyrius 6.7.18, the toolchain ganita 1.3.1 pins, still carries **ganita 1.2.15**,
+which has none of 1.3.0's additions (the `_cr` tier, `fmod`, `tanh_fast`, `inv_into`) and
+none of 1.3.1's repairs and additions. `include "lib/ganita.cyr"` gets whatever your
+toolchain folded, and the file's second line says which (`# Version: …`). To use a newer
+ganita than that, vendor the bundle as above, include it instead of `lib/ganita.cyr`, and
+leave `ganita` out of your manifest's `[deps].stdlib`. With both copies in scope the build
+fails: 1.3.1 declares `GANITA_MAT_MAX_ELEMS` a `const`, so the older copy's `var` of that
+name is an error (`already declared as a top-level const`) whichever copy comes first, and
+each function the two share draws a duplicate-function warning besides. (Through 1.3.0 the
+duplicates only warned, and the last definition won.)
+
+The 1.3.1 bundle needs **cyrius 6.7.8 or later**: its correctly rounded kernels index typed
+`f64` arrays, which 6.7.7 and earlier reject. A consumer that vendors it and builds with
+`--no-deps` against its toolchain's own `lib/` compiles with no warnings and runs on every
+cyrius from 6.7.8 to 6.7.18, and fails to compile on 6.7.7. Stdlib `math` must be in scope
+on every target. It holds the software polyfills every target lowers `f64_sin` / `f64_cos`
+to (behind `ganita_f32_sin` and `ganita_f32_cos`), and aarch64 also `f64_exp`, `f64_ln`,
+`f64_exp2`, `f64_log2` and `f64_atan` (x86_64 uses x87 instructions for those five); and
+`ganita_f64_tan` and `ganita_f32_tan` call its fdlibm argument reduction `_f64_rem_pio2`
+(stdlib math has carried it since cyrius 6.6.9;
+[ADR 0003](docs/adr/0003-tan-uses-stdlib-rem-pio2.md)). From 1.3.1 ganita reads none of
+stdlib's `F64_*` constants itself; it keeps private `const` copies.
 
 ## Examples
 
-Five runnable programs in [`docs/examples/`](docs/examples/), covering matrix
-basics, the three routes to a square solve, least-squares fitting, the
-decompositions, and the f32 bit-pattern contract. CI builds and runs every one,
-so they cannot rot.
+Runnable programs in [`docs/examples/`](docs/examples/): matrix basics, the three routes to
+a square solve, least-squares fitting, the decompositions, the f32 bit-pattern contract,
+and the correctly rounded tier with the allocation-free solves. Each checks the results it
+prints and exits non-zero on a wrong one, and CI builds and runs every one, so an example
+that stops being true fails the gate.
 
 ```sh
 cyrius build docs/examples/01-matrix-basics.cyr /tmp/ex01 && /tmp/ex01
@@ -128,7 +153,7 @@ cyrius build docs/examples/01-matrix-basics.cyr /tmp/ex01 && /tmp/ex01
 - [`docs/audit/`](docs/audit/) — security and hardening sweeps
 - [`docs/development/state.md`](docs/development/state.md) — live state snapshot
 - [`docs/development/roadmap.md`](docs/development/roadmap.md) — milestones through v1.0
-- [`SECURITY.md`](SECURITY.md) — attack surface and reporting
+- [`SECURITY.md`](SECURITY.md) — attack surface, [thread safety](SECURITY.md#thread-safety) (what a multi-threaded caller owns: `LINALG_EPS` is one process-wide variable, a scratch buffer or out-param belongs to one call at a time, and matrices are not locked) and reporting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — the gate, and the house rules
 
 ## License

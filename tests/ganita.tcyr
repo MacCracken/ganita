@@ -1,5 +1,6 @@
 # ganita test suite — canonical ganita_* API + back-compat alias parity.
-# Carries its own includes (auto-prepend skipped when includes present),
+# Carries its own complete includes (`cyrius test` still prepends [deps].stdlib unless
+# [build] test_standalone = true; a --no-deps build proves the list),
 # mirroring how a consumer pulls lib/ganita.cyr + stdlib (+ stdlib math for
 # the f64 builtin polyfills the transcendental fns need).
 
@@ -180,18 +181,20 @@ assert_eq(ganita_f32_add(F_M2, F_2), F_0, "-2 + 2 = +0 (not -0)");
 assert_eq(ganita_f32_mul(F_M2, F_3), t_f32(0 - 6), "-2 * 3 = -6");
 assert_eq(ganita_f32_div(F_1, F_3), 0x3EAAAAAB, "1/3 = 0x3EAAAAAB, the correctly-rounded single");
 
-# ⭐ THE TEST THAT PINS THESE AS NATIVE. 2^24 is the last integer f32 represents
-# exactly; 2^24+1 is not, and single-precision ties-to-even rounds it back DOWN to
-# 2^24. A widen-compute-narrow implementation computes 16777217 exactly in f64 —
-# and 16777217 is not representable in f32 either, so it too rounds to 2^24 on the
-# way back. So this pair alone does not separate them; the CHAIN below does.
+# 2^24 is the last integer f32 represents exactly; 2^24+1 is not, and single-precision
+# ties-to-even rounds it back DOWN to 2^24. A widen-compute-narrow helper computes
+# 16777217 exactly in f64 and rounds it to 2^24 on the way back too: for one + - * / the
+# two forms give the same bits on every non-NaN pair, so NO result can pin these as
+# native (1.3.1 correction; the chain below does not either). What these pin is one
+# single rounding per call; lerp's rows in the 1.3.1 group pin the three inside one call.
 var F_2P24 = t_f32(16777216);
 assert_eq(ganita_f32_add(F_2P24, F_1), F_2P24, "2^24 + 1 = 2^24 in single precision");
 
-# Chained: (2^24 + 1) + 1. Native f32 rounds after EACH add, so the first one is
-# already back at 2^24 and the second lands on 2^24 + 2 -> rounds to 2^24 again...
-# an f64 accumulator would be sitting on 16777218, which IS representable in f32,
-# and would come back as 2^24 + 2. This is the divergence the widened tier had.
+# Chained: (2^24 + 1) + 1. Each call rounds to single, so the first one is already
+# back at 2^24 and the second lands on 2^24 + 1 -> rounds to 2^24 again... a caller
+# keeping the sum in an f64 accumulator would be sitting on 16777218, which IS
+# representable in f32, and would come back as 2^24 + 2. A per-call widened helper
+# rounds after each call as well, so it passes this too.
 assert_eq(ganita_f32_add(ganita_f32_add(F_2P24, F_1), F_1), F_2P24,
   "(2^24 + 1) + 1 = 2^24 natively; an f64 accumulator would give 2^24 + 2");
 
@@ -204,7 +207,7 @@ assert_eq(ganita_f32_div(F_1, F_0), 0x7F800000, "1/0 = +inf");
 assert_eq(ganita_f32_div(F_M1, F_0), 0xFF800000, "-1/0 = -inf");
 assert_eq(t_is_nan(ganita_f32_div(F_0, F_0)), 1, "0/0 is NaN");
 
-test_group("f32: min/max are sign-magnitude correct (the _f32_key story)");
+test_group("f32: min/max are sign-magnitude correct (the monotone key story)");
 # The trap, stated as an assertion: raw patterns order -1.0f BELOW -2.0f, and
 # order every negative ABOVE every positive. A bare unsigned compare therefore
 # gets both of the next two groups backwards while passing the easy one below.
@@ -293,8 +296,8 @@ assert_eq(ganita_f32_lerp(F_M1, F_1, F_HALF), F_0, "lerp(-1,1,0.5) = 0 (spans th
 assert_eq(ganita_f32_lerp(F_2, F_8, F_0), F_2, "lerp(a,b,0) = a");
 assert_eq(ganita_f32_lerp(F_2, F_8, F_1), F_8, "lerp(a,b,1) = b");
 # 1.2.0: lerp is native f32 now, so it agrees with the same expression built from
-# the arithmetic tier. Under the 1.1.x widened form the whole expression was one
-# f64 computation rounded once, and this identity was not guaranteed.
+# the arithmetic tier. (The 1.1.x f64 form also gives these bits at this witness;
+# the 1.3.1 group pins three arguments where the forms differ.)
 var L_A = t_f32div(1, 3);
 var L_B = t_f32div(7, 9);
 var L_T = t_f32div(1, 7);
@@ -642,11 +645,16 @@ assert_eq(ganita_mat_least_squares(H23, t_arr2(t_d(1), t_d(2)), alloc(24)), 0 - 
 
 # The SVD family documents m >= n and never enforced it; pseudo_inv returned
 # something that was not the Moore-Penrose pseudoinverse at all for a wide input.
+# 1.3.1: svd keeps the -2 (its out-params are shaped for m >= n), while rank, condition
+# and pseudo_inv take a wide A through A^T (H23 = [[0, 0, 0], [1, 2, 3]], rank 1) instead
+# of refusing it — least_squares had been sending under-determined callers to pseudo_inv.
 assert_eq(ganita_mat_svd(H23, ganita_mat_new(2, 3), alloc(24), ganita_mat_new(3, 3)), 0 - 2,
   "svd -> -2 for a wide matrix");
-assert_eq(ganita_mat_rank(H23, t_tol()), 0 - 2, "rank -> -2 for a wide matrix");
-assert_eq(t_f64_is_nan(ganita_mat_condition(H23)), 1, "condition -> NaN for a wide matrix");
-assert_eq(ganita_mat_pseudo_inv(H23), 0, "pseudo_inv -> null for a wide matrix");
+assert_eq(ganita_mat_rank(H23, t_tol()), 1, "rank of a wide matrix: its transpose's, 1 (was -2 through 1.3.0)");
+assert_eq(ganita_mat_condition(H23), f64_neg(F64_ONE),
+  "condition of a wide rank-1 matrix: -1.0, singular (was NaN through 1.3.0)");
+assert_eq(ganita_mat_rows(ganita_mat_pseudo_inv(H23)) == 3 && ganita_mat_cols(ganita_mat_pseudo_inv(H23)) == 2, 1,
+  "pseudo_inv of a 2x3 is its 3x2 pseudoinverse (was null through 1.3.0)");
 assert_eq(ganita_mat_rank(H32, f64_neg(t_tol())), 0 - 2, "rank -> -2 for a negative tolerance");
 # eigen_sym requires a square input and an n x n out_vecs.
 assert_eq(ganita_mat_eigen_sym(H23, alloc(24), ganita_mat_new(3, 3)), 0 - 2,
@@ -1148,7 +1156,7 @@ assert_eq(ganita_f32_max(t_f32(0 - 1), t_f32(2)), t_f32(2), "max(-1, 2) = 2 unch
 assert_eq(t_is_nan(ganita_f32_clamp(FNAN, t_f32(0), t_f32(1))), 1, "clamp(NaN, 0, 1) is NaN, not hi");
 assert_eq(ganita_f32_clamp(t_f32(5), t_f32(0), t_f32(1)), t_f32(1), "clamp(5, 0, 1) = 1 unchanged");
 
-# ⭐ THE COMPARATORS THE TIER NEVER SHIPPED. `_f32_key` was private, so a
+# ⭐ THE COMPARATORS THE TIER NEVER SHIPPED. The monotone key was private, so a
 # consumer needing to compare f32 patterns fell back to the raw integer compare
 # this module's own header calls a trap. All four are false on a NaN operand.
 assert_eq(ganita_f32_lt(t_f32(0 - 2), t_f32(0 - 1)), 1, "lt(-2, -1) — negatives order correctly");
@@ -1219,8 +1227,15 @@ while (ek < 116) { E116 = f64_mul(E116, t_d(10)); ek = ek + 1; }
 var E116N = f64_div(t_d(1), E116);
 assert_eq(ganita_f64_hypot(f64_mul(t_d(3), E116), f64_mul(t_d(4), E116)), f64_mul(t_d(5), E116),
   "hypot(3e116, 4e116) = 5e116 exactly (was +inf)");
-assert_eq(ganita_f64_hypot(f64_mul(t_d(3), E116N), f64_mul(t_d(4), E116N)), f64_mul(t_d(5), E116N),
-  "hypot(3e-116, 4e-116) = 5e-116 exactly (was 0)");
+# Not exact (1.3.1 corrects the claim this row made through 1.3.0): the legs 3·E116N and
+# 4·E116N are rounded products, so 5·E116N is not their hypotenuse. MPFR's correctly rounded
+# hypot of them is 0x27FF8587E7083E2B; 5·E116N is 0x27FF8587E7083E2A, 0.8 ulp below it, and
+# that is what the scaled form returns. The row stays as a declared pin of those bits, which
+# 1.3.1 keeps for every input whose 1.3.0 answer was not a spurious +inf.
+var B_E116H = ganita_f64_hypot(f64_mul(t_d(3), E116N), f64_mul(t_d(4), E116N));
+assert_eq(B_E116H, f64_mul(t_d(5), E116N),
+  "hypot(3e-116, 4e-116) keeps its 1.2.4 bits, 5·E116N (was 0): a pin, 0.8 ulp below the exact value");
+assert_eq(0x27FF8587E7083E2B - B_E116H, 1, "  ... one ulp below MPFR's correctly rounded 0x27FF8587E7083E2B");
 assert_eq(ganita_f64_hypot(t_d(3), t_d(4)), t_d(5), "hypot(3,4) = 5 unchanged");
 assert_eq(ganita_f64_hypot(t_d(0), t_d(0)), t_d(0), "hypot(0,0) = 0");
 # hypot(inf, NaN) is +inf: the magnitude is infinite whatever the other leg is,
@@ -1248,7 +1263,7 @@ assert_eq(ganita_f64_pow(t_d(2), t_d(0 - 2)), f64_div(t_d(1), t_d(4)), "pow(2,-2
 assert_eq(t_dclose(ganita_f64_pow(t_d(9), f64_div(t_d(1), t_d(2))), t_d(3)), 1,
   "pow(9,0.5) = 3 — the non-integral path still works");
 # An infinite base now goes through the integral fast path, which takes no
-# logarithm and therefore gets the IEEE answers for free. _f64_is_int used to
+# logarithm and therefore gets the IEEE answers for free. _f64_is_int (now inline in pow) used to
 # call inf an integer too, which routed the NEGATIVE-base branch into computing
 # a parity for an infinity; it now reports non-finite values as non-integers.
 assert_eq(ganita_f64_pow(F64_INF, t_d(2)), F64_INF, "pow(inf, 2) = +inf");
@@ -1732,7 +1747,7 @@ assert_eq(ganita_f64_asinh(0xFFF0000000000000), 0xFFF0000000000000, "asinh(-inf)
 # 2^-26 <= |x| < 500, where its negative side formed e^|x| as 1/exp(x), and neither was
 # atanh, which divided (1 + x)/(1 - x) on x itself; each of these now computes on |x|
 # and re-signs. 600 patterns over [2^-26, 64); NaNs (atanh and asin
-# past 1) are skipped, since a NaN's sign is the target's, not the function's.
+# past 1) are skipped: a NaN has no sign to mirror (from 1.3.1 both sides are _GN_QNAN).
 var hb_odd_bad = 0;
 var hb_i = 0;
 while (hb_i < 600) {
@@ -1953,14 +1968,14 @@ while (cbs <= 4096) {
 }
 assert_eq(cb_odd_bad, 0, "cbrt(-x) == cbrt(x) with the sign bit set, over 4096 patterns in every exponent class");
 
-# The rounding step is exact integer arithmetic. _f64_cbrt_cmp compares h^3 with
+# The rounding step is exact integer arithmetic. _gn_cbrt_cmp compares h^3 with
 # mant * 2^sh; these pin both signs, the equality case, and carries that cross
 # every limb boundary (2^35 +- 1 cubed spans limbs 0 through 4).
-assert_eq(_f64_cbrt_cmp(34359738368, 1, 105), 0, "_f64_cbrt_cmp: (2^35)^3 == 2^105 exactly");
-assert_eq(_f64_cbrt_cmp(34359738369, 1, 105), 1, "_f64_cbrt_cmp: (2^35 + 1)^3 > 2^105");
-assert_eq(_f64_cbrt_cmp(34359738367, 1, 105), 0 - 1, "_f64_cbrt_cmp: (2^35 - 1)^3 < 2^105");
-assert_eq(_f64_cbrt_cmp(18014398509481985, 9007199254740991, 109), 1,
-  "_f64_cbrt_cmp at the top of its contract: (2^54 + 1)^3 > (2^53 - 1) * 2^109");
+assert_eq(_gn_cbrt_cmp(34359738368, 1, 105), 0, "_gn_cbrt_cmp: (2^35)^3 == 2^105 exactly");
+assert_eq(_gn_cbrt_cmp(34359738369, 1, 105), 1, "_gn_cbrt_cmp: (2^35 + 1)^3 > 2^105");
+assert_eq(_gn_cbrt_cmp(34359738367, 1, 105), 0 - 1, "_gn_cbrt_cmp: (2^35 - 1)^3 < 2^105");
+assert_eq(_gn_cbrt_cmp(18014398509481985, 9007199254740991, 109), 1,
+  "_gn_cbrt_cmp at the top of its contract: (2^54 + 1)^3 > (2^53 - 1) * 2^109");
 # The bisection fallback is unreachable through ganita_f64_cbrt by its bound, so it
 # is exercised directly: from the full significand range it must land on the same
 # significand the approximate-then-walk path returned.
@@ -1971,13 +1986,14 @@ while (cbs <= 64) {
     var bx = (t_cb_mix(cbs + 5000) & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000;
     var bmant = (bx & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
     var got_sig = (ganita_f64_cbrt(bx) & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
-    if (_f64_cbrt_bisect(bmant, 107) != got_sig) { cb_bis_bad = cb_bis_bad + 1; }
+    if (_gn_cbrt_bisect(bmant, 107) != got_sig) { cb_bis_bad = cb_bis_bad + 1; }
     cbs = cbs + 1;
 }
-assert_eq(cb_bis_bad, 0, "_f64_cbrt_bisect agrees with the walk on 64 inputs in [1, 2)");
+assert_eq(cb_bis_bad, 0, "_gn_cbrt_bisect agrees with the walk on 64 inputs in [1, 2)");
 
 test_group("f32 cbrt: correctly rounded by construction (1.2.6)");
-# ganita_f32_cbrt now widens onto ganita_f64_cbrt. Every f32 perfect cube, both signs.
+# Every f32 perfect cube, both signs. (1.2.6 widened onto ganita_f64_cbrt; 1.3.1 rounds its own
+# binary32 estimate, the same bits.)
 var cb32_bad = 0;
 cbk = 1;
 while (cbk <= 255) {
@@ -1987,7 +2003,7 @@ while (cbk <= 255) {
     cbk = cbk + 1;
 }
 assert_eq(cb32_bad, 0, "f32 cbrt(±k^3) == ±k exactly for every f32 cube, k = 1..255");
-# The tier is the narrowed f64 root, so the two must agree wherever the input is an f32.
+# The 1.2.6 form was the narrowed f64 root; the 1.3.1 one must agree with it wherever the input is an f32.
 var cb32_path = 0;
 cbs = 1;
 while (cbs <= 1024) {
@@ -2137,7 +2153,7 @@ assert_eq(ganita_f64_tan(1), 1, "tan(2^-1074) = 2^-1074 (the min subnormal survi
 assert_eq(ganita_f64_tan(1 | TN_SIGN), 1 | TN_SIGN, "tan(-2^-1074) = -2^-1074");
 # Just above 2^-27 returning x is no longer right: from about 1.82 * 2^-27, x³/3 is
 # over half a ulp and the correctly rounded tan is x + 1 ulp. These rows fail if the
-# guard moves up, to 2^-26 say (the bound f64_sin and this module's _F64_TINY use).
+# guard moves up, to 2^-26 say (the bound f64_sin and this module's _GN_TINY use).
 assert_eq(ganita_f64_tan(0x3E4D800000000000), 0x3E4D800000000001,
   "tan(1.84375 * 2^-27) is x + 1 ulp: the 2^-27 guard must not move up at all");
 assert_eq(ganita_f64_tan(0x3E4F000000000000), 0x3E4F000000000001, "tan(1.9375 * 2^-27) is x + 1 ulp");
@@ -2344,8 +2360,8 @@ test_group("linalg: every function that judges a matrix refuses a NaN or infinit
 # so every relative threshold was +inf and every "anything left to do?" test failed
 # at once; and an ordered comparison dropped a NaN. Each row below was a status of
 # success with every output finite, or a finite f64, through 1.2.11
-# (docs/development/issues/2026-10-03-linalg-non-finite-input.md). Out-params are
-# poisoned first, so "nothing written" is checked too.
+# (docs/development/issues/archived/2026-10-03-linalg-non-finite-input.md). Out-params
+# are poisoned first, so "nothing written" is checked too.
 var LNF_NAN = 0x7FF8000000000000;
 var LNF_PINF = 0x7FF0000000000000;
 var LNF_NINF = 0xFFF0000000000000;
@@ -2631,9 +2647,9 @@ assert_eq(_linalg_tol_ok(0xFFF8000000000000), 0, "_linalg_tol_ok: -NaN is not");
 test_group("SVD: one-sided Jacobi on a pivoted QR — every finite input decomposes (1.2.12)");
 # hisab 3.3.3 found ganita_mat_svd returning -1, "did not converge", for finite matrices that have an
 # SVD: square matrices with a zero or repeated row, column pairs that needed a very small rotation,
-# and a rounding-level two-cycle (docs/development/issues/2026-10-03-mat-svd-no-convergence-on-tiny-
-# columns.md). 1.2.12 runs the Jacobi on R^T from a Householder QR with column AND row pivoting (a
-# second QR first for n >= 4); see ganita_mat_svd.
+# and a rounding-level two-cycle (docs/development/issues/archived/2026-10-03-mat-svd-no-convergence-
+# on-tiny-columns.md). 1.2.12 runs the Jacobi on R^T from a Householder QR with column AND row
+# pivoting (a second QR first for n >= 4); see ganita_mat_svd.
 #
 # Every row runs ganita_mat_svd and the values-only path _linalg_svd_impl(A, 0, s, 0, 0, 0), all
 # out-params poisoned first, and checks the result against the EXACT singular values — computed from
@@ -4088,7 +4104,7 @@ assert_eq(ganita_f32_fmod(0x40000000, 0), 0xFFC00000, "f32 fmod(2, 0) = NaN, gli
 
 test_group("tanh_fast, the opt-in fast tanh (1.3.0)");
 # docs/development/issues/archived/2026-11-09-tanh-cost-on-gelu-consumers.md, docs/adr/0007. Not
-# correctly rounded (measured worst 1.33 ulp against MPFR), so within 1 ulp of tanh_cr everywhere;
+# correctly rounded (at most 1.35 ulp against MPFR, an error bound), so within 1 ulp of tanh_cr everywhere;
 # its f32 twin equals the correctly rounded f32 tanh on every binary32 (checked exhaustively).
 assert_eq(ganita_f64_tanh_fast(0x7FF8000000000123), 0x7FF8000000000123, "tanh_fast(NaN) = that NaN");
 assert_eq(ganita_f64_tanh_fast(0), 0, "tanh_fast(+0) = +0");
@@ -4098,8 +4114,10 @@ assert_eq(ganita_f64_tanh_fast(0xFFF0000000000000), 0xBFF0000000000000, "tanh_fa
 assert_eq(ganita_f64_tanh_fast(t_d(25)), F64_ONE, "tanh_fast(25) = 1");
 assert_eq(ganita_f64_tanh_fast(t_d(20)), F64_ONE, "tanh_fast(20) = 1, through the exp form");
 assert_eq(ganita_f64_tanh_fast(1), 1, "tanh_fast(2^-1074) = 2^-1074");
-# How far apart two same-sign doubles are, in ulps (their bit patterns as integers).
+# How far apart two same-sign doubles are, in ulps (their bit patterns as integers). Opposite signs
+# (other than +0 against -0) are 2^62 apart, so a sign error can never pass as a small distance (1.3.1).
 fn t_ulps(a, b): i64 {
+    if ((((a ^ b) >> 63) != 0) && (((a | b) & 0x7FFFFFFFFFFFFFFF) != 0)) { return 0x4000000000000000; }
     var d = (a & 0x7FFFFFFFFFFFFFFF) - (b & 0x7FFFFFFFFFFFFFFF);
     if (d < 0) { return 0 - d; }
     return d;
@@ -4146,9 +4164,9 @@ assert_eq(load64(BB_W) == 0x3C08000000000000 && load64(BB_W + 8) == 0x7BE0000000
   "_linalg_scale_words(·2^-64): 3 -> 3·2^-64, 2^1023 -> 2^959, exactly");
 var BB_A = t_m2(t_d(4), t_d(3), t_d(6), t_d(3));
 var BB_S = alloc(ganita_mat_inv_scratch_bytes(2));
-assert_eq(_linalg_inv_lu(BB_A, 2, BB_S), 0 - 1, "_linalg_inv_lu([[4, 3], [6, 3]]) = -1: one row swap");
+assert_eq(_linalg_inv_lu(BB_A, 2, BB_S, 0), 0 - 1, "_linalg_inv_lu([[4, 3], [6, 3]]) = -1: one row swap");
 var BB_O = ganita_mat_new(2, 2);
-_linalg_inv_solve(2, BB_S, BB_O);
+assert_eq(_linalg_inv_solve(2, BB_S, BB_O, 0), 1, "_linalg_inv_solve, the factor in A's own scale: 1");
 assert_eq(t_words_eq(BB_O + 16, ganita_mat_inv(BB_A) + 16, 4), 1, "_linalg_inv_solve: ganita_mat_inv's bits");
 var BB_E = t_m2(t_d(2), F64_ONE, F64_ONE, t_d(2));
 var BB_EV = ganita_mat_identity(2);
@@ -4190,5 +4208,2704 @@ assert_eq(t_fbits(_gcr_rn3(load64(AS_BUF), load64(AS_BUF + 8), load64(AS_BUF + 1
 assert_eq(t_fbits(_gcr_cr_asin(AS_HALF)), AS_PI6, "_gcr_cr_asin(0.5) = RN(pi/6)");
 assert_eq(t_fbits(_gcr_cr_asin(AS_HALF | 0x8000000000000000)), AS_PI6 | 0x8000000000000000,
   "_gcr_cr_asin(-0.5) = -RN(pi/6): odd");
+
+test_group("linalg: matrix out-params are shape-checked, lu and cholesky included (1.3.1)");
+# lu and cholesky took n from m alone and never looked at the out-param's header: an
+# undersized out_lu / out_l was a heap overwrite (CWE-787) returned as success. Each
+# out-param below is allocated just before a 2x2 "neighbour", so an overflow lands on
+# the neighbour's header; the input comes after both.
+# Poison for out-params and flat arrays: "nothing written" means it is still there.
+var A1_P = 0x5E5E5E5E5E5E5E5E;
+# Fill the n words at p with A1_P.
+fn t_a1_fill(p, n): i64 {
+    var i = 0;
+    while (i < n) { store64(p + i * 8, A1_P); i = i + 1; }
+    return 0;
+}
+# 1 when the n words at p all still hold A1_P.
+fn t_a1_untouched(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(p + i * 8) != A1_P) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# Poison a matrix's data and return it.
+fn t_a1_poison(m): i64 {
+    t_a1_fill(m + 16, ganita_mat_rows(m) * ganita_mat_cols(m));
+    return m;
+}
+# 1 when a matrix's data still holds A1_P everywhere.
+fn t_a1_mat_untouched(m): i64 {
+    return t_a1_untouched(m + 16, ganita_mat_rows(m) * ganita_mat_cols(m));
+}
+# 1 when m's header reads r x c.
+fn t_a1_hdr(m, r, c): i64 {
+    if (ganita_mat_rows(m) == r && ganita_mat_cols(m) == c) { return 1; }
+    return 0;
+}
+# 1 when a and b have the same shape and the same bits in every word.
+fn t_a1_same(a, b): i64 {
+    if (t_a1_hdr(b, ganita_mat_rows(a), ganita_mat_cols(a)) == 0) { return 0; }
+    var n = ganita_mat_rows(a) * ganita_mat_cols(a);
+    var i = 0;
+    while (i < n) {
+        if (load64(a + 16 + i * 8) != load64(b + 16 + i * 8)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# 4x4 SPD: diagonal 20 + i, off-diagonal 1 + i + j.
+fn t_a1_m4(): i64 {
+    var m = ganita_mat_new(4, 4);
+    var i = 0;
+    while (i < 4) {
+        var j = 0;
+        while (j < 4) {
+            if (i == j) {
+                ganita_mat_set(m, i, j, t_d(20 + i));
+            } else {
+                ganita_mat_set(m, i, j, t_d(1 + i + j));
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+var A1_LO = ganita_mat_new(1, 1);
+var A1_LV = ganita_mat_new(2, 2);
+# det 9, lu sign -1 (rows 0 and 1 swap once, then no swap on the 1/2 tie).
+var A1_M3 = t_m3(t_d(3), t_d(1), t_d(2), t_d(6), t_d(3), t_d(4), t_d(3), t_d(1), t_d(5));
+assert_eq(ganita_mat_lu(A1_M3, A1_LO, alloc(24)), 0,
+  "lu -> 0 for a 1x1 out_lu (n = 3) (was a success sign and a heap overwrite)");
+assert_eq(t_a1_hdr(A1_LV, 2, 2), 1, "  ... the next matrix's header is intact");
+assert_eq(ganita_mat_get(A1_LO, 0, 0), 0, "  ... and out_lu's own word is unwritten");
+var A1_LO28 = ganita_mat_new(2, 8);
+var A1_LV2 = ganita_mat_new(2, 2);
+var A1_M4 = t_a1_m4();
+assert_eq(ganita_mat_lu(A1_M4, A1_LO28, alloc(32)), 0,
+  "lu -> 0 for a 2x8 out_lu (n = 4): the right element count at the wrong stride");
+assert_eq(t_a1_hdr(A1_LV2, 2, 2), 1, "  ... the next matrix's header is intact");
+assert_eq(ganita_mat_lu(A1_M3, ganita_mat_new(4, 4), alloc(24)), 0,
+  "lu -> 0 for an oversized 4x4 out_lu (n = 3) (was a factor of a scrambled copy)");
+var A1_CO = ganita_mat_new(1, 2);
+var A1_CV = ganita_mat_new(2, 2);
+var A1_S3 = t_m3(t_d(4), t_d(2), t_d(2), t_d(2), t_d(5), t_d(3), t_d(2), t_d(3), t_d(6));
+assert_eq(ganita_mat_cholesky(A1_S3, A1_CO), 0,
+  "cholesky -> 0 for a 1x2 out_l (n = 3) (was 1 and a heap overwrite)");
+assert_eq(t_a1_hdr(A1_CV, 2, 2), 1, "  ... the next matrix's header is intact");
+assert_eq(ganita_mat_cholesky(A1_M4, ganita_mat_new(2, 8)), 0, "cholesky -> 0 for a 2x8 out_l (n = 4)");
+assert_eq(ganita_mat_cholesky(A1_S3, ganita_mat_new(4, 4)), 0, "cholesky -> 0 for an oversized 4x4 out_l");
+assert_eq(ganita_mat_lu(A1_M3, ganita_mat_new(3, 3), alloc(24)), 0 - 1, "lu with an n x n out_lu: still sign -1");
+assert_eq(ganita_mat_cholesky(A1_S3, ganita_mat_new(3, 3)), 1, "cholesky with an n x n out_l: still 1");
+
+test_group("linalg: cholesky in place, out_l == m (1.3.1)");
+# The zero fill of out_l ran before m was read, so cholesky(S, S) zeroed S and called
+# every SPD matrix not positive-definite. [[4, 12, -16], [12, 37, -43], [-16, -43, 98]]
+# has the exact factor [[2, 0, 0], [6, 1, 0], [-8, 5, 3]] (every step exact).
+var A1_SPD = t_m3(t_d(4), t_d(12), t_d(0 - 16), t_d(12), t_d(37), t_d(0 - 43), t_d(0 - 16), t_d(0 - 43), t_d(98));
+var A1_LREF = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_cholesky(A1_SPD, A1_LREF), 1, "cholesky out of place: the reference factor");
+var A1_CIP = ganita_mat_copy(A1_SPD);
+assert_eq(ganita_mat_cholesky(A1_CIP, A1_CIP), 1, "cholesky in place factors an SPD matrix (was 0, m zeroed)");
+assert_eq(t_a1_same(A1_CIP, A1_LREF), 1, "  ... bit-identical to the out-of-place factor");
+assert_eq(ganita_mat_get(A1_CIP, 0, 0) == t_d(2) && ganita_mat_get(A1_CIP, 1, 0) == t_d(6)
+  && ganita_mat_get(A1_CIP, 1, 1) == t_d(1), 1, "  ... L = [[2], [6, 1], ...] exactly");
+assert_eq(ganita_mat_get(A1_CIP, 2, 0) == t_d(0 - 8) && ganita_mat_get(A1_CIP, 2, 1) == t_d(5)
+  && ganita_mat_get(A1_CIP, 2, 2) == t_d(3), 1, "  ... and [-8, 5, 3] exactly");
+assert_eq(ganita_mat_get(A1_CIP, 0, 1) == 0 && ganita_mat_get(A1_CIP, 0, 2) == 0
+  && ganita_mat_get(A1_CIP, 1, 2) == 0, 1, "  ... with +0.0 above the diagonal");
+var A1_CNI = t_m2(t_d(1), t_d(2), t_d(2), t_d(1));
+assert_eq(ganita_mat_cholesky(A1_CNI, A1_CNI), 0, "cholesky in place still refuses an indefinite matrix");
+# A partial overlap is refused before anything is written: out_l's header is placed
+# inside m's data (two finite subnormal words), so m keeps every word.
+var A1_CB = ganita_mat_copy(A1_SPD);
+var A1_CBL = A1_CB + 16 + 4 * 8;
+store64(A1_CBL, 3);
+store64(A1_CBL + 8, 3);
+var A1_CBC = ganita_mat_copy(A1_CB);
+assert_eq(ganita_mat_cholesky(A1_CB, A1_CBL), 0, "cholesky -> 0 for an out_l partly overlapping m");
+assert_eq(t_a1_same(A1_CB, A1_CBC), 1, "  ... and m is untouched (was zero-filled through the overlap)");
+
+test_group("matrix / linalg: null arguments refused in their own shape (1.3.1)");
+# 1.2.3 gated nulls "everywhere"; these still dereferenced one (SIGSEGV).
+assert_eq(ganita_mat_frobenius(0), 0x7FF8000000000000, "frobenius(null) -> NaN 0x7FF8000000000000");
+assert_eq(ganita_mat_max_norm(0), 0x7FF8000000000000, "max_norm(null) -> NaN 0x7FF8000000000000");
+assert_eq(ganita_mat_dot(0, t_arr2(t_d(1), t_d(2)), 2), 0x7FF8000000000000, "dot(null, b, 2) -> NaN");
+assert_eq(ganita_mat_dot(t_arr2(t_d(1), t_d(2)), 0, 2), 0x7FF8000000000000, "dot(a, null, 2) -> NaN");
+assert_eq(ganita_mat_dot(0, 0, 0), 0, "dot(null, null, 0) is the empty sum +0.0 and reads neither pointer");
+assert_eq(ganita_mat_dot(t_arr2(t_d(3), t_d(2)), t_arr2(t_d(5), t_d(7)), 2), t_d(29), "dot of two arrays: 29");
+var A1_AU = alloc_used();
+var A1_FN = ganita_mat_from(2, 2, 0);
+var A1_AUD = alloc_used() - A1_AU;
+assert_eq(A1_FN, 0, "from(2, 2, null) -> null");
+assert_eq(A1_AUD, 0, "  ... with nothing allocated");
+var A1_SRM = ganita_mat_identity(2);
+assert_eq(ganita_mat_set_row(A1_SRM, 0, 0), 0 - 2, "set_row(m, 0, null) -> -2");
+assert_eq(ganita_mat_set_col(A1_SRM, 1, 0), 0 - 2, "set_col(m, 1, null) -> -2");
+assert_eq(ganita_mat_eq(A1_SRM, ganita_mat_identity(2), 0), 1, "  ... with m untouched");
+assert_eq(ganita_mat_print(0), 0 - 2, "print(null) -> -2, nothing printed");
+
+test_group("linalg: the NaN linalg creates is 0x7FF8000000000000 on every target (1.3.1)");
+# It was f64_div(0, 0): 0xFFF8000000000000 on x86_64, 0x7FF8000000000000 on aarch64.
+assert_eq(ganita_mat_trace(0), 0x7FF8000000000000, "trace(null)");
+assert_eq(ganita_mat_trace(ganita_mat_new(2, 3)), 0x7FF8000000000000, "trace(2x3)");
+assert_eq(ganita_mat_det(0), 0x7FF8000000000000, "det(null)");
+assert_eq(ganita_mat_det(ganita_mat_new(2, 3)), 0x7FF8000000000000, "det(2x3)");
+var A1_NANM = t_m2(0x7FF8000000000123, t_d(1), t_d(1), t_d(1));
+assert_eq(ganita_mat_det(A1_NANM), 0x7FF8000000000000,
+  "det of a matrix holding a NaN: the refusal NaN, not the entry's");
+assert_eq(ganita_mat_condition(0), 0x7FF8000000000000, "condition(null)");
+assert_eq(ganita_mat_condition(A1_NANM), 0x7FF8000000000000, "condition of a matrix holding a NaN");
+assert_eq(t_f64_is_nan(ganita_mat_trace(A1_NANM)), 1, "trace carries a diagonal NaN, as the arithmetic does");
+
+test_group("matrix: print — entries past the hundredths range keep their value (1.3.1)");
+# ganita_mat_print writes exactly what _ganita_mat_fmt_entry formats. v·100 past i64 used
+# to saturate in f64_to: 1e17 printed as 9223372036854775807/100. Expected text from
+# Python's '%d/100' of int(v*100), '%.2f' and '%.2e' (the fixed form below 1e20).
+var A1_FB = alloc(64);
+# 1 when _ganita_mat_fmt_entry(v) writes exactly the string want.
+fn t_a1_fmt_is(v, want): i64 {
+    var len = _ganita_mat_fmt_entry(v, A1_FB);
+    if (len != strlen(want)) { return 0; }
+    return memeq(A1_FB, want, len);
+}
+assert_eq(_ganita_mat_put(A1_FB, "abc", 3), 3, "_ganita_mat_put copies n bytes and returns n");
+assert_eq(memeq(A1_FB, "abc", 3), 1, "  ... the bytes themselves");
+assert_eq(t_a1_fmt_is(0x4376345785D8A000, "100000000000000000.00 "), 1, "1e17 (was 9223372036854775807/100)");
+assert_eq(t_a1_fmt_is(0xC376345785D8A000, "-100000000000000000.00 "), 1, "-1e17 (was -9223372036854775808/100)");
+assert_eq(t_a1_fmt_is(0x7E37E43C8800759C, "1.00e+300 "), 1, "1e300 (was 9223372036854775807/100)");
+assert_eq(t_a1_fmt_is(0xFFEFFFFFFFFFFFFF, "-1.80e+308 "), 1, "-DBL_MAX");
+assert_eq(t_a1_fmt_is(0x43747AE147AE147B, "92233720368547760.00 "), 1,
+  "the first value whose hundredths reach 2^63");
+assert_eq(t_a1_fmt_is(0x43747AE147AE147A, "9223372036854774784/100 "), 1,
+  "the last one below keeps the hundredths form");
+assert_eq(t_a1_fmt_is(0xC3747AE147AE147B, "-9223372036854775808/100 "), 1,
+  "hundredths exactly -2^63 fit i64 and keep the hundredths form");
+assert_eq(t_a1_fmt_is(0x3FF8000000000000, "150/100 "), 1, "1.5 is 150/100, as always");
+assert_eq(t_a1_fmt_is(0x7FF8000000000000, "NaN "), 1, "NaN");
+assert_eq(t_a1_fmt_is(0x7FF0000000000000, "inf "), 1, "+inf");
+assert_eq(t_a1_fmt_is(0xFFF0000000000000, "-inf "), 1, "-inf");
+
+test_group("linalg: LINALG_EPS must be finite, >= 0 and < 1 (1.3.1)");
+# Under a NaN, negative, infinite or >= 1 factor every reader used to run anyway: qr
+# returned 0 with R = A, least_squares a wrong x, lu "non-singular" for [[1, 2], [2, 4]].
+# Each reader now refuses at entry in its own shape, writing and allocating nothing.
+# One bit per reader that refused cleanly under LINALG_EPS = eps (restored before return):
+#   1 lu, 2 det, 4 inv, 8 inv_into, 16 gaussian_elim, 32 qr, 64 least_squares,
+#   128 eigen_sym, 256 pseudo_inv, 512 condition, 1024 nothing allocated by any of them,
+#   2048 det_into (NaN, its scratch untouched).
+fn t_a1_eps_refusals(eps): i64 {
+    var a = t_m2(t_d(1), t_d(2), t_d(3), t_d(4));
+    var s = t_m2(t_d(1), t_d(2), t_d(2), t_d(4));
+    var q = t_a1_poison(ganita_mat_new(2, 2));
+    var r = t_a1_poison(ganita_mat_new(2, 2));
+    var lu = t_a1_poison(ganita_mat_new(2, 2));
+    var piv = alloc(16);
+    t_a1_fill(piv, 2);
+    var out = t_a1_poison(ganita_mat_new(2, 2));
+    var scr = alloc(ganita_mat_inv_scratch_bytes(2));
+    var aug = ganita_mat_new(2, 3);
+    ganita_mat_set(aug, 0, 0, t_d(1)); ganita_mat_set(aug, 0, 1, t_d(2)); ganita_mat_set(aug, 0, 2, t_d(5));
+    ganita_mat_set(aug, 1, 0, t_d(3)); ganita_mat_set(aug, 1, 1, t_d(4)); ganita_mat_set(aug, 1, 2, t_d(6));
+    var augc = ganita_mat_copy(aug);
+    var la = ganita_mat_new(3, 2);
+    ganita_mat_set(la, 0, 0, t_d(1)); ganita_mat_set(la, 0, 1, t_d(1));
+    ganita_mat_set(la, 1, 0, t_d(1)); ganita_mat_set(la, 1, 1, t_d(2));
+    ganita_mat_set(la, 2, 0, t_d(1)); ganita_mat_set(la, 2, 1, t_d(3));
+    var lb = t_arr3(t_d(1), t_d(2), t_d(2));
+    var lx = alloc(16);
+    t_a1_fill(lx, 2);
+    var ev = alloc(16);
+    t_a1_fill(ev, 2);
+    var evv = t_a1_poison(ganita_mat_new(2, 2));
+    var sym = t_m2(t_d(2), t_d(1), t_d(1), t_d(2));
+    var dscr = alloc(ganita_mat_inv_scratch_bytes(2));
+    t_a1_fill(dscr, 12);
+    var sv = LINALG_EPS;
+    var u0 = alloc_used();
+    LINALG_EPS = eps;
+    var st_lu = ganita_mat_lu(s, lu, piv);
+    var st_det = ganita_mat_det(s);
+    var st_inv = ganita_mat_inv(a);
+    var st_ii = ganita_mat_inv_into(a, out, scr);
+    var st_ge = ganita_mat_gaussian_elim(aug);
+    var st_qr = ganita_mat_qr(a, q, r);
+    var st_ls = ganita_mat_least_squares(la, lb, lx);
+    var st_es = ganita_mat_eigen_sym(sym, ev, evv);
+    var st_pi = ganita_mat_pseudo_inv(a);
+    var st_co = ganita_mat_condition(a);
+    var st_dt = ganita_mat_det_into(s, dscr);
+    var used = alloc_used() - u0;
+    LINALG_EPS = sv;
+    var mask = 0;
+    if (st_lu == 0 && t_a1_mat_untouched(lu) == 1 && t_a1_untouched(piv, 2) == 1) { mask = mask | 1; }
+    if (st_det == 0x7FF8000000000000) { mask = mask | 2; }
+    if (st_inv == 0) { mask = mask | 4; }
+    if (st_ii == 0 && t_a1_mat_untouched(out) == 1) { mask = mask | 8; }
+    if (st_ge == 0 && t_a1_same(aug, augc) == 1) { mask = mask | 16; }
+    if (st_qr == 0 - 2 && t_a1_mat_untouched(q) == 1 && t_a1_mat_untouched(r) == 1) { mask = mask | 32; }
+    if (st_ls == 0 - 2 && t_a1_untouched(lx, 2) == 1) { mask = mask | 64; }
+    if (st_es == 0 - 2 && t_a1_untouched(ev, 2) == 1 && t_a1_mat_untouched(evv) == 1) { mask = mask | 128; }
+    if (st_pi == 0) { mask = mask | 256; }
+    if (st_co == 0x7FF8000000000000) { mask = mask | 512; }
+    if (used == 0) { mask = mask | 1024; }
+    if (st_dt == 0x7FF8000000000000 && t_a1_untouched(dscr, 12) == 1) { mask = mask | 2048; }
+    return mask;
+}
+assert_eq(t_a1_eps_refusals(0x7FF8000000000000), 4095, "LINALG_EPS = NaN: every reader refuses (bit mask above)");
+assert_eq(t_a1_eps_refusals(0xFFF8000000000000), 4095, "LINALG_EPS = -NaN: every reader refuses");
+assert_eq(t_a1_eps_refusals(0xBD719799812DEA11), 4095, "LINALG_EPS = -1e-12: every reader refuses");
+assert_eq(t_a1_eps_refusals(0x7FF0000000000000), 4095, "LINALG_EPS = +inf: every reader refuses");
+assert_eq(t_a1_eps_refusals(0xFFF0000000000000), 4095, "LINALG_EPS = -inf: every reader refuses");
+assert_eq(t_a1_eps_refusals(0x3FF0000000000000), 4095, "LINALG_EPS = 1.0: every reader refuses (qr kept R = A)");
+assert_eq(t_a1_eps_refusals(0x4000000000000000), 4095, "LINALG_EPS = 2.0: every reader refuses");
+assert_eq(_linalg_eps_ok(), 1, "_linalg_eps_ok: the default 1e-12 is valid");
+var A1_EPSV = LINALG_EPS;
+LINALG_EPS = 0;
+var A1_OK0 = _linalg_eps_ok();
+var A1_LU0 = ganita_mat_lu(t_m2(t_d(1), t_d(2), t_d(3), t_d(4)), ganita_mat_new(2, 2), alloc(16));
+LINALG_EPS = 0x8000000000000000;
+var A1_OKN0 = _linalg_eps_ok();
+LINALG_EPS = 0x3FEFFFFFFFFFFFFF;
+var A1_OK1 = _linalg_eps_ok();
+LINALG_EPS = A1_EPSV;
+assert_eq(A1_OK0, 1, "LINALG_EPS = 0 stays valid (every test exact)");
+assert_eq(A1_LU0, 0 - 1, "  ... lu([[1, 2], [3, 4]]) under it: sign -1");
+assert_eq(A1_OKN0, 1, "LINALG_EPS = -0.0 is valid (it is 0)");
+assert_eq(A1_OK1, 1, "LINALG_EPS = 1 - 2^-53, the largest value below 1, is valid");
+# A 1x1 eigen_sym under a NaN factor rotated at (0, 1): out_vecs(0, 1) is the word after
+# a 1x1 out_vecs. The guard word allocated next must survive.
+var A1_E0 = ganita_mat_new(1, 1);
+var A1_EV1 = alloc(8);
+var A1_EVEC1 = ganita_mat_new(1, 1);
+var A1_EGUARD = alloc(8);
+store64(A1_EGUARD, 0x4B4B4B4B4B4B4B4B);
+LINALG_EPS = 0x7FF8000000000000;
+var A1_EST = ganita_mat_eigen_sym(A1_E0, A1_EV1, A1_EVEC1);
+LINALG_EPS = A1_EPSV;
+assert_eq(A1_EST, 0 - 2, "eigen_sym(1x1) under a NaN LINALG_EPS -> -2 (was a rotation past the matrix)");
+assert_eq(load64(A1_EGUARD), 0x4B4B4B4B4B4B4B4B, "  ... and the word after out_vecs is intact");
+assert_eq(ganita_mat_eigen_sym(A1_E0, A1_EV1, A1_EVEC1), 0, "eigen_sym(1x1) under the default: 0 rotations");
+assert_eq(load64(A1_EV1) == 0 && ganita_mat_get(A1_EVEC1, 0, 0) == F64_ONE, 1, "  ... value 0, vector 1");
+
+test_group("linalg: out-params must not overlap each other or the scratch (1.3.1)");
+var A1_A3 = t_m3(t_d(4), t_d(1), t_d(2), t_d(1), t_d(5), t_d(3), t_d(2), t_d(3), t_d(7));
+var A1_Q3 = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_qr(A1_A3, A1_Q3, A1_Q3), 0 - 2, "qr(A, Q, Q) -> -2 (was 0 with Q·Q != A)");
+# out_r's header inside out_q's data: a partial overlap.
+var A1_QB = alloc(16 + 72 + 16 + 72);
+store64(A1_QB, 3);
+store64(A1_QB + 8, 3);
+var A1_QR = A1_QB + 48;
+store64(A1_QR, 3);
+store64(A1_QR + 8, 3);
+assert_eq(ganita_mat_qr(A1_A3, A1_QB, A1_QR), 0 - 2, "qr -> -2 for an out_r inside out_q's storage");
+assert_eq(t_a1_hdr(A1_QR, 3, 3), 1, "  ... and out_r's header is intact");
+var A1_U3 = ganita_mat_new(3, 3);
+var A1_V3 = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_svd(A1_A3, A1_U3, alloc(24), A1_U3), 0 - 2, "svd(A, U, s, U) -> -2 (was 0 with U·S·U != A)");
+assert_eq(ganita_mat_svd(A1_A3, A1_U3, A1_U3 + 16, A1_V3), 0 - 2, "svd with out_sigma inside out_u -> -2");
+assert_eq(ganita_mat_svd(A1_A3, A1_U3, A1_V3 + 40, A1_V3), 0 - 2, "svd with out_sigma inside out_vt -> -2");
+var A1_EVO = t_a1_poison(ganita_mat_new(3, 3));
+assert_eq(ganita_mat_eigen_sym(A1_S3, A1_EVO + 16, A1_EVO), 0 - 2,
+  "eigen_sym with out_vals inside out_vecs -> -2 (was a rotation count, the values over the vectors)");
+assert_eq(t_a1_mat_untouched(A1_EVO), 1, "  ... nothing written");
+var A1_LP = t_a1_poison(ganita_mat_new(3, 3));
+assert_eq(ganita_mat_lu(A1_M3, A1_LP, A1_LP + 16), 0, "lu with out_piv inside out_lu -> 0");
+assert_eq(t_a1_mat_untouched(A1_LP), 1, "  ... nothing written");
+var A1_IB = alloc(ganita_mat_inv_scratch_bytes(3));
+store64(A1_IB, 3);
+store64(A1_IB + 8, 3);
+t_a1_fill(A1_IB + 16, 9);
+assert_eq(ganita_mat_inv_into(A1_A3, A1_IB, A1_IB), 0, "inv_into(A, B, B): scratch == out -> 0 (was 1, B wrong)");
+assert_eq(t_a1_untouched(A1_IB + 16, 9), 1, "  ... out untouched");
+# scratch == an ordinary 3x3 m: the pivots and vectors ran past m's allocation (into the
+# pad here) and the call returned 1.
+var A1_IM = t_m3(t_d(4), t_d(1), t_d(2), t_d(1), t_d(5), t_d(3), t_d(2), t_d(3), t_d(7));
+var A1_IPAD = alloc(128);
+var A1_IO = t_a1_poison(ganita_mat_new(3, 3));
+assert_eq(ganita_mat_inv_into(A1_IM, A1_IO, A1_IM), 0, "inv_into with scratch == m -> 0 (was 1, a write past m)");
+assert_eq(t_a1_mat_untouched(A1_IO), 1, "  ... out untouched");
+assert_eq(_linalg_overlap(1000, 16, 1016, 8), 0, "_linalg_overlap: [1000, 1016) and [1016, 1024) are disjoint");
+assert_eq(_linalg_overlap(1000, 17, 1016, 8), 1, "  ... [1000, 1017) meets [1016, 1024)");
+assert_eq(_linalg_overlap(1016, 8, 1000, 17), 1, "  ... in either order");
+
+test_group("linalg: the in-place forms stay bit-identical to out of place (pins, 1.3.1)");
+# Documented as supported: lu, qr (out_q or out_r = m), eigen_sym (out_vecs = m), svd
+# (out_u = m), least_squares (out_x = b). Each must give the out-of-place bits.
+var A1_LUR = ganita_mat_new(3, 3);
+var A1_LUP = alloc(24);
+var A1_LUS = ganita_mat_lu(A1_A3, A1_LUR, A1_LUP);
+var A1_LUI = ganita_mat_copy(A1_A3);
+var A1_LUIP = alloc(24);
+assert_eq(ganita_mat_lu(A1_LUI, A1_LUI, A1_LUIP) == A1_LUS && t_a1_same(A1_LUI, A1_LUR) == 1, 1, "lu(m, m, piv)");
+var A1_QRQ = ganita_mat_new(3, 3);
+var A1_QRR = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_qr(A1_A3, A1_QRQ, A1_QRR), 0, "qr out of place: the reference");
+var A1_QI = ganita_mat_copy(A1_A3);
+var A1_QIR = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_qr(A1_QI, A1_QI, A1_QIR) == 0 && t_a1_same(A1_QI, A1_QRQ) == 1 && t_a1_same(A1_QIR, A1_QRR) == 1,
+  1, "qr(m, m, r): out_q = m");
+var A1_QJ = ganita_mat_copy(A1_A3);
+var A1_QJQ = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_qr(A1_QJ, A1_QJQ, A1_QJ) == 0 && t_a1_same(A1_QJQ, A1_QRQ) == 1 && t_a1_same(A1_QJ, A1_QRR) == 1,
+  1, "qr(m, q, m): out_r = m");
+var A1_EVR = alloc(24);
+var A1_EVRV = ganita_mat_new(3, 3);
+var A1_EVRS = ganita_mat_eigen_sym(A1_S3, A1_EVR, A1_EVRV);
+var A1_EI = ganita_mat_copy(A1_S3);
+var A1_EIV = alloc(24);
+assert_eq(ganita_mat_eigen_sym(A1_EI, A1_EIV, A1_EI) == A1_EVRS && t_a1_same(A1_EI, A1_EVRV) == 1
+  && load64(A1_EIV) == load64(A1_EVR) && load64(A1_EIV + 16) == load64(A1_EVR + 16), 1, "eigen_sym(m, vals, m)");
+var A1_SU = ganita_mat_new(3, 3);
+var A1_SS = alloc(24);
+var A1_SV = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_svd(A1_A3, A1_SU, A1_SS, A1_SV), 0, "svd out of place: the reference");
+var A1_SI = ganita_mat_copy(A1_A3);
+var A1_SIS = alloc(24);
+var A1_SIV = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_svd(A1_SI, A1_SI, A1_SIS, A1_SIV) == 0 && t_a1_same(A1_SI, A1_SU) == 1
+  && t_a1_same(A1_SIV, A1_SV) == 1 && load64(A1_SIS + 16) == load64(A1_SS + 16), 1, "svd(m, m, s, vt): out_u = m");
+var A1_LSA = ganita_mat_new(3, 2);
+ganita_mat_set(A1_LSA, 0, 0, t_d(1)); ganita_mat_set(A1_LSA, 0, 1, t_d(1));
+ganita_mat_set(A1_LSA, 1, 0, t_d(1)); ganita_mat_set(A1_LSA, 1, 1, t_d(2));
+ganita_mat_set(A1_LSA, 2, 0, t_d(1)); ganita_mat_set(A1_LSA, 2, 1, t_d(3));
+var A1_LSX = alloc(16);
+assert_eq(ganita_mat_least_squares(A1_LSA, t_arr3(t_d(1), t_d(2), t_d(2)), A1_LSX), 0, "least_squares: the reference");
+var A1_LSB = t_arr3(t_d(1), t_d(2), t_d(2));
+assert_eq(ganita_mat_least_squares(A1_LSA, A1_LSB, A1_LSB) == 0 && load64(A1_LSB) == load64(A1_LSX)
+  && load64(A1_LSB + 8) == load64(A1_LSX + 8), 1, "least_squares(a, b, b): x in b's first n words");
+
+test_group("linalg: rank refuses an infinite tolerance, as eq and is_symmetric do (1.3.1)");
+assert_eq(ganita_mat_rank(ganita_mat_identity(2), 0x7FF0000000000000), 0 - 2, "rank(I2, +inf) -> -2 (was 0)");
+assert_eq(ganita_mat_rank(ganita_mat_identity(2), 0x7FF8000000000000), 0 - 2, "rank(I2, NaN) -> -2");
+# 0.75·DBL_MAX·I2: full rank with a finite sigma_1, but frobenius overflows, so the
+# tolerance idiom LINALG_EPS·frobenius is +inf and the old answer was "rank 0".
+var A1_BIG2 = t_m2(0x7FE7FFFFFFFFFFFF, 0, 0, 0x7FE7FFFFFFFFFFFF);
+assert_eq(ganita_mat_frobenius(A1_BIG2), 0x7FF0000000000000,
+  "frobenius(0.75·DBL_MAX·I2) = +inf (sqrt 2 past DBL_MAX)");
+assert_eq(ganita_mat_rank(A1_BIG2, f64_mul(LINALG_EPS, ganita_mat_frobenius(A1_BIG2))), 0 - 2,
+  "  ... rank under LINALG_EPS·frobenius -> -2 (was 0 for a full-rank matrix)");
+assert_eq(ganita_mat_rank(A1_BIG2, f64_mul(LINALG_EPS, 0x7FE7FFFFFFFFFFFF)), 2, "  ... and 2 under a finite tolerance");
+
+test_group("linalg: what 'singular' means differs by family (pins of the documented split, 1.3.1)");
+# [[1, 1], [1, 1 + 2^-52]]: cholesky's exact pivot test factors it, lu's relative one
+# calls it singular, condition's sigma ratio too. x = (2^52 + 1, -2^52) for b = (1, 0)
+# is exact (hand derivation: y = (1, -2^26), x2 = -2^26 / 2^-26).
+var A1_NS = t_m2(t_d(1), t_d(1), t_d(1), 0x3FF0000000000001);
+var A1_NSL = ganita_mat_new(2, 2);
+assert_eq(ganita_mat_cholesky(A1_NS, A1_NSL), 1, "cholesky factors [[1, 1], [1, 1 + 2^-52]]");
+var A1_NSX = alloc(16);
+assert_eq(ganita_mat_cholesky_solve(A1_NSL, t_arr2(t_d(1), 0), A1_NSX), 0, "  ... cholesky_solve succeeds");
+assert_eq(load64(A1_NSX) == 0x4330000000000001 && load64(A1_NSX + 8) == 0xC330000000000000, 1,
+  "  ... x = (2^52 + 1, -2^52) exactly");
+assert_eq(ganita_mat_det(A1_NS), 0, "  ... while det is 0.0 (lu's pivot 2^-52 <= 1e-12·max|a|)");
+assert_eq(ganita_mat_condition(A1_NS), 0xBFF0000000000000, "  ... and condition is -1.0");
+
+test_group("linalg: eigen_sym returns the converged diagonal's order, unsorted (pins, 1.3.1)");
+var A1_D153 = t_m3(t_d(1), 0, 0, 0, t_d(5), 0, 0, 0, t_d(3));
+var A1_DV = alloc(24);
+var A1_DVV = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_eigen_sym(A1_D153, A1_DV, A1_DVV), 0, "eigen_sym(diag(1, 5, 3)): 0 rotations");
+assert_eq(load64(A1_DV) == F64_ONE && load64(A1_DV + 8) == t_d(5) && load64(A1_DV + 16) == t_d(3), 1,
+  "  ... values (1, 5, 3), the input's own order, not sorted");
+assert_eq(ganita_mat_eq(A1_DVV, ganita_mat_identity(3), 0), 1, "  ... vectors I");
+var A1_MV = alloc(16);
+var A1_MVV = ganita_mat_new(2, 2);
+var A1_MN = t_m2(t_d(2), t_d(0 - 1), t_d(0 - 1), t_d(2));
+assert_eq(ganita_mat_eigen_sym(A1_MN, A1_MV, A1_MVV), 1, "[[2, -1], [-1, 2]]: 1 rotation");
+assert_eq(load64(A1_MV) == F64_ONE && load64(A1_MV + 8) == t_d(3), 1,
+  "  ... values (1, 3), where [[2, 1], [1, 2]] gives (3, 1)");
+# Every column of the tridiagonal [[2, 1, 0], [1, 2, 1], [0, 1, 2]] is an eigenvector of
+# its own value, to 4·2^-52·max|a|.
+fn t_a1_resid_ok(a, vals, vecs, n, bound): i64 {
+    var j = 0;
+    while (j < n) {
+        var i = 0;
+        while (i < n) {
+            var s = f64_from(0);
+            var k = 0;
+            while (k < n) {
+                s = f64_add(s, f64_mul(ganita_mat_get(a, i, k), ganita_mat_get(vecs, k, j)));
+                k = k + 1;
+            }
+            var d = f64_abs(f64_sub(s, f64_mul(load64(vals + j * 8), ganita_mat_get(vecs, i, j))));
+            if (f64_gt(d, bound) == 1) { return 0; }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    return 1;
+}
+var A1_T3 = t_m3(t_d(2), F64_ONE, 0, F64_ONE, t_d(2), F64_ONE, 0, F64_ONE, t_d(2));
+var A1_TV = alloc(24);
+var A1_TVV = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_eigen_sym(A1_T3, A1_TV, A1_TVV) >= 0, 1, "eigen_sym(tridiagonal 3x3) succeeds");
+assert_eq(t_a1_resid_ok(A1_T3, A1_TV, A1_TVV, 3, f64_mul(t_d(8), _LINALG_MACH_EPS)), 1,
+  "  ... column j goes with value j, every column");
+
+test_group("linalg: inv_into checks both of out's dimensions (1.3.1)");
+var A1_IS3 = alloc(ganita_mat_inv_scratch_bytes(3));
+var A1_O32 = t_a1_poison(ganita_mat_new(3, 2));
+assert_eq(ganita_mat_inv_into(ganita_mat_identity(3), A1_O32, A1_IS3), 0, "inv_into(3x3, out 3x2) -> 0");
+assert_eq(t_a1_mat_untouched(A1_O32), 1, "  ... out untouched");
+var A1_O23 = t_a1_poison(ganita_mat_new(2, 3));
+assert_eq(ganita_mat_inv_into(ganita_mat_identity(3), A1_O23, A1_IS3), 0, "inv_into(3x3, out 2x3) -> 0");
+assert_eq(t_a1_mat_untouched(A1_O23), 1, "  ... out untouched");
+
+test_group("linalg: the all-zero matrix is singular everywhere (1.3.1)");
+# The `<=` in the pivot tests: a zero pivot against the zero matrix's zero tolerance.
+var A1_Z3 = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_lu(A1_Z3, ganita_mat_new(3, 3), alloc(24)), 0, "lu(0) -> 0");
+assert_eq(ganita_mat_det(A1_Z3), 0, "det(0) = +0.0");
+assert_eq(ganita_mat_inv(A1_Z3), 0, "inv(0) -> null");
+var A1_ZO = t_a1_poison(ganita_mat_new(3, 3));
+assert_eq(ganita_mat_inv_into(A1_Z3, A1_ZO, alloc(ganita_mat_inv_scratch_bytes(3))), 0, "inv_into(0) -> 0");
+assert_eq(t_a1_mat_untouched(A1_ZO), 1, "  ... out untouched");
+var A1_GZ = ganita_mat_new(2, 3);
+ganita_mat_set(A1_GZ, 0, 2, F64_ONE);
+ganita_mat_set(A1_GZ, 1, 2, F64_ONE);
+assert_eq(ganita_mat_gaussian_elim(A1_GZ), 0, "gaussian_elim([[0, 0, 1], [0, 0, 1]]) -> 0");
+
+test_group("linalg: cholesky_solve refuses a zero on L's diagonal (1.3.1 test)");
+var A1_ZL = t_m2(t_d(2), 0, F64_ONE, 0);
+var A1_ZB = t_arr2(F64_ONE, F64_ONE);
+var A1_ZX = alloc(16);
+t_a1_fill(A1_ZX, 2);
+assert_eq(ganita_mat_cholesky_solve(A1_ZL, A1_ZB, A1_ZX), 0 - 2, "cholesky_solve -> -2 for L[1][1] = 0");
+assert_eq(t_a1_untouched(A1_ZX, 2), 1, "  ... out_x untouched");
+assert_eq(ganita_mat_cholesky_solve(A1_ZL, A1_ZB, A1_ZB), 0 - 2, "  ... in place too");
+assert_eq(load64(A1_ZB) == F64_ONE && load64(A1_ZB + 8) == F64_ONE, 1, "  ... with b untouched");
+assert_eq(ganita_mat_cholesky_solve(t_m2(t_d(2), 0, F64_ONE, 0x8000000000000000), A1_ZB, A1_ZX), 0 - 2,
+  "  ... and for a -0.0 there");
+
+test_group("linalg: inv, pseudo_inv, rank and condition refuse a NaN before allocating (1.3.1)");
+var A1_N8 = ganita_mat_identity(8);
+ganita_mat_set(A1_N8, 0, 1, 0x7FF8000000000000);
+var A1_NU0 = alloc_used();
+var A1_NI = ganita_mat_inv(A1_N8);
+var A1_NP = ganita_mat_pseudo_inv(A1_N8);
+var A1_NR = ganita_mat_rank(A1_N8, 0);
+var A1_NC = ganita_mat_condition(A1_N8);
+var A1_NUD = alloc_used() - A1_NU0;
+assert_eq(A1_NI == 0 && A1_NP == 0 && A1_NR == 0 - 2, 1, "inv and pseudo_inv null, rank -2");
+assert_eq(A1_NC, 0x7FF8000000000000, "  ... condition NaN");
+assert_eq(A1_NUD, 0, "  ... with nothing allocated (was 720 + 1120 + 64 + 64 bytes)");
+
+test_group("linalg: qr's -1 writes nothing (1.3.1)");
+# The reflector buffer is now allocated before R and Q are first written. With
+# ALLOC_MAX = 8 its 16 bytes cannot be had; R used to come back as A·2^-64 and Q as I.
+var A1_QS = t_a1_poison(ganita_mat_new(2, 2));
+var A1_RS = t_a1_poison(ganita_mat_new(2, 2));
+var A1_QA = t_m2(0x7E80000000000000, 0x7E70000000000000, 0x7E60000000000000, 0x7E90000000000000);
+var A1_AMSV = ALLOC_MAX;
+ALLOC_MAX = 8;
+var A1_QST = ganita_mat_qr(A1_QA, A1_QS, A1_RS);
+ALLOC_MAX = A1_AMSV;
+assert_eq(A1_QST, 0 - 1, "qr -> -1 when its reflector buffer cannot be allocated");
+assert_eq(t_a1_mat_untouched(A1_QS) == 1 && t_a1_mat_untouched(A1_RS) == 1, 1, "  ... Q and R untouched");
+
+test_group("linalg: submatrix refuses a window whose extent wraps i64 (1.3.1)");
+# r1 - r0 = 0x8000000000000000 - 0x7FFFFFFFFFFFFFFF wraps to 1: through 1.3.0 that passed
+# every check and the copy read row 2^63 - 1, i.e. memory around m.
+var A1_SM = t_m3(t_d(1), t_d(2), t_d(3), t_d(4), t_d(5), t_d(6), t_d(7), t_d(8), t_d(9));
+assert_eq(ganita_mat_submatrix(A1_SM, 0x7FFFFFFFFFFFFFFF, 0, 0x8000000000000000, 3), 0, "rows wrap -> null");
+assert_eq(ganita_mat_submatrix(A1_SM, 0, 0x7FFFFFFFFFFFFFFF, 3, 0x8000000000000000), 0, "cols wrap -> null");
+var A1_SUB = ganita_mat_submatrix(A1_SM, 1, 1, 3, 3);
+var A1_SUBOK = t_a1_hdr(A1_SUB, 2, 2) == 1 && ganita_mat_get(A1_SUB, 0, 0) == t_d(5);
+assert_eq(A1_SUBOK && ganita_mat_get(A1_SUB, 1, 1) == t_d(9), 1, "submatrix(m, 1, 1, 3, 3) = [[5, 6], [8, 9]]");
+assert_eq(ganita_mat_get(A1_SUB, 0, 1) == t_d(6) && ganita_mat_get(A1_SUB, 1, 0) == t_d(8), 1, "  ... off-diagonal");
+
+test_group("linalg: the lu family and gaussian_elim near DBL_MAX (1.3.1)");
+# Expected bits from exact rational arithmetic (Python fractions), never from the code under test.
+# A2_X = 1e308. [[X, -X], [X, X]] has condition number 1 and the exact inverse 1/(2X)·[[1, 1],
+# [-1, 1]], 0x0003986B3C0CF469 correctly rounded; 1.3.0's elimination formed X + X = +inf.
+fn t_a2_ulps(a, b): i64 {
+    var x = a;
+    var y = b;
+    if (x < 0) { x = 0x8000000000000000 - x; }
+    if (y < 0) { y = 0x8000000000000000 - y; }
+    if (x > y) { return x - y; }
+    return y - x;
+}
+# The 2x3 augmented system [[a, b | b0], [c, d | b1]] for gaussian_elim, from bit patterns.
+fn t_a2_aug2(a, b, c, d, b0, b1): i64 {
+    var m = ganita_mat_new(2, 3);
+    ganita_mat_set(m, 0, 0, a);
+    ganita_mat_set(m, 0, 1, b);
+    ganita_mat_set(m, 0, 2, b0);
+    ganita_mat_set(m, 1, 0, c);
+    ganita_mat_set(m, 1, 1, d);
+    ganita_mat_set(m, 1, 2, b1);
+    return m;
+}
+# The n x n diagonal matrix with a in its first k diagonal entries and b in the rest.
+fn t_a2_diag(n, k, a, b): i64 {
+    var m = ganita_mat_new(n, n);
+    var i = 0;
+    while (i < n) {
+        if (i < k) { ganita_mat_set(m, i, i, a); } else { ganita_mat_set(m, i, i, b); }
+        i = i + 1;
+    }
+    return m;
+}
+# 1 when the two values at v are {x, y} in either order, bit for bit.
+fn t_a2_pair(v, x, y): i64 {
+    if (load64(v) == x && load64(v + 8) == y) { return 1; }
+    if (load64(v) == y && load64(v + 8) == x) { return 1; }
+    return 0;
+}
+var A2_X = 0x7FE1CCF385EBC8A0;
+var A2_NX = 0xFFE1CCF385EBC8A0;
+var A2_M = 0x7FEFFFFFFFFFFFFF;
+var A2_A = t_m2(A2_X, A2_NX, A2_X, A2_X);
+var A2_IV = ganita_mat_inv(A2_A);
+assert_eq(A2_IV != 0, 1, "inv([[1e308, -1e308], [1e308, 1e308]]) exists");
+assert_eq(load64(A2_IV + 16) == 0x0003986B3C0CF469 && load64(A2_IV + 24) == 0x0003986B3C0CF469, 1,
+  "  ... first row 1/(2e308) twice, correctly rounded (1.3.0: [1e-308, 0])");
+assert_eq(load64(A2_IV + 32) == 0x8003986B3C0CF469 && load64(A2_IV + 40) == 0x0003986B3C0CF469, 1,
+  "  ... second row [-1/(2e308), 1/(2e308)] (1.3.0: [-0, 0])");
+var A2_IO = ganita_mat_new(2, 2);
+var A2_IS = alloc(ganita_mat_inv_scratch_bytes(2));
+assert_eq(ganita_mat_inv_into(A2_A, A2_IO, A2_IS), 1, "inv_into: 1 on the same matrix");
+assert_eq(t_words_eq(A2_IO + 16, A2_IV + 16, 4), 1, "  ... with inv's bits");
+var A2_G = t_a2_aug2(A2_X, A2_NX, A2_X, A2_X, 0, 0x7FBC7B1F3CAC7433);
+assert_eq(ganita_mat_gaussian_elim(A2_G), 1, "gaussian_elim on [A | (0, 2e307)]: 1");
+assert_eq(ganita_mat_get(A2_G, 0, 2) == 0x3FB9999999999999 && ganita_mat_get(A2_G, 1, 2) == 0x3FB9999999999999, 1,
+  "  ... x = 2e307/(2e308) twice, the exact x correctly rounded (1.3.0: x = (0, 0))");
+var A2_LU = ganita_mat_new(2, 2);
+var A2_PV = alloc(16);
+assert_eq(ganita_mat_lu(A2_A, A2_LU, A2_PV), 1, "lu: sign 1");
+assert_eq(ganita_mat_get(A2_LU, 1, 1), 0x7FF0000000000000, "  ... U11 = +inf, its exact value 2e308 above DBL_MAX");
+assert_eq(ganita_mat_get(A2_LU, 1, 0) == F64_ONE && ganita_mat_get(A2_LU, 0, 0) == A2_X, 1,
+  "  ... and L10 = 1, U00 = 1e308 exactly");
+assert_eq(ganita_mat_lu_solve(A2_LU, A2_PV, t_arr2(0, F64_ONE), alloc(16)), 0 - 2,
+  "  ... which lu_solve refuses (-2), as for qr's R");
+# 1e308·[[1, -1, -1], [1, 1, 1], [1, 1, 0.5]]: condition 9; 1.3.0 made an inf - inf NaN that no
+# pivot search picks and called it singular. The exact det is about -4e924.
+var A2_A3 = ganita_mat_new(3, 3);
+ganita_mat_set(A2_A3, 0, 0, A2_X);
+ganita_mat_set(A2_A3, 0, 1, A2_NX);
+ganita_mat_set(A2_A3, 0, 2, A2_NX);
+ganita_mat_set(A2_A3, 1, 0, A2_X);
+ganita_mat_set(A2_A3, 1, 1, A2_X);
+ganita_mat_set(A2_A3, 1, 2, A2_X);
+ganita_mat_set(A2_A3, 2, 0, A2_X);
+ganita_mat_set(A2_A3, 2, 1, A2_X);
+ganita_mat_set(A2_A3, 2, 2, 0x7FD1CCF385EBC8A0);
+assert_eq(ganita_mat_det(A2_A3), 0xFFF0000000000000, "det(1e308·[[1,-1,-1],[1,1,1],[1,1,.5]]) = -inf (1.3.0: 0.0)");
+var A2_I3 = ganita_mat_inv(A2_A3);
+assert_eq(A2_I3 != 0, 1, "  ... and inv exists (1.3.0: null)");
+assert_eq(A2_I3 != 0 && t_a2_ulps(ganita_mat_get(A2_I3, 0, 0), 0x0003986B3C0CF469) <= 1, 1,
+  "  ... inv[0][0] within 1 ulp of the exact 1/(2e308)");
+assert_eq(A2_I3 != 0 && t_a2_ulps(ganita_mat_get(A2_I3, 1, 1), 0x800AC941B426DD3B) <= 1, 1,
+  "  ... inv[1][1] within 1 ulp of exact");
+# DBL_MAX·[[1, 1], [1, -1]]: inv was [[2^-1024, 0], [0, -0]]; it is pseudo_inv's answer now.
+var A2_PE = t_m2(A2_M, A2_M, A2_M, 0xFFEFFFFFFFFFFFFF);
+assert_eq(t_words_eq(ganita_mat_inv(A2_PE) + 16, ganita_mat_pseudo_inv(A2_PE) + 16, 4), 1,
+  "inv(DBL_MAX·[[1, 1], [1, -1]]) == pseudo_inv, bit for bit");
+assert_eq(ganita_mat_get(ganita_mat_inv(A2_PE), 0, 0), 0x0002000000000000, "  ... 1/(2·DBL_MAX) correctly rounded");
+assert_eq(ganita_mat_det(A2_PE), 0xFFF0000000000000, "det(DBL_MAX·[[1, 1], [1, -1]]) = -inf");
+# Pivot growth: Wilkinson's W_26 (unit diagonal, -1 below, last column 1) times 2^999. Its
+# last column doubles every step, to 2^1024: the step that would overflow moves the factor
+# into the working scale (see _linalg_lu_core), so it factors as W_26·2^1001 does. Expected
+# bits: the exact inverse and solution (fractions), correctly rounded.
+var A2_W = ganita_mat_new(26, 26);
+var a2i = 0;
+while (a2i < 26) {
+    var a2j = 0;
+    while (a2j < 26) {
+        var a2v = 0;
+        if (a2j < a2i) { a2v = 0xFE60000000000000; }
+        if (a2j == a2i || a2j == 25) { a2v = 0x7E60000000000000; }
+        ganita_mat_set(A2_W, a2i, a2j, a2v);
+        a2j = a2j + 1;
+    }
+    a2i = a2i + 1;
+}
+var A2_WI = ganita_mat_inv(A2_W);
+assert_eq(A2_WI != 0, 1, "W_26·2^999: inv exists");
+assert_eq(A2_WI != 0 && ganita_mat_get(A2_WI, 0, 0) == 0x0170000000000000
+  && ganita_mat_get(A2_WI, 25, 25) == 0x0004000000000000, 1,
+  "  ... inv[0][0] = 2^-1000, inv[25][25] = 2^-1024, exact (1.3.0: 2^-999 and 0, a wrong inverse)");
+assert_eq(A2_WI != 0 && ganita_mat_get(A2_WI, 0, 25) == 0x8004000000000000
+  && ganita_mat_get(A2_WI, 24, 25) == 0x8170000000000000, 1, "  ... inv[0][25] = -2^-1024, inv[24][25] = -2^-1000");
+var A2_WIO = ganita_mat_new(26, 26);
+assert_eq(ganita_mat_inv_into(A2_W, A2_WIO, alloc(ganita_mat_inv_scratch_bytes(26))), 1, "  ... inv_into 1");
+assert_eq(A2_WI != 0 && t_words_eq(A2_WIO + 16, A2_WI + 16, 676) == 1, 1, "  ... with inv's bits");
+var A2_WLU = ganita_mat_new(26, 26);
+assert_eq(ganita_mat_lu(A2_W, A2_WLU, alloc(26 * 8)), 1, "  ... lu: sign 1");
+assert_eq(ganita_mat_get(A2_WLU, 25, 25), 0x7FF0000000000000, "  ... U[25][25] = +inf, its exact 2^1024 rounded");
+assert_eq(ganita_mat_get(A2_WLU, 24, 25) == 0x7FE0000000000000 && ganita_mat_get(A2_WLU, 0, 0) == 0x7E60000000000000, 1,
+  "  ... U[24][25] = 2^1023 and U[0][0] = 2^999, exact");
+assert_eq(ganita_mat_det(A2_W), 0x7FF0000000000000, "  ... det +inf, the exact 2^25999 rounded");
+var A2_WG = ganita_mat_new(26, 27);
+a2i = 0;
+while (a2i < 26) {
+    var a2k = 0;
+    while (a2k < 26) {
+        ganita_mat_set(A2_WG, a2i, a2k, ganita_mat_get(A2_W, a2i, a2k));
+        a2k = a2k + 1;
+    }
+    ganita_mat_set(A2_WG, a2i, 26, F64_ONE);
+    a2i = a2i + 1;
+}
+assert_eq(ganita_mat_gaussian_elim(A2_WG), 1, "  ... gaussian_elim on [W_26·2^999 | 1]: 1");
+assert_eq(ganita_mat_get(A2_WG, 25, 26) == 0x0180000000000000 && (ganita_mat_get(A2_WG, 0, 26) << 1) == 0
+  && (ganita_mat_get(A2_WG, 24, 26) << 1) == 0, 1,
+  "  ... x = (0, ..., 0, 2^-999), exact (1.3.0: x0 = 2^-999, x25 = 0)");
+# Below the guard nothing moves: golden bits of 1.3.0 (bit-identity pins, captured from HEAD).
+var A2_GI = ganita_mat_new(3, 3);
+ganita_mat_set(A2_GI, 0, 0, t_d(4));
+ganita_mat_set(A2_GI, 0, 1, t_d(3));
+ganita_mat_set(A2_GI, 0, 2, t_d(2));
+ganita_mat_set(A2_GI, 1, 0, t_d(6));
+ganita_mat_set(A2_GI, 1, 1, t_d(3));
+ganita_mat_set(A2_GI, 1, 2, F64_ONE);
+ganita_mat_set(A2_GI, 2, 0, t_d(2));
+ganita_mat_set(A2_GI, 2, 1, t_d(5));
+ganita_mat_set(A2_GI, 2, 2, t_d(7));
+var A2_GV = ganita_mat_inv(A2_GI);
+assert_eq(load64(A2_GV + 16) == 0xC000000000000001 && load64(A2_GV + 24) == 0x3FF6000000000001
+  && load64(A2_GV + 32) == 0x3FD8000000000003, 1, "inv([[4,3,2],[6,3,1],[2,5,7]]) row 0: 1.3.0's bits (pin)");
+assert_eq(load64(A2_GV + 40) == 0x4014000000000002 && load64(A2_GV + 48) == 0xC008000000000001
+  && load64(A2_GV + 56) == 0xBFF0000000000002, 1, "  ... row 1 (pin)");
+assert_eq(load64(A2_GV + 64) == 0xC008000000000002 && load64(A2_GV + 72) == 0x3FFC000000000001
+  && load64(A2_GV + 80) == 0x3FE8000000000002, 1, "  ... row 2 (pin)");
+var A2_GLU = ganita_mat_new(3, 3);
+var A2_GP = alloc(24);
+ganita_mat_lu(A2_GI, A2_GLU, A2_GP);
+var A2_GX = alloc(24);
+assert_eq(ganita_mat_lu_solve(A2_GLU, A2_GP, t_arr3(F64_ONE, t_d(2), t_d(3)), A2_GX), 0, "lu_solve b = (1, 2, 3): 0");
+assert_eq(load64(A2_GX) == 0x3FFE000000000003 && load64(A2_GX + 8) == 0xC010000000000001
+  && load64(A2_GX + 16) == 0x4006000000000001, 1, "  ... x is 1.3.0's, bit for bit (pin)");
+# gaussian_elim's scale is over ALL of A, as lu's: the max in the last row, then in the first column.
+var A2_E13 = f64_div(F64_ONE, t_d(10000000000000));
+assert_eq(ganita_mat_lu(t_m2(A2_E13, 0, 0, F64_ONE), ganita_mat_new(2, 2), alloc(16)), 0,
+  "lu: diag(1e-13, 1) is singular (the max in the LAST row)");
+assert_eq(ganita_mat_gaussian_elim(t_a2_aug2(A2_E13, 0, 0, F64_ONE, F64_ONE, F64_ONE)), 0,
+  "  ... and so says gaussian_elim");
+assert_eq(ganita_mat_lu(t_m2(F64_ONE, 0, 0, A2_E13), ganita_mat_new(2, 2), alloc(16)), 0,
+  "lu: diag(1, 1e-13) is singular (the max in the FIRST column)");
+assert_eq(ganita_mat_gaussian_elim(t_a2_aug2(F64_ONE, 0, 0, A2_E13, F64_ONE, F64_ONE)), 0,
+  "  ... and so says gaussian_elim");
+
+test_group("linalg: det carries its own exponent, and det_into allocates nothing (1.3.1)");
+# diag(1e11 x29, 0.2 x20): every pivot passes lu's relative test, the running product overflowed
+# after 29 of them. Exact det 1.0485760000000012e305 = 0x7F431CFD3999F7B6 (fractions).
+var A2_D1 = t_a2_diag(49, 29, 0x42374876E8000000, 0x3FC999999999999A);
+assert_eq(t_a2_ulps(ganita_mat_det(A2_D1), 0x7F431CFD3999F7B6) <= 4, 1,
+  "det(diag(1e11 x29, 0.2 x20)) within 4 ulp of the exact 1.0485760000000012e305 (1.3.0: +inf)");
+var A2_D2 = t_a2_diag(60, 57, 0x3EC0C6F7A0B5ED8D, 0x412E848000000000);
+assert_eq(t_a2_ulps(ganita_mat_det(A2_D2), 0x0039E851294BB9B4) <= 4, 1,
+  "det(diag(2e-6 x57, 1e6 x3)) within 4 ulp of the exact 1.441151880758555e-307 (1.3.0: 0.0, 'singular')");
+assert_eq(ganita_mat_det(t_a2_diag(50, 30, 0x4230000000000000, 0x3FC0000000000000)), 0x7FB0000000000000,
+  "det(diag(2^36 x30, 2^-3 x20)) = 2^1020 exactly");
+assert_eq(ganita_mat_det(t_a2_diag(50, 30, 0x3DB0000000000000, 0x4020000000000000)), 0x0030000000000000,
+  "det(diag(2^-36 x30, 2^3 x20)) = 2^-1020 exactly");
+# Guards that held in 1.3.0 and must still hold: a product whose partials stay normal rounds ONCE.
+assert_eq(ganita_mat_det(t_m2(0x1FF5C90A7403E430, 0, 0, 0x2003F98E4CBD87AD)), 0x000D99436E95F12D,
+  "det of a 2x2 whose only subnormal value is the final one: one rounding, RN(a·b) (guard)");
+assert_eq(ganita_mat_det(t_a2_diag(30, 30, 0x3DCBFBC2A43327DB, 0)), 0x0001250EC123180F,
+  "det(c·I_30), c = 0x3DCBFBC2A43327DB: 1.3.0's bits (guard)");
+assert_eq(ganita_mat_det(t_a2_diag(17, 17, 0x3BC79CA10C924223, 0)), 0,
+  "det(1e-20·I_17) = 0.0: a determinant below 2^-1074 rounds to 0 (documented)");
+var A2_DS = alloc(ganita_mat_inv_scratch_bytes(3));
+var A2_DM = ganita_mat_new(3, 3);
+ganita_mat_set(A2_DM, 0, 0, t_d(2));
+ganita_mat_set(A2_DM, 0, 1, F64_ONE);
+ganita_mat_set(A2_DM, 1, 1, t_d(3));
+ganita_mat_set(A2_DM, 1, 2, F64_ONE);
+ganita_mat_set(A2_DM, 2, 0, F64_ONE);
+ganita_mat_set(A2_DM, 2, 2, t_d(4));
+assert_eq(ganita_mat_det_into(A2_DM, A2_DS), t_d(25), "det_into([[2,1,0],[0,3,1],[1,0,4]]) = 25");
+var A2_DB = alloc_used();
+var a2n = 0;
+while (a2n < 1000) {
+    ganita_mat_det_into(A2_DM, A2_DS);
+    a2n = a2n + 1;
+}
+assert_eq(alloc_used() - A2_DB, 0, "  ... 1000 calls on one held scratch take 0 bytes");
+A2_DB = alloc_used();
+ganita_mat_det(A2_DM);
+assert_eq(alloc_used() - A2_DB, 16 + 8 * 3 * 4, "det(3x3) takes 16 + 8n(n+1) = 112 bytes, as documented");
+var A2_DS2 = alloc(ganita_mat_inv_scratch_bytes(60));
+assert_eq(ganita_mat_det_into(A2_D1, A2_DS2), ganita_mat_det(A2_D1), "det_into == det, bit for bit: the 49x49 above");
+assert_eq(ganita_mat_det_into(A2_D2, A2_DS2), ganita_mat_det(A2_D2), "  ... the 60x60 above");
+assert_eq(ganita_mat_det_into(A2_A3, A2_DS2), ganita_mat_det(A2_A3), "  ... 1e308·A3 (working scale)");
+assert_eq(ganita_mat_det_into(t_m2(F64_ONE, t_d(2), t_d(2), t_d(4)), A2_DS2), 0, "  ... a singular 2x2: 0.0");
+assert_eq(ganita_mat_det_into(A2_W, A2_DS2), 0x7FF0000000000000, "  ... W_26·2^999: +inf, as det");
+assert_eq(ganita_mat_det_into(t_m2(0x7FF8000000000000, 0, 0, F64_ONE), A2_DS2), _GANITA_MAT_QNAN,
+  "  ... a NaN entry: _GANITA_MAT_QNAN");
+assert_eq(ganita_mat_det_into(H23, A2_DS2), _GANITA_MAT_QNAN, "  ... non-square: NaN");
+assert_eq(ganita_mat_det_into(A2_DM, 0), _GANITA_MAT_QNAN, "  ... a null scratch: NaN");
+assert_eq(ganita_mat_det_into(0, A2_DS2), _GANITA_MAT_QNAN, "  ... a null m: NaN");
+assert_eq(ganita_mat_det_into(A2_DM, A2_DM + 8), _GANITA_MAT_QNAN, "  ... a scratch over m: NaN, nothing written");
+
+test_group("linalg: eigen_sym near DBL_MAX and the large-theta rotation (1.3.1)");
+# 2x2 references are the exact eigenvalues (a+d)/2 ± sqrt(((a-d)/2)^2 + b^2) at 3000 digits,
+# correctly rounded; the small one of a graded pair as det / the large one.
+var A2_EV = alloc(16);
+var A2_EW = ganita_mat_new(2, 2);
+assert_eq(ganita_mat_eigen_sym(t_m2(A2_NX, A2_X, A2_X, A2_X), A2_EV, A2_EW) >= 0, 1,
+  "eigen_sym([[-1e308, 1e308], [1e308, 1e308]]) succeeds");
+assert_eq(t_a2_pair(A2_EV, 0x7FE92C80954C51F5, 0xFFE92C80954C51F5), 1,
+  "  ... ±sqrt(2)·1e308, both correctly rounded (1.3.0: NaN, NaN)");
+assert_eq(_linalg_all_finite(A2_EW + 16, 4), 1, "  ... with finite vectors");
+ganita_mat_eigen_sym(t_m2(A2_X, A2_X, A2_X, 0), A2_EV, A2_EW);
+assert_eq(t_a2_ulps(load64(A2_EV), 0x7FECCD4D51AA243E) <= 1 && t_a2_ulps(load64(A2_EV + 8), 0xFFD600B3977CB73C) <= 1, 1,
+  "[[1e308, 1e308], [1e308, 0]]: (1.618e308, -6.18e307) within 1 ulp (1.3.0: (+inf, -1e308))");
+ganita_mat_eigen_sym(t_m2(0x7FD1CCF385EBC8A0, A2_X, A2_X, 0), A2_EV, A2_EW);
+assert_eq(t_a2_pair(A2_EV, 0x7FE6CC6F8787F2F2, 0xFFDBCBEB89241D44), 1,
+  "[[0.5e308, 1e308], [1e308, 0]]: exact (1.3.0: 17% and 28% off, every output finite)");
+ganita_mat_eigen_sym(A2_PE, A2_EV, A2_EW);
+assert_eq(t_a2_pair(A2_EV, 0x7FF0000000000000, 0xFFF0000000000000), 1,
+  "DBL_MAX·[[1, 1], [1, -1]]: ±inf, the exact ±sqrt(2)·DBL_MAX rounded (1.3.0: NaN)");
+# K = 2^1021·[[0, J5], [J5, 0]], 10x10, max|a| = 2^1021 — under a 2x2 bound, over this n's.
+# Its eigenvalues are ±5·2^1021 and 0 x8, and with an even shift the result is exactly 2^1021
+# times the unscaled matrix's: the same rotations on the same scaled words.
+var A2_K = ganita_mat_new(10, 10);
+var A2_K1 = ganita_mat_new(10, 10);
+a2i = 0;
+while (a2i < 5) {
+    var a2c = 5;
+    while (a2c < 10) {
+        ganita_mat_set(A2_K, a2i, a2c, 0x7FC0000000000000);
+        ganita_mat_set(A2_K, a2c, a2i, 0x7FC0000000000000);
+        ganita_mat_set(A2_K1, a2i, a2c, F64_ONE);
+        ganita_mat_set(A2_K1, a2c, a2i, F64_ONE);
+        a2c = a2c + 1;
+    }
+    a2i = a2i + 1;
+}
+var A2_KV = alloc(80);
+var A2_KW = ganita_mat_new(10, 10);
+var A2_K1V = alloc(80);
+var A2_K1W = ganita_mat_new(10, 10);
+var A2_KS = ganita_mat_eigen_sym(A2_K, A2_KV, A2_KW);
+assert_eq(A2_KS == ganita_mat_eigen_sym(A2_K1, A2_K1V, A2_K1W) && A2_KS > 0, 1,
+  "K·2^1021 and K: the same rotation count");
+var A2_KOK = 1;
+var A2_KMAX = 0;
+a2i = 0;
+while (a2i < 10) {
+    if (load64(A2_KV + a2i * 8) != f64_mul(load64(A2_K1V + a2i * 8), 0x7FC0000000000000)) { A2_KOK = 0; }
+    var a2kv = load64(A2_KV + a2i * 8) & 0x7FFFFFFFFFFFFFFF;
+    if (a2kv > A2_KMAX) { A2_KMAX = a2kv; }
+    a2i = a2i + 1;
+}
+assert_eq(A2_KOK, 1, "  ... eig(K·2^1021) == 2^1021·eig(K), every value bit for bit (1.3.0: 0.1% off)");
+assert_eq(t_words_eq(A2_KW + 16, A2_K1W + 16, 100), 1, "  ... and the same vectors");
+assert_eq(t_a2_ulps(A2_KMAX, 0x7FE4000000000000) <= 2, 1, "  ... the largest |value| within 2 ulp of 5·2^1021");
+# Large theta: phase 2 rotates a graded pair whose theta^2 overflowed in 1.3.0 (t = 0, coupling
+# dropped). [[1e200, .1], [.1, 1e-200]] is perfectly conditioned after diagonal scaling.
+ganita_mat_eigen_sym(t_m2(0x6974E718D7D7625A, 0x3FB999999999999A, 0x3FB999999999999A, 0x16687E92154EF7AC),
+  A2_EV, A2_EW);
+assert_eq(t_a2_pair(A2_EV, 0x6974E718D7D7625A, 0x16683FDD6C22A865), 1,
+  "[[1e200, .1], [.1, 1e-200]]: (1e200, 9.9e-201) exactly (1.3.0: 1e-200, 1% off)");
+ganita_mat_eigen_sym(t_m2(0x6126C2D4256FFCC3, 0x3FE0000000000000, 0x3FE0000000000000, 0x1EB67E9C127B6E74),
+  A2_EV, A2_EW);
+assert_eq(t_a2_pair(A2_EV, 0x6126C2D4256FFCC3, 0x1EB0DEF50DDC92D7), 1,
+  "[[1e160, .5], [.5, 1e-160]]: the small value 7.5e-161 exactly (1.3.0: 1e-160, 33% off)");
+ganita_mat_eigen_sym(t_m2(A2_X, 0x3FD0000000000000, 0x3FD0000000000000, 0x01A56E1FC2F8F359), A2_EV, A2_EW);
+assert_eq(t_a2_pair(A2_EV, A2_X, 0x01A56E1FC2BF6CA5), 1,
+  "[[1e308, .25], [.25, 1e-300]]: theta itself overflows, t = a_pq/(a_qq - a_pp): exact (1.3.0: 3.8e6 ulp)");
+# Phase 2 sweeps until nothing rotates (one sweep is not enough here), and its zero-diagonal rule.
+var A2_PN = 5;
+var A2_PA = ganita_mat_new(A2_PN, A2_PN);
+a2i = 0;
+while (a2i < A2_PN) {
+    ganita_mat_set(A2_PA, a2i, a2i, F64_ONE);
+    var a2p = a2i + 1;
+    while (a2p < A2_PN) {
+        var a2s = F64_ONE;
+        if ((a2i * 7 + a2p * 3) % 3 == 0) { a2s = f64_neg(F64_ONE); }
+        if ((a2i + a2p) % 4 == 1) { a2s = f64_div(a2s, t_d(2)); }
+        ganita_mat_set(A2_PA, a2i, a2p, f64_mul(a2s, A2_E13));
+        ganita_mat_set(A2_PA, a2p, a2i, f64_mul(a2s, A2_E13));
+        a2p = a2p + 1;
+    }
+    a2i = a2i + 1;
+}
+var A2_PV5 = alloc(40);
+var A2_PW5 = ganita_mat_new(5, 5);
+assert_eq(ganita_mat_eigen_sym(A2_PA, A2_PV5, A2_PW5) > 0, 1,
+  "I + 1e-13·R (5x5): every coupling below phase 1's line");
+var A2_RES = 0;
+a2i = 0;
+while (a2i < 5) {
+    var a2r = 0;
+    while (a2r < 5) {
+        var a2ss = f64_neg(f64_mul(load64(A2_PV5 + a2i * 8), ganita_mat_get(A2_PW5, a2r, a2i)));
+        var a2q = 0;
+        while (a2q < 5) {
+            a2ss = f64_add(a2ss, f64_mul(ganita_mat_get(A2_PA, a2r, a2q), ganita_mat_get(A2_PW5, a2q, a2i)));
+            a2q = a2q + 1;
+        }
+        if (f64_gt(f64_abs(a2ss), A2_RES) == 1) { A2_RES = f64_abs(a2ss); }
+        a2r = a2r + 1;
+    }
+    a2i = a2i + 1;
+}
+assert_eq(f64_lt(A2_RES, f64_mul(t_d(4), _LINALG_MACH_EPS)), 1,
+  "  ... max |A·v - lambda·v| < 4·2^-52 (one sweep leaves ~1e-13)");
+var A2_PZ = ganita_mat_new(3, 3);
+ganita_mat_set(A2_PZ, 0, 0, F64_ONE);
+ganita_mat_set(A2_PZ, 1, 2, 0x01A56E1FC2F8F359);
+ganita_mat_set(A2_PZ, 2, 1, 0x01A56E1FC2F8F359);
+var A2_PZV = alloc(24);
+assert_eq(ganita_mat_eigen_sym(A2_PZ, A2_PZV, ganita_mat_new(3, 3)), 0,
+  "1 (+) [[0, 1e-300], [1e-300, 0]]: 0 rotations, the zero-diagonal pair judged against 2^-52·max|a|");
+assert_eq(load64(A2_PZV) == F64_ONE && load64(A2_PZV + 8) == 0 && load64(A2_PZV + 16) == 0, 1,
+  "  ... values (1, 0, 0)");
+
+test_group("linalg: qr and least_squares judge a column against itself (1.3.1)");
+# A = [[1, s], [1, 2s], [1, 4s]], s = 1e-13: full rank, condition ~5 after column scaling. The exact
+# least-squares x of b = (0, 0, 1) is (-0.5, 3571428571428.5713) (fractions).
+var A2_S = 0x3D3C25C268497682;
+var A2_LA = ganita_mat_new(3, 2);
+ganita_mat_set(A2_LA, 0, 0, F64_ONE);
+ganita_mat_set(A2_LA, 1, 0, F64_ONE);
+ganita_mat_set(A2_LA, 2, 0, F64_ONE);
+ganita_mat_set(A2_LA, 0, 1, A2_S);
+ganita_mat_set(A2_LA, 1, 1, f64_mul(t_d(2), A2_S));
+ganita_mat_set(A2_LA, 2, 1, f64_mul(t_d(4), A2_S));
+var A2_LX = alloc(16);
+assert_eq(ganita_mat_least_squares(A2_LA, t_arr3(0, 0, F64_ONE), A2_LX), 0,
+  "least_squares on a graded full-rank 3x2: 0");
+assert_eq(f64_lt(f64_abs(f64_add(load64(A2_LX), 0x3FE0000000000000)), 0x3E112E0BE826D695), 1,
+  "  ... x0 within 1e-9 of -0.5 (1.3.0: 3.52)");
+assert_eq(f64_lt(f64_abs(f64_sub(f64_div(load64(A2_LX + 8), 0x4289FC4DD9C92492), F64_ONE)), 0x3E112E0BE826D695), 1,
+  "  ... x1 within 1e-9 relative of 3571428571428.5713 (1.3.0: -1.37e13)");
+var A2_Q = ganita_mat_new(3, 3);
+var A2_R = ganita_mat_new(3, 2);
+assert_eq(ganita_mat_qr(A2_LA, A2_Q, A2_R), 0, "qr on it: 0");
+var A2_R21 = f64_abs(ganita_mat_get(A2_R, 2, 1));
+assert_eq(f64_le(A2_R21, f64_mul(0x3D70000000000000, f64_abs(ganita_mat_get(A2_R, 1, 1)))), 1,
+  "  ... R triangular: |R[2][1]| <= 2^-40·|R[1][1]| (1.3.0: 14 times it)");
+var A2_QR = ganita_mat_mul(A2_Q, A2_R);
+var A2_QE = f64_abs(f64_sub(ganita_mat_get(A2_QR, 2, 1), ganita_mat_get(A2_LA, 2, 1)));
+assert_eq(f64_lt(A2_QE, f64_mul(0x3D20000000000000, A2_S)), 1,
+  "  ... and Q·R reproduces the small column to 2^-45 of s");
+# Rank deficiency is -2 now, with out_x untouched.
+var A2_UX = t_arr2(0x5A5A5A5A5A5A5A5A, 0x5A5A5A5A5A5A5A5A);
+assert_eq(ganita_mat_least_squares(ganita_mat_new(2, 2), t_arr2(F64_ONE, F64_ONE), A2_UX), 0 - 2,
+  "least_squares(0, (1, 1)) = -2 (1.3.0: 0 with x = (NaN, +inf))");
+assert_eq(load64(A2_UX) == 0x5A5A5A5A5A5A5A5A && load64(A2_UX + 8) == 0x5A5A5A5A5A5A5A5A, 1, "  ... out_x untouched");
+var A2_ONES = ganita_mat_new(3, 2);
+var A2_ZC = ganita_mat_new(3, 2);
+a2i = 0;
+while (a2i < 3) {
+    ganita_mat_set(A2_ONES, a2i, 0, F64_ONE);
+    ganita_mat_set(A2_ONES, a2i, 1, F64_ONE);
+    ganita_mat_set(A2_ZC, a2i, 0, F64_ONE);
+    a2i = a2i + 1;
+}
+assert_eq(ganita_mat_least_squares(A2_ONES, t_arr3(F64_ONE, t_d(2), t_d(3)), A2_UX), 0 - 2,
+  "least_squares(ones(3, 2), (1, 2, 3)) = -2 (1.3.0: 0 with x = ±1.1e15)");
+assert_eq(ganita_mat_least_squares(A2_ZC, t_arr3(F64_ONE, t_d(2), t_d(3)), A2_UX), 0 - 2,
+  "least_squares([[1, 0], [1, 0], [1, 0]], b) = -2: a zero column");
+# Full rank, but a column far below max|A|: solved (1.3.0 divided by a skipped R11 = 0).
+var A2_OC = ganita_mat_new(3, 2);
+ganita_mat_set(A2_OC, 0, 0, F64_ONE);
+ganita_mat_set(A2_OC, 2, 1, A2_E13);
+assert_eq(ganita_mat_least_squares(A2_OC, t_arr3(F64_ONE, F64_ONE, F64_ONE), A2_LX), 0,
+  "least_squares([[1, 0], [0, 0], [0, 1e-13]], (1, 1, 1)): 0 (1.3.0: x = (NaN, +inf))");
+assert_eq(load64(A2_LX) == F64_ONE && load64(A2_LX + 8) == 0x42A2309CE5400000, 1,
+  "  ... x = (1, 1e13), the exact answer");
+var A2_PIN = ganita_mat_new(3, 2);
+ganita_mat_set(A2_PIN, 0, 0, F64_ONE);
+ganita_mat_set(A2_PIN, 1, 1, A2_E13);
+assert_eq(ganita_mat_least_squares(A2_PIN, t_arr3(F64_ONE, A2_E13, 0), A2_LX), 0, "[[1, 0], [0, 1e-13], [0, 0]]: 0");
+assert_eq(load64(A2_LX) == F64_ONE && load64(A2_LX + 8) == F64_ONE, 1, "  ... x = (1, 1), as 1.3.0 had it (pin)");
+# The step itself, called directly: a reflected column is 1, a zero column 0, a lone entry 2.
+var A2_HV = alloc(24);
+var A2_HZ = ganita_mat_new(3, 2);
+ganita_mat_set(A2_HZ, 0, 0, F64_ONE);
+assert_eq(_linalg_house_step(A2_HZ, 3, 2, 0, A2_HV, 0), 1, "_linalg_house_step: column (1, 0, 0) is reflected (1)");
+assert_eq(_linalg_house_step(A2_HZ, 3, 2, 1, A2_HV, 0), 0, "  ... a zero column is left alone (0)");
+assert_eq(_linalg_house_step(A2_OC, 3, 2, 1, A2_HV, F64_ONE), 1, "  ... a tail above its column's LINALG_EPS: 1");
+var A2_H1 = t_m2(F64_ONE, 0, 0, A2_E13);
+assert_eq(_linalg_house_step(A2_H1, 2, 2, 1, A2_HV, F64_ONE), 2, "  ... a lone graded diagonal entry needs no H (2)");
+# 1.3.0 bit-identity pins below the guards (captured from HEAD): a graded 2x2 near 2^100.
+var A2_GQ = t_m2(0x4630000000000000, 3 << 14, 5 << 14, 0x4620000000000000);
+var A2_GQQ = ganita_mat_new(2, 2);
+var A2_GQR = ganita_mat_new(2, 2);
+ganita_mat_qr(A2_GQ, A2_GQQ, A2_GQR);
+assert_eq(load64(A2_GQR + 16) == 0xC630000000000000 && load64(A2_GQR + 24) == 0x800000000000C000
+  && load64(A2_GQR + 32) == 0x0000000000014000 && load64(A2_GQR + 40) == 0xC620000000000000, 1,
+  "qr([[2^100, 3·2^-1060], [5·2^-1060, 2^99]]): R is 1.3.0's (pin; a 2^64 guard would zero R[0][1])");
+assert_eq(ganita_mat_least_squares(A2_GQ, t_arr2(0x4630000000000000, 0x07B0000000000000), A2_LX), 0,
+  "  ... least_squares: 0");
+assert_eq(load64(A2_LX) == F64_ONE && load64(A2_LX + 8) == 0x0180000000000000, 1, "  ... x is 1.3.0's (pin)");
+
+test_group("linalg: qr and least_squares at the subnormal end (1.3.1)");
+# Scaling by a power of two commutes with every step, so a matrix 2^-1064 times an integer one
+# must give the integer one's Q exactly and its R times 2^-1064 rounded once.
+var A2_TC = t_m2(t_d(3), F64_ONE, t_d(4), t_d(2));
+var A2_TQ = ganita_mat_new(2, 2);
+var A2_TR = ganita_mat_new(2, 2);
+ganita_mat_qr(A2_TC, A2_TQ, A2_TR);
+var A2_TT = t_m2(3 << 10, 1 << 10, 4 << 10, 2 << 10);
+var A2_TQ2 = ganita_mat_new(2, 2);
+var A2_TR2 = ganita_mat_new(2, 2);
+assert_eq(ganita_mat_qr(A2_TT, A2_TQ2, A2_TR2), 0, "qr of [[3, 1], [4, 2]]·2^-1064: 0");
+assert_eq(t_words_eq(A2_TQ + 16, A2_TQ2 + 16, 4), 1,
+  "  ... Q is the integer matrix's, bit for bit (1.3.0: |Q^T·Q - I| ~ 1e-5)");
+var A2_TOK = 1;
+a2i = 0;
+while (a2i < 4) {
+    if (load64(A2_TR2 + 16 + a2i * 8) != f64_mul(load64(A2_TR + 16 + a2i * 8), 1 << 10)) { A2_TOK = 0; }
+    a2i = a2i + 1;
+}
+assert_eq(A2_TOK, 1, "  ... and R is its R times 2^-1064, rounded once");
+var A2_SX = alloc(16);
+ganita_mat_least_squares(t_m2(t_d(2), F64_ONE, F64_ONE, t_d(3)), t_arr2(F64_ONE, t_d(2)), A2_SX);
+var A2_SX2 = alloc(16);
+assert_eq(ganita_mat_least_squares(t_m2(2 << 10, 1 << 10, 1 << 10, 3 << 10), t_arr2(1 << 10, 2 << 10), A2_SX2), 0,
+  "least_squares on [[2, 1], [1, 3]]·2^-1064, b = (1, 2)·2^-1064: 0");
+assert_eq(t_words_eq(A2_SX, A2_SX2, 2), 1, "  ... x is the unscaled system's, bit for bit (1.3.0: 1.5e-4 off)");
+var A2_SX3 = alloc(16);
+ganita_mat_least_squares(t_m2(0x0860000000000000, 0x0850000000000000, 0x0850000000000000, 0x0868000000000000),
+  t_arr2(0x0000000400000000, 0x0000000800000000), A2_SX3);
+assert_eq(load64(A2_SX3) == f64_mul(load64(A2_SX), 0x3690000000000000)
+  && load64(A2_SX3 + 8) == f64_mul(load64(A2_SX + 8), 0x3690000000000000), 1,
+  "A·2^-890 with b·2^-1040 (b alone lifted): x = x_1·2^-150 exactly (1.3.0: 5e3 ulp off)");
+# Guards: a b lifted alone whose x' overflows falls back; A lifted with b keeps x' = x.
+assert_eq(ganita_mat_least_squares(t_m2(0x07B0000000000000, 0, 0, 0x0170000000000000),
+    t_arr2(0x07A0000000000000, 0x07A0000000000000), A2_SX3), 0, "ls(diag(2^-900, 2^-1000), (2^-901, 2^-901)): 0");
+assert_eq(load64(A2_SX3) == 0x3FE0000000000000 && load64(A2_SX3 + 8) == 0x4620000000000000, 1,
+  "  ... x = (0.5, 2^99) exactly, as 1.3.0 (guard)");
+assert_eq(ganita_mat_least_squares(t_m2(0x07A0000000000000, 0, 0, 0x07A0000000000000),
+    t_arr2(0x07C0000000000000, 0x017199999999999A), A2_SX3), 0, "ls(2^-901·I, (2^-899, 1.1·2^-1000)): 0");
+assert_eq(load64(A2_SX3 + 8), 0x39C199999999999A, "  ... x1 = 1.1·2^-99 exactly, as 1.3.0 (guard)");
+assert_eq(_linalg_ldexp_any(1, 54), 0x0030000000000000, "_linalg_ldexp_any(2^-1074, 54) = 2^-1020, exactly");
+assert_eq(_linalg_ldexp_any(0x7FF0000000000000, 0 - 2000), 0x7FF0000000000000,
+  "  ... an infinity comes back unchanged");
+assert_eq(_linalg_ldexp_any(0x7FF8000000000001, 5), 0x7FF8000000000001, "  ... a NaN too");
+assert_eq(_linalg_ldexp_any(0xC000000000000000, 0 - 1076), 0x8000000000000000,
+  "  ... -2·2^-1076 is a tie, to even: -0.0");
+
+test_group("linalg: pseudo_inv, rank and condition take a wide A (1.3.1)");
+# W = [[1, 2, 3], [4, 5, 6]]: pinv(W) = [[-17, 8], [-2, 2], [13, -4]] / 18 (exact).
+var A2_WD = ganita_mat_new(2, 3);
+ganita_mat_set(A2_WD, 0, 0, F64_ONE);
+ganita_mat_set(A2_WD, 0, 1, t_d(2));
+ganita_mat_set(A2_WD, 0, 2, t_d(3));
+ganita_mat_set(A2_WD, 1, 0, t_d(4));
+ganita_mat_set(A2_WD, 1, 1, t_d(5));
+ganita_mat_set(A2_WD, 1, 2, t_d(6));
+var A2_WP = ganita_mat_pseudo_inv(A2_WD);
+assert_eq(A2_WP != 0 && ganita_mat_rows(A2_WP) == 3 && ganita_mat_cols(A2_WP) == 2, 1,
+  "pseudo_inv(2x3) is 3x2 (1.3.0: null)");
+assert_eq(A2_WP != 0 && t_dclose(ganita_mat_get(A2_WP, 0, 0), f64_div(t_d(0 - 17), t_d(18))) == 1, 1,
+  "  ... [0][0] = -17/18");
+assert_eq(A2_WP != 0 && t_dclose(ganita_mat_get(A2_WP, 2, 1), f64_div(t_d(0 - 4), t_d(18))) == 1, 1,
+  "  ... [2][1] = -4/18");
+var A2_WPT = ganita_mat_transpose(ganita_mat_pseudo_inv(ganita_mat_transpose(A2_WD)));
+assert_eq(A2_WP != 0 && t_words_eq(A2_WP + 16, A2_WPT + 16, 6) == 1, 1,
+  "  ... == transpose(pseudo_inv(transpose(W))), bit for bit");
+var A2_WPW = 0;
+if (A2_WP != 0) { A2_WPW = ganita_mat_mul(ganita_mat_mul(A2_WD, A2_WP), A2_WD); }
+assert_eq(A2_WPW != 0 && ganita_mat_eq(A2_WPW, A2_WD, t_tol()) == 1, 1,
+  "  ... W·P·W = W");
+assert_eq(ganita_mat_rank(A2_WD, t_tol()), 2, "rank(W, 1e-9) = 2 (1.3.0: -2)");
+assert_eq(ganita_mat_condition(A2_WD), ganita_mat_condition(ganita_mat_transpose(A2_WD)),
+  "condition(W) == condition(W^T)");
+assert_eq(ganita_mat_condition(A2_WD), 0x40289ABFEC36AE36, "  ... 12.302245504069202 (1.3.0: NaN)");
+assert_eq(ganita_mat_svd(A2_WD, ganita_mat_new(2, 3), alloc(24), ganita_mat_new(3, 3)), 0 - 2,
+  "svd keeps its -2 for a wide A (its out-params are shaped for m >= n)");
+var A2_WN = ganita_mat_copy(A2_WD);
+ganita_mat_set(A2_WN, 1, 2, 0x7FF8000000000000);
+assert_eq(ganita_mat_pseudo_inv(A2_WN), 0, "a wide A with a NaN: pseudo_inv null");
+assert_eq(ganita_mat_rank(A2_WN, t_tol()), 0 - 2, "  ... rank -2");
+assert_eq(t_f64_is_nan(ganita_mat_condition(A2_WN)), 1, "  ... condition NaN");
+assert_eq(ganita_mat_rank(ganita_mat_identity(3), 0x7FF0000000000000), 0 - 2, "rank(I3, +inf) stays -2 (1.3.1)");
+
+test_group("linalg: singular_values, the values-only SVD (1.3.1)");
+var A2_SV = alloc(24);
+var A2_SV2 = alloc(24);
+var A2_SU = ganita_mat_new(3, 3);
+var A2_SVT = ganita_mat_new(3, 3);
+var A2_SM = ganita_mat_new(3, 3);
+ganita_mat_set(A2_SM, 0, 0, t_d(4));
+ganita_mat_set(A2_SM, 0, 1, t_d(3));
+ganita_mat_set(A2_SM, 1, 0, t_d(6));
+ganita_mat_set(A2_SM, 1, 1, t_d(3));
+ganita_mat_set(A2_SM, 2, 2, t_d(2));
+assert_eq(ganita_mat_singular_values(A2_SM, A2_SV), 0, "singular_values(3x3): 0");
+assert_eq(ganita_mat_svd(A2_SM, A2_SU, A2_SV2, A2_SVT), 0, "  ... svd: 0");
+assert_eq(t_words_eq(A2_SV, A2_SV2, 3), 1, "  ... the same sigma as svd, bit for bit");
+assert_eq(f64_ge(load64(A2_SV), load64(A2_SV + 8)) == 1 && f64_ge(load64(A2_SV + 8), load64(A2_SV + 16)) == 1, 1,
+  "  ... descending");
+assert_eq(ganita_mat_singular_values(A2_WD, A2_SV), 0, "singular_values of the wide W: 0, two values");
+assert_eq(ganita_mat_singular_values(ganita_mat_transpose(A2_WD), A2_SV2), 0, "  ... and of W^T");
+assert_eq(t_words_eq(A2_SV, A2_SV2, 2), 1, "  ... the same two, bit for bit");
+assert_eq(ganita_mat_singular_values(A2_WN, A2_SV), 0 - 2, "  ... a NaN entry: -2");
+assert_eq(ganita_mat_singular_values(0, A2_SV), 0 - 2, "  ... a null m: -2");
+assert_eq(ganita_mat_singular_values(A2_SM, 0), 0 - 2, "  ... a null out_sigma: -2");
+
+test_group("linalg: the 1.3.1 range helpers, called directly");
+var A2_CL = ganita_mat_new(2, 2);
+var A2_CP = alloc(16);
+var A2_CD = 7;
+assert_eq(_linalg_lu_core(t_m2(t_d(4), t_d(3), t_d(6), t_d(3)), A2_CL, A2_CP, 1, &A2_CD), 0 - 1,
+  "_linalg_lu_core([[4, 3], [6, 3]]): sign -1");
+assert_eq(A2_CD, 0, "  ... in A's own scale (pdown 0)");
+assert_eq(_linalg_lu_core(A2_A, A2_CL, A2_CP, 1, &A2_CD), 1, "  ... [[1e308, -1e308], [1e308, 1e308]]: 1");
+assert_eq(A2_CD == 1 && ganita_mat_get(A2_CL, 1, 1) == 0x7BF1CCF385EBC8A0, 1,
+  "  ... in the working scale: U11 = 2e308·2^-64, finite");
+assert_eq(_linalg_lu_core(A2_W, ganita_mat_new(26, 26), alloc(26 * 8), 1, &A2_CD), 1,
+  "  ... W_26·2^999: 1, its overflowing step moved down");
+assert_eq(A2_CD, 1, "  ... so the factor is in the working scale (pdown 1)");
+var A2_DLS = alloc(16 + 8 * 3 * 4);
+assert_eq(_linalg_det_lu(A2_DM, 3, A2_DLS), t_d(25), "_linalg_det_lu: det into a held factor, 25");
+var A2_GU = t_a2_aug2(t_d(2), t_d(3), t_d(4), t_d(5), t_d(6), t_d(7));
+_linalg_ge_unscale(A2_GU, 2, 1, 1);
+assert_eq(ganita_mat_get(A2_GU, 0, 0) == 0x4400000000000000 && ganita_mat_get(A2_GU, 1, 2) == 0x441C000000000000, 1,
+  "_linalg_ge_unscale: A's part and b's column times 2^64");
+
+test_group("linalg: the row-pointer loops keep the accessor form's bits (1.3.1)");
+# 1.3.1 rewrote the factor and solve loops from per-element ganita_mat_get/set to hoisted row
+# and column pointers, keeping every f64 operation, operand and order (POINTER POLICY in
+# src/matrix.cyr). No value changes, so nothing here fails on the accessor form: these PIN its
+# bits. Each hash folds every status and output word of one family over a seeded corpus of
+# well-scaled matrices, n = 1..12 (uniform, small integers with ties and singular cases, rows
+# and columns graded by 2^±20), on which no NaN or overflow arises, so the bits are the same on
+# every target (checked on x86_64 and on aarch64 under qemu). The values were computed with the
+# accessor-form library (the 1.3.1 tree before the rewrite), not by the code under test; a
+# rewrite of these loops that moves a bit, or walks a wrong stride, moves a hash.
+var A3_S = 0x2545F4914F6CDD1D;
+var A3_H = 0;
+var A3_G = alloc(8 * 32);
+
+# xorshift64; `>>` is logical.
+fn t_a3_rnd(): i64 {
+    var x = A3_S;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    A3_S = x;
+    return x;
+}
+
+# A deterministic draw from 0 .. n-1 (t_a3_rnd's stream, sign bit cleared).
+fn t_a3_below(n): i64 { return (t_a3_rnd() >> 1) % n; }
+
+# Entry (i, j) of value class c: 0 uniform in [-1, 1); 1 an integer in [-2, 2] (ties, and
+# singular matrices); 2 uniform times 2^(g_i + g_(16+j)), g in [-20, 20] (graded rows and
+# columns). Nothing here can overflow or underflow in any of the factorisations below.
+fn t_a3_val(c, i, j): i64 {
+    if (c == 1) { return f64_from(t_a3_below(5) - 2); }
+    var u = f64_mul(f64_sub(0x3FF0000000000000 | (t_a3_rnd() >> 12), 0x3FF8000000000000), 0x4000000000000000);
+    if (c == 0) { return u; }
+    return f64_mul(u, (load64(A3_G + i * 8) + load64(A3_G + (16 + j) * 8) + 1023) << 52);
+}
+
+# A rows x cols matrix of value class c (see t_a3_val), with fresh row and column grades.
+fn t_a3_mat(rows, cols, c): i64 {
+    var k = 0;
+    while (k < 32) {
+        store64(A3_G + k * 8, t_a3_below(41) - 20);
+        k = k + 1;
+    }
+    var m = ganita_mat_new(rows, cols);
+    var i = 0;
+    while (i < rows) {
+        var j = 0;
+        while (j < cols) {
+            ganita_mat_set(m, i, j, t_a3_val(c, i, j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+# The symmetric matrix of m's lower triangle.
+fn t_a3_sym(m): i64 {
+    var n = ganita_mat_rows(m);
+    var i = 0;
+    while (i < n) {
+        var j = i + 1;
+        while (j < n) {
+            ganita_mat_set(m, i, j, ganita_mat_get(m, j, i));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+# Folds one word into the running hash A3_H (splitmix64's finaliser), so a pinned hash covers every bit.
+fn t_a3_fold(w): i64 {
+    var z = A3_H ^ w;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    A3_H = (z ^ (z >> 31)) + 0x9E3779B97F4A7C15;
+    return 0;
+}
+
+# Folds the n words at p into A3_H, in order.
+fn t_a3_fold_words(p, n): i64 {
+    var k = 0;
+    while (k < n) {
+        t_a3_fold(load64(p + k * 8));
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Folds a whole matrix, header and entries, into A3_H; a null result folds a fixed marker instead.
+fn t_a3_fold_mat(m): i64 {
+    if (m == 0) { return t_a3_fold(0x5A5A); }
+    return t_a3_fold_words(m, 2 + ganita_mat_rows(m) * ganita_mat_cols(m));
+}
+
+# lu (out of place and in place), det, det_into, inv_into, and lu_solve (both forms) on
+# every factor lu accepts, for n = 1..12 cycling.
+fn t_a3_lu_family(cases): i64 {
+    A3_H = 0;
+    var t = 0;
+    while (t < cases) {
+        var n = 1 + t % 12;
+        var m = t_a3_mat(n, n, t_a3_below(3));
+        var lu = ganita_mat_new(n, n);
+        var piv = alloc(n * 8);
+        var sg = ganita_mat_lu(m, lu, piv);
+        t_a3_fold(sg);
+        t_a3_fold_mat(lu);
+        t_a3_fold_words(piv, n);
+        var w = ganita_mat_copy(m);
+        t_a3_fold(ganita_mat_lu(w, w, piv));
+        t_a3_fold_mat(w);
+        var scr = alloc(ganita_mat_inv_scratch_bytes(n));
+        t_a3_fold(ganita_mat_det(m));
+        t_a3_fold(ganita_mat_det_into(m, scr));
+        var out = ganita_mat_new(n, n);
+        t_a3_fold(ganita_mat_inv_into(m, out, scr));
+        t_a3_fold_mat(out);
+        if (sg != 0) {
+            var b = t_a3_mat(n, 1, t_a3_below(3));
+            var x = alloc(n * 8);
+            var st = ganita_mat_lu_solve(lu, piv, b + 16, x);
+            t_a3_fold(st);
+            if (st == 0) { t_a3_fold_words(x, n); }
+            t_a3_fold(ganita_mat_lu_solve(lu, piv, b + 16, b + 16));
+            t_a3_fold_mat(b);
+        }
+        t = t + 1;
+    }
+    return A3_H;
+}
+
+# gaussian_elim on [A | b], n = 1..12 cycling.
+fn t_a3_ge_family(cases): i64 {
+    A3_H = 0;
+    var t = 0;
+    while (t < cases) {
+        var n = 1 + t % 12;
+        var aug = t_a3_mat(n, n + 1, t_a3_below(3));
+        t_a3_fold(ganita_mat_gaussian_elim(aug));
+        t_a3_fold_mat(aug);
+        t = t + 1;
+    }
+    return A3_H;
+}
+
+# cholesky (out of place and in place) of G^T·G + n·I and of a symmetric matrix that is
+# mostly not positive-definite, and cholesky_solve (both forms) on every factor it accepts.
+fn t_a3_chol_family(cases): i64 {
+    A3_H = 0;
+    var t = 0;
+    while (t < cases) {
+        var n = 1 + t % 12;
+        var g = t_a3_mat(n, n, t_a3_below(3));
+        var m = t_a3_sym(ganita_mat_copy(g));
+        if (t % 3 != 0) {
+            m = ganita_mat_mul(ganita_mat_transpose(g), g);
+            var k = 0;
+            while (k < n) {
+                ganita_mat_set(m, k, k, f64_add(ganita_mat_get(m, k, k), f64_from(n)));
+                k = k + 1;
+            }
+        }
+        var l = ganita_mat_new(n, n);
+        var st = ganita_mat_cholesky(m, l);
+        t_a3_fold(st);
+        t_a3_fold_mat(l);
+        var w = ganita_mat_copy(m);
+        t_a3_fold(ganita_mat_cholesky(w, w));
+        t_a3_fold_mat(w);
+        if (st == 1) {
+            var b = t_a3_mat(n, 1, t_a3_below(3));
+            var x = alloc(n * 8);
+            var sx = ganita_mat_cholesky_solve(l, b + 16, x);
+            t_a3_fold(sx);
+            if (sx == 0) { t_a3_fold_words(x, n); }
+            t_a3_fold(ganita_mat_cholesky_solve(l, b + 16, b + 16));
+            t_a3_fold_mat(b);
+        }
+        t = t + 1;
+    }
+    return A3_H;
+}
+
+# qr of rows x cols, 1..12 each (tall, square and wide), and least_squares of the tall and
+# square ones (status -2 for a rank-deficient design).
+fn t_a3_qr_family(cases): i64 {
+    A3_H = 0;
+    var t = 0;
+    while (t < cases) {
+        var rows = 1 + t % 12;
+        var cols = 1 + t_a3_below(12);
+        var m = t_a3_mat(rows, cols, t_a3_below(3));
+        var q = ganita_mat_new(rows, rows);
+        var r = ganita_mat_new(rows, cols);
+        t_a3_fold(ganita_mat_qr(m, q, r));
+        t_a3_fold_mat(q);
+        t_a3_fold_mat(r);
+        if (rows >= cols) {
+            var b = t_a3_mat(rows, 1, t_a3_below(3));
+            var x = alloc(cols * 8);
+            var st = ganita_mat_least_squares(m, b + 16, x);
+            t_a3_fold(st);
+            if (st == 0) { t_a3_fold_words(x, cols); }
+        }
+        t = t + 1;
+    }
+    return A3_H;
+}
+
+# eigen_sym of symmetric n x n, n = 1..12 cycling: the rotation count, values and vectors.
+fn t_a3_eig_family(cases): i64 {
+    A3_H = 0;
+    var t = 0;
+    while (t < cases) {
+        var n = 1 + t % 12;
+        var m = t_a3_sym(t_a3_mat(n, n, t_a3_below(3)));
+        var vals = alloc(n * 8);
+        var vecs = ganita_mat_new(n, n);
+        t_a3_fold(ganita_mat_eigen_sym(m, vals, vecs));
+        t_a3_fold_words(vals, n);
+        t_a3_fold_mat(vecs);
+        t = t + 1;
+    }
+    return A3_H;
+}
+
+assert_eq(t_a3_lu_family(240), 0x89BDCA9B01E1A769,
+  "lu (both forms), det, det_into, inv_into, lu_solve (both forms): 240 matrices, pinned hash");
+assert_eq(t_a3_ge_family(240), 0x52A49CAF733CBF55, "gaussian_elim: 240 [A | b], pinned hash");
+assert_eq(t_a3_chol_family(180), 0xDF7046B77D1F035C,
+  "cholesky (both forms), cholesky_solve (both forms): 180 matrices, pinned hash");
+assert_eq(t_a3_qr_family(240), 0x02B75D33B3E8E414,
+  "qr (tall, square, wide), least_squares: 240 shapes up to 12x12, pinned hash");
+assert_eq(t_a3_eig_family(120), 0xFDFDE587ED0FB63C, "eigen_sym: 120 symmetric matrices, pinned hash");
+
+test_group("linalg: the lu family and gaussian_elim watch each step, at every scale (1.3.1)");
+# The working scale ·2^-64 is taken where a step WOULD overflow, not where the input's largest
+# entry is (see _linalg_lu_core), so the same matrix factors at 2^999 and 2^1001, and an
+# elimination that never overflowed keeps 1.3.0's bits. Expected bits: exact arithmetic
+# (Python fractions) correctly rounded, or hand derivations; never the code under test.
+fn t_fx_wil(n, c, nc): i64 {
+    var w = ganita_mat_new(n, n);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var v = 0;
+            if (j < i) { v = nc; }
+            if (j == i || j == n - 1) { v = c; }
+            ganita_mat_set(w, i, j, v);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return w;
+}
+# [m | 1, ..., 1], n×(n+1).
+fn t_fx_aug1(m): i64 {
+    var n = ganita_mat_rows(m);
+    var g = ganita_mat_new(n, n + 1);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            ganita_mat_set(g, i, j, ganita_mat_get(m, i, j));
+            j = j + 1;
+        }
+        ganita_mat_set(g, i, n, F64_ONE);
+        i = i + 1;
+    }
+    return g;
+}
+var FX_X = 0x7FE1CCF385EBC8A0;
+var FX_NX = 0xFFE1CCF385EBC8A0;
+# W_n·2^999: the last column doubles every step. The working scale holds 2^64 more of it, so
+# W_89 (growth 2^88) factors and W_90 (2^89) is refused, its working-scale step overflowing.
+var FX_W89 = t_fx_wil(89, 0x7E60000000000000, 0xFE60000000000000);
+var FX_L89 = ganita_mat_new(89, 89);
+assert_eq(ganita_mat_lu(FX_W89, FX_L89, alloc(89 * 8)), 1, "W_89·2^999: lu sign 1 (growth 2^88, within the room)");
+assert_eq(ganita_mat_get(FX_L89, 88, 88) == 0x7FF0000000000000
+  && ganita_mat_get(FX_L89, 24, 88) == 0x7FE0000000000000, 1,
+  "  ... U[88][88] = +inf (exact 2^1087), U[24][88] = 2^1023 exactly");
+var FX_W90 = t_fx_wil(90, 0x7E60000000000000, 0xFE60000000000000);
+assert_eq(ganita_mat_lu(FX_W90, ganita_mat_new(90, 90), alloc(90 * 8)), 0,
+  "W_90·2^999: lu 0, an overflow even in the working scale (an infinite pivot)");
+assert_eq(ganita_mat_det(FX_W90), 0x7FF8000000000000, "  ... det is the failure NaN, 0x7FF8000000000000 exactly");
+assert_eq(ganita_mat_inv(FX_W90), 0, "  ... inv null");
+assert_eq(ganita_mat_inv_into(FX_W90, ganita_mat_new(90, 90), alloc(ganita_mat_inv_scratch_bytes(90))), 0,
+  "  ... inv_into 0");
+assert_eq(ganita_mat_gaussian_elim(t_fx_aug1(FX_W90)), 0, "  ... gaussian_elim 0");
+# The other overflow arm: W_91·2^999 with a[90][89] = +c and a[90][90] = 2c (exact det c^91, not
+# 0). Rows 89 and 90 overflow in the working scale at step 88, step 89 forms inf - inf, and
+# step 90 is a "singular" step holding that NaN: refused as an overflow, never 0.0.
+var FX_W91 = t_fx_wil(91, 0x7E60000000000000, 0xFE60000000000000);
+ganita_mat_set(FX_W91, 90, 89, 0x7E60000000000000);
+ganita_mat_set(FX_W91, 90, 90, 0x7E70000000000000);
+assert_eq(ganita_mat_det(FX_W91), 0x7FF8000000000000, "W_91·2^999, NaN left at a singular step: det NaN, not 0.0");
+assert_eq(ganita_mat_lu(FX_W91, ganita_mat_new(91, 91), alloc(91 * 8)), 0, "  ... lu 0");
+# An input past 2^1000 that cannot overflow is not moved: 1.3.0's bits, exact (a 2^-64 taken up
+# front, whatever the arithmetic, would round 1e-300·2^-64 into the subnormals and back).
+var FX_LU7 = ganita_mat_new(2, 2);
+assert_eq(ganita_mat_lu(t_m2(0x7E80000000000000, 0x01A56E1FC2F8F359, 0, 0x7E80000000000000), FX_LU7, alloc(16)), 1,
+  "lu([[2^1001, 1e-300], [0, 2^1001]]): 1");
+assert_eq(ganita_mat_get(FX_LU7, 0, 1), 0x01A56E1FC2F8F359, "  ... U[0][1] = 1e-300 exactly");
+var FX_G7 = t_a2_aug2(F64_ONE, 0, 0, F64_ONE, 0x7E80000000000000, 0x01A56E1FC2F8F359);
+assert_eq(ganita_mat_gaussian_elim(FX_G7), 1, "gaussian_elim([I2 | (2^1001, 1e-300)]): 1");
+assert_eq(ganita_mat_get(FX_G7, 0, 2) == 0x7E80000000000000 && ganita_mat_get(FX_G7, 1, 2) == 0x01A56E1FC2F8F359, 1,
+  "  ... x = (2^1001, 1e-300) exactly");
+assert_eq(ganita_mat_det(t_m2(0x7E80000000000000, 0, 0, 0x7E80000000000000)), 0x7FF0000000000000,
+  "det(2^1001·I2) = +inf, the exact 2^2002 rounded");
+var FX_D1 = alloc(8);
+store64(FX_D1, FX_X);
+assert_eq(ganita_mat_det(ganita_mat_from(1, 1, FX_D1)), FX_X, "det([[1e308]]) = 1e308");
+# LINALG_EPS = 0, where every nonzero pivot counts: diag(1e308, 1e-308) is NOT moved, so its
+# 1e-308 is not flushed to 0 by a 2^-64 (which would make it "singular").
+var FX_EV = LINALG_EPS;
+LINALG_EPS = 0;
+var FX_DG = t_m2(FX_X, 0, 0, 0x000730D67819E8D2);
+var FX_DGL = ganita_mat_lu(FX_DG, ganita_mat_new(2, 2), alloc(16));
+var FX_DGD = ganita_mat_det(FX_DG);
+var FX_DGI = ganita_mat_inv(FX_DG);
+var FX_DGG = t_a2_aug2(FX_X, 0, 0, 0x000730D67819E8D2, F64_ONE, F64_ONE);
+var FX_DGS = ganita_mat_gaussian_elim(FX_DGG);
+# [[2^-1000, 2^1023], [2^-1000, 2^1023 + 2^971]]: u_11 = 2^971 by cancellation, so the step
+# does not overflow, whatever the size of its operands, and is not moved: det 2^-29 exactly.
+var FX_DE = ganita_mat_det(t_m2(0x0170000000000000, 0x7FE0000000000000, 0x0170000000000000, 0x7FE0000000000001));
+# [[2^-1000, 2^1023], [2^-1000, -2^1023]]: u_11 = -2^1024 overflows, so the step moves down and
+# det takes its exponent path, the working-scale pivot 2^-1064 (subnormal) lifted by 2^54:
+# det = 2^-1000·(-2^1024) = -2^24 exactly, though U[1][1] itself is past DBL_MAX.
+var FX_DE2 = ganita_mat_det(t_m2(0x0170000000000000, 0x7FE0000000000000, 0x0170000000000000, 0xFFE0000000000000));
+LINALG_EPS = FX_EV;
+assert_eq(FX_DGL, 1, "LINALG_EPS = 0: lu(diag(1e308, 1e-308)) sign 1");
+assert_eq(FX_DGD, 0x3FEFFFFFFFFFFFFF, "  ... det = RN(1e308·1e-308)");
+assert_eq(FX_DGI != 0 && ganita_mat_get(FX_DGI, 0, 0) == 0x000730D67819E8D2
+  && ganita_mat_get(FX_DGI, 1, 1) == FX_X, 1, "  ... inv = diag(RN(1/1e308), RN(1/1e-308))");
+assert_eq(FX_DGS == 1 && ganita_mat_get(FX_DGG, 0, 2) == 0x000730D67819E8D2
+  && ganita_mat_get(FX_DGG, 1, 2) == FX_X, 1, "  ... gaussian_elim 1, x the same");
+assert_eq(FX_DE, 0x3E20000000000000, "  ... det([[2^-1000, 2^1023], [2^-1000, 2^1023 + 2^971]]) = 2^-29 exactly");
+assert_eq(FX_DE2, 0xC170000000000000, "  ... det([[2^-1000, 2^1023], [2^-1000, -2^1023]]) = -2^24 exactly");
+
+test_group("linalg: gaussian_elim and least_squares watch their back substitution (1.3.1)");
+# A on its own: [[1e308, -1e308], [1e308, 1e308]] with b = (1, 1). Step 0 would make 2e308, so
+# A's part moves down and b does not: x = x'·2^-64 at the end, exactly RN(1/1e308) and 0.
+var FX_GA = t_a2_aug2(FX_X, FX_NX, FX_X, FX_X, F64_ONE, F64_ONE);
+assert_eq(ganita_mat_gaussian_elim(FX_GA), 1, "gaussian_elim([[1e308, -1e308], [1e308, 1e308] | (1, 1)]): 1");
+assert_eq(ganita_mat_get(FX_GA, 0, 2) == 0x000730D67819E8D2 && (ganita_mat_get(FX_GA, 1, 2) << 1) == 0, 1,
+  "  ... x = (RN(1/1e308), 0), the exact x rounded");
+assert_eq(ganita_mat_get(FX_GA, 0, 0) == FX_X && ganita_mat_get(FX_GA, 1, 1) == 0x7FF0000000000000, 1,
+  "  ... A's part back in A's scale: U[0][0] = 1e308, U[1][1] = +inf (exact 2e308)");
+# b on its own: [[1, 1], [1, -1]] with b = ±1.5e308. Step 0 would make -3e308 in b's column.
+var FX_B15 = 0x7FEAB3F5A9A1C2C9;
+var FX_GB = t_a2_aug2(F64_ONE, F64_ONE, F64_ONE, f64_neg(F64_ONE), FX_B15, FX_B15 | 0x8000000000000000);
+assert_eq(ganita_mat_gaussian_elim(FX_GB), 1, "gaussian_elim([[1, 1], [1, -1] | (1.5e308, -1.5e308)]): 1");
+assert_eq((ganita_mat_get(FX_GB, 0, 2) << 1) == 0 && ganita_mat_get(FX_GB, 1, 2) == FX_B15, 1,
+  "  ... x = (0, 1.5e308), exact");
+# The back substitution: 2^1022·[[1, 1], [1, 1 + 2^-27]], b = (2^999, 1.5·2^999). No step
+# overflows, but u_01·x_1 = 2^1025 does: b moves down and x_0 is solved again. Exact x
+# (fractions): (-7.9999998807907104, 8).
+var FX_C5 = 0x7FD0000000000000;
+var FX_C5B = 0x7FD0000002000000;
+var FX_G5 = t_a2_aug2(FX_C5, FX_C5, FX_C5, FX_C5B, 0x7E60000000000000, 0x7E68000000000000);
+assert_eq(ganita_mat_gaussian_elim(FX_G5), 1, "gaussian_elim, a product u·x past DBL_MAX: 1");
+assert_eq(ganita_mat_get(FX_G5, 0, 2) == 0xC01FFFFFF8000000 && ganita_mat_get(FX_G5, 1, 2) == 0x4020000000000000, 1,
+  "  ... x = (-7.9999998807907104, 8), the exact x rounded (1.3.0: (-inf, 8))");
+var FX_LX = alloc(16);
+assert_eq(ganita_mat_least_squares(t_m2(FX_C5, FX_C5, FX_C5, FX_C5B), t_arr2(0x7E60000000000000, 0x7E68000000000000),
+    FX_LX), 0, "least_squares, the same system: 0");
+assert_eq(f64_lt(f64_abs(f64_sub(f64_div(load64(FX_LX), 0xC01FFFFFF8000000), F64_ONE)), 0x3EB0C6F7A0B5ED8D), 1,
+  "  ... x0 within 1e-6 relative of -7.99999988 (condition 5.4e8; 1.3.0: -inf)");
+# A component past DBL_MAX: x = (1, 2^1030) comes back (1, +inf), not (NaN, +inf).
+var FX_G6 = t_a2_aug2(F64_ONE, 0, 0, 0x3E10000000000000, F64_ONE, 0x7E70000000000000);
+assert_eq(ganita_mat_gaussian_elim(FX_G6), 1, "gaussian_elim(diag(1, 2^-30) | (1, 2^1000)): 1");
+assert_eq(ganita_mat_get(FX_G6, 0, 2) == F64_ONE && ganita_mat_get(FX_G6, 1, 2) == 0x7FF0000000000000, 1,
+  "  ... x = (1, +inf), the exact (1, 2^1030) rounded (1.3.0: (NaN, +inf))");
+assert_eq(ganita_mat_least_squares(t_m2(F64_ONE, 0, 0, 0x3E10000000000000), t_arr2(F64_ONE, 0x7E70000000000000), FX_LX),
+  0, "least_squares, the same: 0");
+assert_eq(load64(FX_LX) == F64_ONE && load64(FX_LX + 8) == 0x7FF0000000000000, 1, "  ... x = (1, +inf)");
+# Past 2^64 beyond the range the solve is refused: x = (1, 2^1605).
+var FX_UX = t_arr2(0x5A5A5A5A5A5A5A5A, 0x5A5A5A5A5A5A5A5A);
+assert_eq(ganita_mat_least_squares(t_m2(F64_ONE, 0, 0, 0x1A70000000000000), t_arr2(F64_ONE, 0x7EC0000000000000), FX_UX),
+  0 - 2, "least_squares(diag(1, 2^-600), (1, 2^1005)): -2 (1.3.0: 0 with (NaN, +inf))");
+assert_eq(load64(FX_UX) == 0x5A5A5A5A5A5A5A5A && load64(FX_UX + 8) == 0x5A5A5A5A5A5A5A5A, 1, "  ... out_x untouched");
+# gaussian_elim's pivot test is relative to max|A|, so its systems are 2^-k·I: x = (1, 2^1605).
+var FX_G6B = t_a2_aug2(0x1A70000000000000, 0, 0, 0x1A70000000000000, 0x1A70000000000000, 0x7EC0000000000000);
+assert_eq(ganita_mat_gaussian_elim(FX_G6B), 0,
+  "gaussian_elim(2^-600·I | (2^-600, 2^1005)): 0 (1.3.0: 1, (NaN, +inf))");
+assert_eq(ganita_mat_get(FX_G6B, 1, 1), 0x1A70000000000000, "  ... A's part as it was");
+# The boundary: x = (1, 2^1100) needs two moves of 2^-64; one is the room there is.
+assert_eq(ganita_mat_gaussian_elim(t_a2_aug2(0x39B0000000000000, 0, 0, 0x39B0000000000000, 0x39B0000000000000,
+      0x7E70000000000000)), 0, "gaussian_elim(2^-100·I | (2^-100, 2^1000)): 0, x_1 = 2^1100 past 2^1088");
+assert_eq(ganita_mat_least_squares(t_m2(0x39B0000000000000, 0, 0, 0x39B0000000000000), t_arr2(0x39B0000000000000,
+      0x7E70000000000000), FX_UX), 0 - 2, "  ... and least_squares -2");
+var FX_G64 = t_a2_aug2(0x3BF0000000000000, 0, 0, 0x3BF0000000000000, 0x3BF0000000000000, 0x7E70000000000000);
+assert_eq(ganita_mat_gaussian_elim(FX_G64), 1, "gaussian_elim(2^-64·I | (2^-64, 2^1000)): 1, x_1 = 2^1064 within it");
+assert_eq(ganita_mat_get(FX_G64, 0, 2) == F64_ONE && ganita_mat_get(FX_G64, 1, 2) == 0x7FF0000000000000, 1,
+  "  ... x = (1, +inf)");
+# A singular 0 after A's part moved down puts A's part back: U[0][0] = 1e308.
+var FX_GS = ganita_mat_new(3, 4);
+ganita_mat_set(FX_GS, 0, 0, FX_X);
+ganita_mat_set(FX_GS, 0, 1, FX_NX);
+ganita_mat_set(FX_GS, 1, 0, FX_X);
+ganita_mat_set(FX_GS, 1, 1, FX_X);
+ganita_mat_set(FX_GS, 0, 3, F64_ONE);
+ganita_mat_set(FX_GS, 1, 3, F64_ONE);
+ganita_mat_set(FX_GS, 2, 3, F64_ONE);
+assert_eq(ganita_mat_gaussian_elim(FX_GS), 0, "gaussian_elim, singular after a move: 0");
+assert_eq(ganita_mat_get(FX_GS, 0, 0) == FX_X && ganita_mat_get(FX_GS, 0, 1) == FX_NX, 1,
+  "  ... A's part back in A's scale (U[0] = (1e308, -1e308))");
+
+test_group("linalg: the 1.3.1 failure NaNs, exactly, and det_into's eps refusal");
+# Every NaN that det and condition create is _GANITA_MAT_QNAN (0x7FF8000000000000) on every
+# target, at each site: an allocation that fails, an elimination that overflows, an SVD that
+# fails (its working allocation, here). ALLOC_MAX = 8 leaves only allocations of 8 bytes.
+var FX_M22 = t_m2(t_d(4), t_d(3), t_d(6), t_d(3));
+var FX_C31 = ganita_mat_new(3, 1);
+ganita_mat_set(FX_C31, 0, 0, F64_ONE);
+ganita_mat_set(FX_C31, 2, 0, t_d(2));
+var FX_AM = ALLOC_MAX;
+ALLOC_MAX = 8;
+var FX_NA1 = ganita_mat_det(FX_M22);
+var FX_NA2 = ganita_mat_condition(FX_M22);
+var FX_NA3 = ganita_mat_condition(FX_C31);
+ALLOC_MAX = FX_AM;
+assert_eq(FX_NA1, 0x7FF8000000000000, "det, its allocation failing: 0x7FF8000000000000");
+assert_eq(FX_NA2, 0x7FF8000000000000, "condition, its sigma allocation failing: 0x7FF8000000000000");
+assert_eq(FX_NA3, 0x7FF8000000000000, "condition of a 3x1, the SVD's allocation failing: 0x7FF8000000000000");
+assert_eq(ganita_mat_condition(FX_C31) == 0x3FF0000000000000, 1, "  ... and 1.0 once memory is back");
+
+test_group("linalg: eigen_sym's even shift and its size k + 2 (pins, 1.3.1)");
+# a_pq exactly at phase 2's threshold, n = 3, max > 2^1020: scaled by 2^-4, an even shift keeps
+# the threshold test exact, and nothing rotates (1.3.0's bits: 0 rotations, vectors I). An
+# odd shift moves the threshold by a rounding and makes one rotation.
+var FX_E3 = ganita_mat_new(3, 3);
+ganita_mat_set(FX_E3, 0, 0, 0x7FB6CAD4A21E43BB);
+ganita_mat_set(FX_E3, 0, 1, 0x7C79CFA19857C7B6);
+ganita_mat_set(FX_E3, 1, 0, 0x7C79CFA19857C7B6);
+ganita_mat_set(FX_E3, 1, 1, 0x7FBD3AC94B218326);
+ganita_mat_set(FX_E3, 2, 2, 0x7FB0000000000000);
+var FX_E3V = alloc(24);
+var FX_E3W = ganita_mat_new(3, 3);
+assert_eq(ganita_mat_eigen_sym(FX_E3, FX_E3V, FX_E3W), 0,
+  "a_pq at phase 2's threshold, n = 3 near 2^1021: 0 rotations");
+assert_eq(load64(FX_E3V) == 0x7FB6CAD4A21E43BB && load64(FX_E3V + 8) == 0x7FBD3AC94B218326
+  && load64(FX_E3V + 16) == 0x7FB0000000000000, 1, "  ... the values are the diagonal (pin)");
+assert_eq(t_words_eq(FX_E3W + 16, ganita_mat_identity(3) + 16, 9), 1, "  ... and the vectors I (pin)");
+# Sylvester's H64 times c: eigenvalues ±8c, 32 each, max|a| = c. A fixed 2^-3 (the shift a 2x2
+# needs) lets the 64x64's rotations overflow; k + 2 = 8 does not.
+fn t_fx_h64(c): i64 {
+    var m = ganita_mat_new(64, 64);
+    var i = 0;
+    while (i < 64) {
+        var j = 0;
+        while (j < 64) {
+            var x = i & j;
+            var par = 0;
+            while (x != 0) {
+                par = par ^ (x & 1);
+                x = x >> 1;
+            }
+            ganita_mat_set(m, i, j, c | (par << 63));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+# 1 when every value at v (64 of them) is pos or neg, 32 of each, within u ulps.
+fn t_fx_pm(v, pos, neg, u): i64 {
+    var np = 0;
+    var nn = 0;
+    var i = 0;
+    while (i < 64) {
+        var x = load64(v + i * 8);
+        if (x > 0 && t_a2_ulps(x, pos) <= u) { np = np + 1; }
+        if (x < 0 && t_a2_ulps(x, neg) <= u) { nn = nn + 1; }
+        i = i + 1;
+    }
+    if (np == 32 && nn == 32) { return 1; }
+    return 0;
+}
+var FX_HV = alloc(64 * 8);
+var FX_HW = ganita_mat_new(64, 64);
+assert_eq(ganita_mat_eigen_sym(t_fx_h64(0x7FBCCCCCCCCCCCCC), FX_HV, FX_HW) > 0, 1,
+  "H64·c, c = 0.9·DBL_MAX/8: eigen_sym succeeds");
+assert_eq(t_fx_pm(FX_HV, 0x7FECCCCCCCCCCCCC, 0xFFECCCCCCCCCCCCC, 16), 1,
+  "  ... ±8c (= ±0.9·DBL_MAX), 32 each, within 16 ulps (1.3.0: NaN and inf among them)");
+ganita_mat_eigen_sym(t_fx_h64(0x7FCFFFFFFFFFFFFF), FX_HV, FX_HW);
+assert_eq(t_fx_pm(FX_HV, 0x7FF0000000000000, 0xFFF0000000000000, 0), 1,
+  "H64·DBL_MAX/4: ±inf, 32 each, the exact ±2·DBL_MAX rounded (never NaN)");
+assert_eq(_linalg_all_finite(FX_HW + 16, 64 * 64), 1, "  ... with finite vectors");
+
+test_group("linalg: is_symmetric's column walk at n = 4 (1.3.1)");
+var FX_S4 = ganita_mat_new(4, 4);
+var fxi = 0;
+while (fxi < 4) {
+    var fxj = 0;
+    while (fxj < 4) {
+        ganita_mat_set(FX_S4, fxi, fxj, t_d(1 + fxi * fxj + fxi + fxj));
+        fxj = fxj + 1;
+    }
+    fxi = fxi + 1;
+}
+assert_eq(ganita_mat_is_symmetric(FX_S4, 0), 1, "is_symmetric(a generic symmetric 4x4, 0): 1");
+ganita_mat_set(FX_S4, 1, 3, t_d(99));
+assert_eq(ganita_mat_is_symmetric(FX_S4, 0), 0, "  ... with only a[1][3] != a[3][1]: 0");
+ganita_mat_set(FX_S4, 1, 3, ganita_mat_get(FX_S4, 3, 1));
+ganita_mat_set(FX_S4, 3, 0, t_d(99));
+assert_eq(ganita_mat_is_symmetric(FX_S4, 0), 0, "  ... with only a[3][0] != a[0][3]: 0");
+
+test_group("linalg: the 1.3.1 overflow-watch helpers, called directly");
+assert_eq(_linalg_ceil_log2(F64_ONE), 0, "_linalg_ceil_log2(1) = 0, a power of two its own bound");
+assert_eq(_linalg_ceil_log2(0x3FF0000000000001), 1, "  ... just above 1: 1");
+assert_eq(_linalg_ceil_log2(0x7FEFFFFFFFFFFFFF), 1024, "  ... DBL_MAX: 1024");
+assert_eq(_linalg_ceil_log2(0) == 0 - 1022 && _linalg_ceil_log2(1) == 0 - 1022, 1, "  ... 0 and 2^-1074: -1022");
+var FX_PK = t_m2(t_d(2), F64_ONE, t_d(4), t_d(3));
+assert_eq(_linalg_elim_peek(FX_PK + 16, 16, 2, 0, 1, 2), F64_ONE,
+  "_linalg_elim_peek([[2, 1], [4, 3]]): |3 - 2·1| = 1");
+assert_eq(ganita_mat_get(FX_PK, 1, 1), t_d(3), "  ... nothing stored");
+assert_eq(_linalg_elim_peek(t_m2(FX_X, FX_NX, FX_X, FX_X) + 16, 16, 2, 0, 1, 2), 0x7FF0000000000000,
+  "  ... [[1e308, -1e308], [1e308, 1e308]]: +inf, an overflow");
+var FX_LD = t_m3(t_d(2), t_d(3), t_d(4), t_d(5), t_d(6), t_d(7), t_d(8), t_d(9), t_d(10));
+_linalg_lu_down(FX_LD + 16, 24, 3, 1);
+assert_eq(ganita_mat_get(FX_LD, 0, 0) == 0x3C00000000000000 && ganita_mat_get(FX_LD, 1, 0) == t_d(5)
+  && ganita_mat_get(FX_LD, 1, 1) == 0x3C18000000000000, 1,
+  "_linalg_lu_down(k = 1): U's rows from the diagonal times 2^-64, L's (1, 0) = 5 kept");
+assert_eq(ganita_mat_get(FX_LD, 2, 0) == t_d(8) && ganita_mat_get(FX_LD, 2, 1) == 0x3C22000000000000, 1,
+  "  ... row 2 from column 1: (2, 0) = 8 kept, (2, 1) = 9·2^-64");
+var FX_GE = t_a2_aug2(t_d(2), t_d(3), t_d(4), t_d(5), t_d(6), t_d(7));
+_linalg_ge_scale(FX_GE, 2, 0, _LINALG_2M64);
+assert_eq(ganita_mat_get(FX_GE, 0, 0) == t_d(2) && ganita_mat_get(FX_GE, 1, 2) == 0x3C1C000000000000, 1,
+  "_linalg_ge_scale(aug, 2, 0, 2^-64): only b's column moves");
+
+test_group("f64 NaN conventions: one created NaN, NaN arguments quieted (1.3.1)");
+# A NaN that math_advanced creates from non-NaN arguments is 0x7FF8000000000000 on every target
+# (through 1.3.0 the target's default NaN: 0xFFF8000000000000 on x86_64); the f32 forwarders
+# narrow it to 0x7FC00000. A NaN argument comes back with the quiet bit (bit 51) set and its sign
+# and payload kept: through 1.3.0 nine functions returned a signaling NaN still signaling, and pow
+# returned a fresh NaN in place of its argument's. Expected bits follow ganita's documented rule
+# (math_advanced's header): the one created NaN; a NaN argument quieted; of two NaNs, y's in atan2,
+# the base's in pow and x's in hypot; hypot(±inf, NaN) = +inf. glibc 2.44 gives the same bits on
+# every row but these: its created NaN is 0xFFF8000000000000 for acosh, atanh, tan and pow, and
+# 0xFFC00000 for powf and tanf (for asin and acos it is 0x7FF8000000000000, as here); its
+# atan2(qNaN, sNaN) returns x's NaN, quieted; and its hypot(sNaN, -inf) returns that NaN.
+var B_QNAN = 0x7FF8000000000000;
+var B_SNAN = 0x7FF0000000000001;
+var B_SNANQ = 0x7FF8000000000001;
+var B_NSNAN = 0xFFF4000000000ABC;
+var B_NSNANQ = 0xFFFC000000000ABC;
+var B_PINF = 0x7FF0000000000000;
+var B_NINF = 0xFFF0000000000000;
+var B_TWO = 0x4000000000000000;
+var B_MTWO = 0xC000000000000000;
+var B_DMAX = 0x7FEFFFFFFFFFFFFF;
+assert_eq(ganita_f64_acos(B_TWO), B_QNAN, "acos(2) = 0x7FF8000000000000 on every target (x86_64 1.3.0: 0xFFF8...)");
+assert_eq(ganita_f64_asin(B_TWO), B_QNAN, "asin(2) = 0x7FF8000000000000, from an explicit guard");
+assert_eq(ganita_f64_asin(B_MTWO), B_QNAN, "asin(-2) = 0x7FF8000000000000: a created NaN has no sign");
+assert_eq(ganita_f64_asin(B_NINF), B_QNAN, "asin(-inf) = 0x7FF8000000000000");
+assert_eq(ganita_f64_acos(B_NINF), B_QNAN, "acos(-inf) = 0x7FF8000000000000");
+assert_eq(ganita_f64_acosh(0x3FE0000000000000), B_QNAN, "acosh(0.5) = 0x7FF8000000000000");
+assert_eq(ganita_f64_acosh(B_NINF), B_QNAN, "acosh(-inf) = 0x7FF8000000000000");
+assert_eq(ganita_f64_atanh(B_MTWO), B_QNAN, "atanh(-2) = 0x7FF8000000000000");
+assert_eq(ganita_f64_tan(B_PINF), B_QNAN, "tan(+inf) = 0x7FF8000000000000 (1.3.0: inf - inf, the target's)");
+assert_eq(ganita_f64_tan(B_NINF), B_QNAN, "tan(-inf) = 0x7FF8000000000000");
+assert_eq(ganita_f64_pow(B_MTWO, 0x3FE0000000000000), B_QNAN, "pow(-2, 0.5) = 0x7FF8000000000000");
+assert_eq(ganita_f32_pow(0xC0000000, 0x3F000000), 0x7FC00000,
+  "f32 pow(-2, 0.5) = 0x7FC00000 (x86_64 1.3.0: 0xFFC00000)");
+assert_eq(ganita_f32_tan(0x7F800000), 0x7FC00000, "f32 tan(+inf) = 0x7FC00000");
+# The one-argument f64 functions by number: 1 sinh, 2 cosh, 3 tanh, 4 asin, 5 acos, 6 asinh,
+# 7 acosh, 8 atanh, 9 cbrt, 10 tan.
+fn t_b_un(fid, x): i64 {
+    if (fid == 1) { return ganita_f64_sinh(x); }
+    if (fid == 2) { return ganita_f64_cosh(x); }
+    if (fid == 3) { return ganita_f64_tanh(x); }
+    if (fid == 4) { return ganita_f64_asin(x); }
+    if (fid == 5) { return ganita_f64_acos(x); }
+    if (fid == 6) { return ganita_f64_asinh(x); }
+    if (fid == 7) { return ganita_f64_acosh(x); }
+    if (fid == 8) { return ganita_f64_atanh(x); }
+    if (fid == 9) { return ganita_f64_cbrt(x); }
+    return ganita_f64_tan(x);
+}
+var B_NQ_BAD = 0;
+var b_fi = 1;
+while (b_fi <= 10) {
+    if (t_b_un(b_fi, B_SNAN) != B_SNANQ) { B_NQ_BAD = B_NQ_BAD + 1; }
+    if (t_b_un(b_fi, B_NSNAN) != B_NSNANQ) { B_NQ_BAD = B_NQ_BAD + 1; }
+    if (t_b_un(b_fi, 0xFFF8000000000123) != 0xFFF8000000000123) { B_NQ_BAD = B_NQ_BAD + 1; }
+    b_fi = b_fi + 1;
+}
+assert_eq(B_NQ_BAD, 0, "the ten one-argument functions return a NaN argument quieted, sign and payload kept");
+assert_eq(ganita_f64_sinh(B_SNAN), B_SNANQ, "sinh(sNaN) = 0x7FF8000000000001 (1.3.0: still signaling)");
+assert_eq(ganita_f64_cbrt(B_NSNAN), B_NSNANQ, "cbrt(-sNaN) quieted, while cbrt(-inf) stays -inf");
+assert_eq(ganita_f64_cbrt(B_NINF), B_NINF, "  ... cbrt(-inf) = -inf");
+assert_eq(ganita_f64_atan2(B_NSNAN, F64_ONE), B_NSNANQ, "atan2(-sNaN, 1) = y's NaN, quieted");
+assert_eq(ganita_f64_atan2(F64_ONE, B_SNAN), B_SNANQ, "atan2(1, sNaN) = x's NaN, quieted");
+assert_eq(ganita_f64_atan2(0x7FF8000000000123, B_SNAN), 0x7FF8000000000123, "atan2(qNaN, sNaN): y's first");
+assert_eq(ganita_f64_hypot(B_SNAN, F64_ONE), B_SNANQ, "hypot(sNaN, 1) = x's NaN, quieted");
+assert_eq(ganita_f64_hypot(F64_ONE, B_NSNAN), B_NSNANQ, "hypot(1, -sNaN) = y's NaN, quieted");
+assert_eq(ganita_f64_hypot(B_SNAN, B_NINF), B_PINF, "hypot(sNaN, -inf) = +inf still: infinity outranks NaN");
+assert_eq(ganita_f64_pow(0x7FF8000000000ABC, B_TWO), 0x7FF8000000000ABC, "pow(NaN, 2) = that NaN (1.3.0: a fresh one)");
+assert_eq(ganita_f64_pow(B_TWO, B_NSNAN), B_NSNANQ, "pow(2, -sNaN) = y's NaN, quieted");
+assert_eq(ganita_f64_pow(B_SNAN, B_NSNAN), B_SNANQ, "pow(sNaN, -sNaN) = the base's NaN, quieted");
+assert_eq(ganita_f64_pow(B_SNAN, 0), F64_ONE, "pow(sNaN, 0) = 1 still");
+assert_eq(ganita_f64_pow(F64_ONE, B_SNAN), F64_ONE, "pow(1, sNaN) = 1 still");
+assert_eq(ganita_f32_pow(0x7FC12345, 0x40000000), 0x7FC12345, "f32 pow(NaN, 2) keeps the NaN's payload");
+# The renamed classification helpers (1.3.1: _f64_is_nan_pat / _f64_is_inf were in stdlib's prefix).
+assert_eq((_gn_is_nan_pat(B_NSNAN) == 1) && (_gn_is_nan_pat(B_NINF) == 0) && (_gn_is_nan_pat(0) == 0), 1,
+  "_gn_is_nan_pat: -sNaN yes; -inf and +0 no");
+assert_eq((_gn_is_inf(B_NINF) == 1) && (_gn_is_inf(B_QNAN) == 0) && (_gn_is_inf(B_DMAX) == 0), 1,
+  "_gn_is_inf: -inf yes; NaN and DBL_MAX no");
+# The private copies of stdlib's F64_* constants (const, so no consumer write reaches them).
+assert_eq((_GN_ONE == F64_ONE) && (_GN_TWO == F64_TWO) && (_GN_HALF == F64_HALF), 1,
+  "_GN_ONE/_GN_TWO/_GN_HALF hold stdlib's F64_ONE/F64_TWO/F64_HALF bits");
+assert_eq((_GN_PI == F64_PI) && (_GN_PI_2 == F64_PI_2) && (_GN_PI_4 == F64_PI_4) && (_GN_LN2 == F64_LN2), 1,
+  "_GN_PI/_GN_PI_2/_GN_PI_4/_GN_LN2 hold stdlib's F64_PI/F64_PI_2/F64_PI_4/F64_LN2 bits");
+
+test_group("f64 pow, |y| > 2^31 with x near 1: ivln2_h·t made exact (1.3.1)");
+# _gn_pow_pos's near-1 branch rounded u = ivln2_h·t once t = x - 1 has more than 29 significant
+# bits, and |y·log2 x| (up to ~1075) carried that rounding into the exponent: up to ~710 ulp,
+# and +inf for some finite answers. Expected bits are MPFR 4.2.2's correctly rounded pow; 1.3.0
+# fails every row but the last, the control, whose t has 29 bits (it keeps its bits).
+assert_eq(ganita_f64_pow(0x3FEFFFFFCA501ACB, 0xC1F2A05F20000000), 0x6D045BC3AAEDB128,
+  "pow(0.9999999, -5e9) (1.3.0: +263 ulp)");
+assert_eq(ganita_f64_pow(0x3FEFFFFFCA501ACB, 0x41F2A05F20000000), 0x12D92635B3615D9E,
+  "pow(0.9999999, 5e9) (1.3.0: -324 ulp)");
+assert_eq(ganita_f64_pow(0x3FF000002EFA7BE3, 0xC1ED281AF7CCD7ED), 0x022ECEF12B2979AB,
+  "pow(1.000000175, -3.91e9) (1.3.0: +623 ulp)");
+assert_eq(ganita_f64_pow(0xBFEFFFFFCA501ACB, 0xC1F2A05F20000000), 0x6D045BC3AAEDB128, "pow(-0.9999999, -5e9): even y");
+assert_eq(ganita_f64_pow(0xBFEFFFFFCA501ACB, 0xC1E0000100200000), 0xD34C2EA411C0F24B,
+  "pow(-0.9999999, -(2^31 + 2049)): odd y, so negative (1.3.0: 157 ulp)");
+assert_eq(ganita_f64_pow(0x3FEFFFFFB6BCB64F, 0xC1F360576EF8CDBA), 0x7FEFFFFFFFFFFF24,
+  "pow = DBL_MAX - 219 ulp, finite (1.3.0: +inf)");
+var B_PW_BAD = 0;
+# One row of the band: counted in B_PW_BAD unless pow returns `want`, the correctly rounded value.
+fn t_b_pw(x, y, want): i64 {
+    if (ganita_f64_pow(x, y) != want) { B_PW_BAD = B_PW_BAD + 1; }
+    return 0;
+}
+t_b_pw(0x3FF0000036765D05, 0x41E93FE92C5D8039, 0x7DEF3B50BEE5CBDD);   # t of 30 bits, x above 1
+t_b_pw(0x3FF0000043E9F47F, 0xC1E1AB12A0D9ADA9, 0x09D5B86FEF389DD4);   # 31 bits, above 1
+t_b_pw(0x3FEFFFFFCF68465D, 0x41FB3CC417B3132B, 0x04434B75346583C4);   # 30 bits, below 1
+t_b_pw(0x3FEFFFFF9B407DED, 0x41E60B30310EDE86, 0x0DDFDC4B0996FFB0);   # 31 bits, below 1
+t_b_pw(0x3FEFFFFF6FD2EA67, 0xC1E094E9CDEA2373, 0x75D31EF7F826DB01);   # 32 bits, below 1
+t_b_pw(0x3FF0000012345678, 0xC1E06393C0000000, 0x327B8EF5A5CD12FA);   # control: 29 bits, unchanged
+assert_eq(B_PW_BAD, 0, "6 more rows of the band (t of 29 to 32 bits) are correctly rounded");
+
+test_group("f64 hypot just below DBL_MAX: no spurious +inf (1.3.1)");
+# The scaled form is up to ~1.9 ulp off, so within ~1.4 ulp below DBL_MAX it could round a finite
+# hypotenuse past the overflow threshold M = DBL_MAX + 1/2 ulp; 1.3.0 returned +inf there. Every
+# public row below takes the rare path (_gn_hypot_top): the scaled form gives +inf, and so does
+# 1.3.0, which fails each finite row. Positions are exact (integer square roots of x² + y²), in
+# DBL_MAX's ulp, 2^971; expected bits are MPFR's correctly rounded hypot, and exact integer
+# arithmetic agrees.
+assert_eq(ganita_f64_hypot(0x7FA1FC2E756694D4, 0x7FEFFAF1BF665EB8), 0x7FEFFFFFFFFFFFFE,
+  "hypot = DBL_MAX - 0.88 ulp: DBL_MAX - ulp (1.3.0: +inf)");
+assert_eq(ganita_f64_hypot(0xFFEFFAF1BF665EB8, 0x7FA1FC2E756694D4), 0x7FEFFFFFFFFFFFFE,
+  "  ... legs swapped, one negated");
+assert_eq(ganita_f64_hypot(0x7FEC6F586009FFEB, 0x7FDD5B5123FAA229), B_DMAX,
+  "hypot = DBL_MAX + 0.19 ulp: DBL_MAX (1.3.0: +inf)");
+assert_eq(ganita_f64_hypot(B_DMAX, B_DMAX), B_PINF, "hypot(DBL_MAX, DBL_MAX) = +inf: a real overflow stays one");
+assert_eq(ganita_f64_hypot(0x7FE9644D6BAFBD30, 0x7FE37978DDB90F1B), B_PINF,
+  "hypot = DBL_MAX + 1.04 ulp (M + 0.54 ulp): +inf, past 2^1024");
+# The sqrt step, h = r + (S - r²)/(2r). Without the correction, or with S - r² missing lo (the
+# tails of a² + b²) or a part of it (t, e1 or e2), one of these two comes back DBL_MAX - ulp.
+# (r²'s own residual f is not pinned: wherever this path runs, r is within a few ulp of 2^1024,
+# so r² is nearly exact and f moves h by under 2^-50 ulp.)
+assert_eq(ganita_f64_hypot(0x7F3B0A5226319B96, 0x7FEFFFFFD24D23F5), B_DMAX,
+  "hypot = DBL_MAX - 0.13 ulp: DBL_MAX (1.3.0: +inf)");
+assert_eq(ganita_f64_hypot(0x7FE7C722E3F8E0D9, 0x7FE56A4D532FDEA9), B_DMAX,
+  "hypot = DBL_MAX - 0.494 ulp, just above the midpoint below: DBL_MAX (1.3.0: +inf)");
+# The exact overflow decision, the sign of S - M² over an exact expansion (scaled by 2^-600,
+# M² = 2^848 - 2^795 + 2^740): +inf from M up, the tie at M included (it rounds to even, to
+# 2^1024), DBL_MAX below. Rows 0.0003 ulp above M, on M, and 4e-18 ulp below it (M² - S is
+# 0.26·2^1940) go wrong if a term of the expansion is dropped or e1 or e2 is rounded; rows
+# between M and 2^1024 go wrong if the threshold moves to 2^1024.
+assert_eq(ganita_f64_hypot(0x7FD2823EFE29D07B, 0x7FEEA1F2398AE437), B_PINF, "hypot = M + 0.0003 ulp: +inf");
+assert_eq(ganita_f64_hypot(0x7FE8187618DAC042, 0x7FE50EA2A34D278E), B_PINF, "hypot = M + 0.25 ulp: +inf");
+assert_eq(ganita_f64_hypot(0x7FD43C6ECF877CE2, 0x7FEE5BB880BB5125), B_PINF,
+  "hypot = M + 0.47 ulp, below 2^1024: +inf");
+assert_eq(ganita_f64_hypot(0x7FEE1F0A43C3E148, 0x7FD59B43FAB3687F), B_PINF,
+  "hypot = M exactly (x² + y² = M²): the tie rounds to even, +inf");
+assert_eq(ganita_f64_hypot(0x7FEFFFFFFFFFFF72, 0x7E87CA6EE3299D81), B_DMAX,
+  "hypot = M - 4e-18 ulp: DBL_MAX (1.3.0: +inf)");
+# The rare path itself, called directly.
+assert_eq(_gn_hypot_top(0x7FEFFAF1BF665EB8, 0x7FA1FC2E756694D4), 0x7FEFFFFFFFFFFFFE, "_gn_hypot_top below DBL_MAX");
+assert_eq(_gn_hypot_top(0x7FEFB0107520C04C, 0x7FC1D672420E6764), B_DMAX, "_gn_hypot_top at M - 0.005 ulp: DBL_MAX");
+assert_eq(_gn_hypot_top(0x7FE9644D6BAFBD30, 0x7FE37978DDB90F1B), B_PINF, "_gn_hypot_top at M + 0.54 ulp: +inf");
+assert_eq(_gn_hypot_top(B_DMAX, B_DMAX), B_PINF, "_gn_hypot_top(DBL_MAX, DBL_MAX) = +inf");
+# _gn_grow keeps a sum exactly: 1 + 2^-60 - 1 leaves the expansion (2^-60, 0, 0).
+var B_EX = alloc(32);
+var B_EN = _gn_grow(B_EX, 0, F64_ONE);
+B_EN = _gn_grow(B_EX, B_EN, 0x3C30000000000000);
+B_EN = _gn_grow(B_EX, B_EN, 0xBFF0000000000000);
+assert_eq(B_EN, 3, "_gn_grow: three components after three additions");
+assert_eq((load64(B_EX) == 0x3C30000000000000) && (load64(B_EX + 8) == 0) && (load64(B_EX + 16) == 0), 1,
+  "_gn_grow: 1 + 2^-60 - 1 is exactly 2^-60 (a rounded sum would say 0)");
+
+test_group("f64 asinh/acosh above 2^26: ln(2x), one rounding (1.3.1)");
+# ln(x) + ln 2 rounded twice (up to ~0.98 ulp), and both functions stepped DOWN an ulp from 2^26 to
+# the next double. ln(2x) is one rounding while 2x is exact (below 2^1023). Expected bits are MPFR's.
+assert_eq(ganita_f64_asinh(0x4190000000000001), 0x4032B708872320E2, "asinh(2^26 + ulp) (1.3.0: ...E1)");
+assert_eq(ganita_f64_asinh(0x4190000000000002), 0x4032B708872320E2, "asinh(2^26 + 2 ulp) (1.3.0: ...E1)");
+assert_eq(ganita_f64_asinh(0xC190000000000001), 0xC032B708872320E2, "asinh(-(2^26 + ulp)): odd");
+assert_eq(ganita_f64_acosh(0x4190000000000001), 0x4032B708872320E2, "acosh(2^26 + ulp) (1.3.0: ...E1)");
+assert_eq(f64_ge(ganita_f64_asinh(0x4190000000000001), ganita_f64_asinh(0x4190000000000000)), 1,
+  "asinh does not decrease across 2^26 (1.3.0 did)");
+assert_eq(f64_ge(ganita_f64_acosh(0x4190000000000001), ganita_f64_acosh(0x4190000000000000)), 1,
+  "acosh does not decrease across 2^26");
+assert_eq(ganita_f64_asinh(0x41A0000000000000), 0x4033687A9F1AF2B1, "asinh(2^27)");
+assert_eq(ganita_f64_acosh(0x4415AF1D78B58C40), 0x40475F57369E9343, "acosh(1e20)");
+assert_eq(ganita_f64_asinh(0x7FE0000000000000), 0x40862E42FEFA39EF, "asinh(2^1023): the ln(x) + ln 2 arm");
+assert_eq(ganita_f64_acosh(0x7FE0000000000000), 0x40862E42FEFA39EF, "acosh(2^1023)");
+var B_MONO = 0;
+var b_mk = 0 - 200;
+while (b_mk < 200) {
+    var b_mx = 0x4190000000000000 + b_mk;
+    if (f64_lt(ganita_f64_asinh(b_mx + 1), ganita_f64_asinh(b_mx)) == 1) { B_MONO = B_MONO + 1; }
+    if (f64_lt(ganita_f64_acosh(b_mx + 1), ganita_f64_acosh(b_mx)) == 1) { B_MONO = B_MONO + 1; }
+    b_mk = b_mk + 1;
+}
+assert_eq(B_MONO, 0, "asinh and acosh never decrease over 2^26 +- 200 ulp");
+
+test_group("f64 cosh from 22, asinh's constants: bit-identical fast paths (1.3.1)");
+# From 22 up e^-|x| is under half an ulp of e^|x|, so (e^|x| + e^-|x|)/2 was e^|x|/2 bit for bit;
+# 1.3.1 no longer forms e^-|x| there (it took a division, from 500 a second exp). 300 points of
+# [22, 709], both signs, must equal 0.5·exp(|x|) exactly.
+var B_CB = 0;
+var b_ck = 0;
+while (b_ck < 300) {
+    var b_cx = f64_add(t_d(22), f64_div(f64_mul(t_d(b_ck), t_d(687)), t_d(300)));
+    var b_cw = f64_mul(F64_HALF, f64_exp(b_cx));
+    if (ganita_f64_cosh(b_cx) != b_cw) { B_CB = B_CB + 1; }
+    if (ganita_f64_cosh(f64_neg(b_cx)) != b_cw) { B_CB = B_CB + 1; }
+    b_ck = b_ck + 1;
+}
+assert_eq(B_CB, 0, "cosh(x) = exp(|x|)/2 bit for bit at 300 points of [22, 709], both signs");
+assert_eq(_GN_ASINH_TINY, f64_div(t_d(1), t_d(100000000)), "asinh's 1e-8 cutoff is 1/1e8, the bits it computed");
+assert_eq(ganita_f64_asinh(0x3E45798EE2308C39), 0x3E45798EE2308C39, "asinh(1e-8 - ulp) = x itself, below the cutoff");
+
+test_group("fmod: NaN x, |x| = |y|, subnormals, the 10-binade steps (1.3.1)");
+# Expected bits are glibc 2.44's fmod / fmodf, through ctypes. The gap rows straddle the switch
+# from 1.3.1's ten-binade integer remainders to the one-step-per-binade loop (at n = 10); the
+# three wide-gap rows fail on an 11-bit step, which can wrap negative.
+assert_eq(ganita_f64_fmod(B_SNAN, B_TWO), B_SNANQ, "fmod(sNaN, 2) = x's NaN, quieted");
+assert_eq(ganita_f64_fmod(B_NSNAN, B_TWO), B_NSNANQ, "fmod(-sNaN, 2): sign and payload kept");
+assert_eq(ganita_f64_fmod(0x7FF8000000000123, 0xFFF8000000000456), 0x7FF8000000000123, "fmod(NaN, NaN) = x's");
+assert_eq(ganita_f64_fmod(0x4008000000000000, 0x4008000000000000), 0, "fmod(3, 3) = +0");
+assert_eq(ganita_f64_fmod(0xC008000000000000, 0x4008000000000000), 0x8000000000000000, "fmod(-3, 3) = -0");
+assert_eq(ganita_f64_fmod(0x4008000000000000, 0xC008000000000000), 0, "fmod(3, -3) = +0");
+assert_eq(ganita_f32_fmod(0xC0400000, 0x40400000), 0x80000000, "f32 fmod(-3, 3) = -0");
+assert_eq(ganita_f32_fmod(0x7FC00123, 0x40000000), 0x7FC00123, "f32 fmod(NaN, 2) keeps the payload");
+assert_eq(ganita_f64_fmod(0x000F2A7452E6B439, 0x00065132269E0D38), 0x0002881005AA99C9, "fmod of two subnormals");
+assert_eq(ganita_f64_fmod(0x3FFC000000000000, 0x3FF8000000000000), 0x3FD0000000000000, "fmod(1.75, 1.5) = 0.25: gap 0");
+assert_eq(ganita_f64_fmod(0x409FEDCBA9876543, 0x3FF8000000000001), 0x3FDCBA9876541AB8, "gap 10: steps only");
+assert_eq(ganita_f64_fmod(0x40AFEDCBA9876543, 0x3FF8000000000001), 0x3FECBA9876541AB8, "gap 11: one remainder");
+assert_eq(ganita_f64_fmod(0x413FEDCBA9876543, 0x3FF8000000000001), 0x3FE530ECA8356D9C, "gap 20");
+assert_eq(ganita_f64_fmod(0x4D9FFFFFFFFFFFFF, 0x994490F8EB9AD67A), 0x1943E7855467E072, "a wide gap, negative y");
+assert_eq(ganita_f64_fmod(0x574D99F3172D8BAC, 0x8000000013685D04), 0x00000000086C6AF0, "a wide gap, subnormal y");
+assert_eq(ganita_f64_fmod(0x8D88C9CD9A62DA0F, 0x814E60FD5089ADEC), 0x8138D0D05466E320, "a wide gap, negative x");
+assert_eq(ganita_f64_fmod(B_DMAX, 0x000FFFFFFFFFFFFF), 0x20000, "fmod(DBL_MAX, the largest subnormal)");
+assert_eq(ganita_f32_fmod(0x7F7FFFFF, 1), 0, "f32 fmod(FLT_MAX, 2^-149) = 0: a 276-binade gap");
+
+test_group("f64 pow: |y| > 2^64 and the z = 1024 overflow boundary (1.3.1)");
+# C99 Annex F for a huge |y|, and fdlibm's exact decision at z = y·log2 x = 1024. Expected bits:
+# MPFR. Without the z == 1024 refinement pow(16·(1 + 2^-52), 256) would be 0x7FF0000000000100.
+assert_eq(ganita_f64_pow(0x3FE0000000000000, 0x4400000000000000), 0, "pow(0.5, 2^65) = +0");
+assert_eq(ganita_f64_pow(0x3FE0000000000000, 0xC400000000000000), B_PINF, "pow(0.5, -2^65) = +inf");
+assert_eq(ganita_f64_pow(B_TWO, 0x4400000000000000), B_PINF, "pow(2, 2^65) = +inf");
+assert_eq(ganita_f64_pow(B_TWO, 0xC400000000000000), 0, "pow(2, -2^65) = +0");
+assert_eq(ganita_f64_pow(0xBFE0000000000000, 0x4400000000000000), 0, "pow(-0.5, 2^65) = +0: 2^65 is even");
+assert_eq(ganita_f64_pow(0x4030000000000001, 0x4070000000000000), B_PINF,
+  "pow(16·(1 + 2^-52), 256) = +inf: the z = 1024 refinement");
+assert_eq(ganita_f64_pow(0x4030000000000000, 0x4070000000000000), B_PINF, "pow(16, 256) = 2^1024 = +inf");
+assert_eq(ganita_f64_pow(0x402FFFFFFFFFFFFF, 0x4070000000000000), 0x7FEFFFFFFFFFFF00, "pow(16 - ulp, 256) is finite");
+
+# ========================================================================
+# 1.3.1: the f32 tier (hypot, cbrt, trunc, NaN quieting, comparators, clamp, lerp, twins)
+# ========================================================================
+# A binary32 pattern as a signed integer in value order (-0 and +0 both 0), so the distance
+# between two results in ulps is a subtraction.
+fn t_c_ord32(b): i64 {
+    var u = b & 0xFFFFFFFF;
+    if ((u & 0x80000000) != 0) { return 0 - (u & 0x7FFFFFFF); }
+    return u;
+}
+# 1 when two binary32 patterns are within 1 ulp of each other.
+fn t_c_near(got, want): i64 {
+    var d = t_c_ord32(got) - t_c_ord32(want);
+    if ((d >= 0 - 1) && (d <= 1)) { return 1; }
+    return 0;
+}
+
+test_group("f32 hypot: correctly rounded by an exact binary32 method (1.3.1)");
+# Expected bits are MPFR's hypotf (binary32, round to nearest).
+assert_eq(ganita_f32_hypot(0x4B000083, 0x45350550), 0x4B000083,
+  "hypot(8388739, 2896.33): its f64 value is exactly the midpoint 8388739.5 (1.3.0: 0x4B000084)");
+assert_eq(ganita_f32_hypot(0x4ABE2BCA, 0x4A27DB35), 0x4ACFDE1E,
+  "hypot(6231525, 2750157.25) = 6811407.25 exactly, a tie, to even (1.3.0: 0x4ACFDE1F)");
+assert_eq(ganita_f32_hypot(0x7F7FC5D0, 0x7D2C8FF8), 0x7F800000,
+  "hypot = 2^128 - 2^103 exactly, the overflow threshold: +inf (1.3.0: FLT_MAX)");
+assert_eq(ganita_f32_hypot(0x7F7FFFFF, 0x7A000000), 0x7F800000, "hypot(FLT_MAX, 2^117) = +inf (h past 2^128)");
+# Here h = 2^128 + 2^108 + 2^107 + 2^104 has a midpoint's low bits and x² + y² < h², so the h past 2^128
+# test is what returns +inf (MPFR's too): the tie step would step down from f32_from(h) = +inf to FLT_MAX.
+assert_eq(ganita_f32_hypot(0x7F7FFFF2, 0x7B0D4EE6), 0x7F800000, "hypot(0x7F7FFFF2, 0x7B0D4EE6) = +inf");
+assert_eq(ganita_f32_hypot(0x7F7FFFFF, 0x79800000), 0x7F800000, "hypot(FLT_MAX, 2^116) = +inf");
+assert_eq(ganita_f32_hypot(0x7F7FFFFF, 0x797FFFFF), 0x7F7FFFFF, "hypot(FLT_MAX, just under 2^116) = FLT_MAX");
+assert_eq(ganita_f32_hypot(3, 0x80000004), 5, "hypot(3·2^-149, -4·2^-149) = 5·2^-149: subnormal legs");
+assert_eq(ganita_f32_hypot(1, 1), 1, "hypot(2^-149, 2^-149) = 2^-149");
+assert_eq(ganita_f32_hypot(0x80000000, 0x80000000), 0, "hypot(-0, -0) = +0");
+assert_eq(ganita_f32_hypot(0xFF800000, 0x7FC00001), 0x7F800000, "hypot(-inf, NaN) = +inf: infinity outranks NaN");
+assert_eq(ganita_f32_hypot(0x7FC00001, 0x7F800000), 0x7F800000, "hypot(NaN, +inf) = +inf");
+assert_eq(ganita_f32_hypot(0x7F812345, 0xFFC54321), 0x7FC12345, "hypot(sNaN, NaN): x's NaN, quieted (as 1.3.0)");
+assert_eq(ganita_f32_hypot(0x3F800000, 0xFF812345), 0xFFC12345, "hypot(1, -sNaN): y's NaN, quieted, sign kept");
+# The family that found it: x = X in [2^23, 2^24) and y = Y·2^-12 with Y = floor(sqrt(2^24·(X + 1/4)))
+# or Y + 1, so x² + y² sits within a few units of (X + 1/2)², the midpoint of X and X + 1. Integers
+# judge it exactly: x² + y² - (X + 1/2)² = (Y² - (2^24·X + 2^22))·2^-24, so the answer is X + 1 when Y²
+# is above 2^24·X + 2^22, X when below, the even one when equal. 1.3.0 misrounded about 1 row in 130.
+var C_HYP_BAD = 0;
+var C_hk = 0;
+while (C_hk < 20000) {
+    var C_HX = 8388608 + C_hk * 419;
+    var C_HT = C_HX * 16777216 + 4194304;
+    var C_HY = f64_to(f64_sqrt(f64_from(C_HT)));
+    while ((C_HY + 1) * (C_HY + 1) <= C_HT) { C_HY = C_HY + 1; }
+    while (C_HY * C_HY > C_HT) { C_HY = C_HY - 1; }
+    var C_hd = 0;
+    while (C_hd < 2) {
+        var C_hy = f32_from(f64_div(f64_from(C_HY + C_hd), f64_from(4096)));
+        var C_hx = t_f32(C_HX);
+        var C_HYY = (C_HY + C_hd) * (C_HY + C_hd);
+        var C_hw = C_HX;
+        if ((C_HYY > C_HT) || ((C_HYY == C_HT) && ((C_HX & 1) == 1))) { C_hw = C_HX + 1; }
+        if (ganita_f32_hypot(C_hx, C_hy) != t_f32(C_hw)) { C_HYP_BAD = C_HYP_BAD + 1; }
+        C_hd = C_hd + 1;
+    }
+    C_hk = C_hk + 1;
+}
+assert_eq(C_HYP_BAD, 0, "f32 hypot exact on 40,000 near-midpoint pairs, judged in integers (1.3.0: 309 wrong)");
+# Its two private steps, called directly.
+assert_eq(_gn_f32_submid(0x36A8000000000000), 1, "_gn_f32_submid(3·2^-150) = 1: a subnormal midpoint");
+assert_eq(_gn_f32_submid(0x36A0000000000000), 0, "_gn_f32_submid(2^-149) = 0: a binary32 value");
+assert_eq(_gn_f32_submid(0x36B4000000000000), 1, "_gn_f32_submid(5·2^-150) = 1");
+assert_eq(_gn_f32_submid(0), 0, "_gn_f32_submid(0) = 0");
+var C_TA = f64_mul(f32_to(0x4B000083), f32_to(0x4B000083));
+var C_TB = f64_mul(f32_to(0x45350550), f32_to(0x45350550));
+assert_eq(_gn_f32_hypot_tie(C_TA, C_TB, 0x4160001070000000), 0x4B000083,
+  "_gn_f32_hypot_tie: x² + y² is below the midpoint², so the neighbour below");
+var C_TC = f64_mul(f32_to(0x4ABE2BCA), f32_to(0x4ABE2BCA));
+var C_TD = f64_mul(f32_to(0x4A27DB35), f32_to(0x4A27DB35));
+assert_eq(_gn_f32_hypot_tie(C_TC, C_TD, 0x4159FBC3D0000000), 0x4ACFDE1E, "_gn_f32_hypot_tie: an exact tie, to even");
+
+test_group("f32 cbrt: its own binary32 rounding, the same bits as 1.2.6 (1.3.1)");
+# The eight classes of reduced argument whose estimate lands within 64 binary64 ulps of a midpoint, so
+# the exact comparison decides, both directions; expected bits are MPFR's cbrtf.
+assert_eq(ganita_f32_cbrt(0x3FAF1391), 0x3F8E15D7, "f32 cbrt(1.3678) window case, rounds down");
+assert_eq(ganita_f32_cbrt(0x3FCE4D58), 0x3F961328, "f32 cbrt(1.6117) window case, rounds down");
+assert_eq(ganita_f32_cbrt(0x400353B5), 0x3FA2A7BC, "f32 cbrt(2.0520) window case, rounds up");
+assert_eq(ganita_f32_cbrt(0x400F7652), 0x3FA784B4, "f32 cbrt(2.2416) window case, rounds down");
+assert_eq(ganita_f32_cbrt(0x4021B8E7), 0x3FAE5805, "f32 cbrt(2.5269) window case, rounds down");
+assert_eq(ganita_f32_cbrt(0x40526132), 0x3FBE51F0, "f32 cbrt(3.2872) window case, rounds up");
+assert_eq(ganita_f32_cbrt(0x40657981), 0x3FC3E988, "f32 cbrt(3.5855) window case, rounds up");
+assert_eq(ganita_f32_cbrt(0x40CAC367), 0x3FECDBE2, "f32 cbrt(6.3363) window case, rounds down");
+assert_eq(ganita_f32_cbrt(0xBFAF1391), 0xBF8E15D7, "f32 cbrt(-1.3678): odd");
+assert_eq(ganita_f32_cbrt(1), 0x26A14518, "f32 cbrt(2^-149): a subnormal argument");
+assert_eq(ganita_f32_cbrt(0x7F7FFFFF), 0x54CB2FF5, "f32 cbrt(FLT_MAX)");
+# Against the 1.2.6 form (the correctly rounded ganita_f64_cbrt, narrowed), two algorithms now, on every
+# 4093rd pattern: finite and non-zero, both signs.
+var C_CB_BAD = 0;
+var C_cu = 1;
+while (C_cu < 0x100000000) {
+    if (((C_cu & 0x7F800000) != 0x7F800000) && ((C_cu & 0x7FFFFFFF) != 0)) {
+        if (ganita_f32_cbrt(C_cu) != f32_from(ganita_f64_cbrt(f32_to(C_cu)))) { C_CB_BAD = C_CB_BAD + 1; }
+    }
+    C_cu = C_cu + 4093;
+}
+assert_eq(C_CB_BAD, 0, "f32 cbrt == narrow(ganita_f64_cbrt(widen x)) on every 4093rd finite pattern");
+# 1 + 2^-30 squared is 1 + 2^-29 + 2^-60: RN drops 2^-60, which is the exact error.
+assert_eq(_gn_f32_two_prod_lo(0x3FF0000000400000, 0x3FF0000000400000, 0x3FF0000000800000), 0x3C30000000000000,
+  "_gn_f32_two_prod_lo((1 + 2^-30)²) = 2^-60");
+
+test_group("f32 trunc: one builtin call, the same bits (1.3.1)");
+assert_eq(ganita_f32_trunc(0xFF812345), 0xFFC12345, "trunc(-sNaN): quieted, sign and payload kept");
+assert_eq(ganita_f32_trunc(0x7F812345), 0x7FC12345, "trunc(sNaN) quieted");
+assert_eq(ganita_f32_trunc(0xFF800000), 0xFF800000, "trunc(-inf) = -inf");
+assert_eq(ganita_f32_trunc(0x80000001), 0x80000000, "trunc(-2^-149) = -0");
+assert_eq(ganita_f32_trunc(0xCAFFFFFF), 0xCAFFFFFE, "trunc(-8388607.5) = -8388607");
+assert_eq(ganita_f32_trunc(0xDF000000), 0xDF000000, "trunc(-2^63) is itself");
+assert_eq(ganita_f32_trunc(0x7FFFFFFF00000000 | F_M2H), F_M2, "trunc ignores a dirty high half");
+
+test_group("f32: a signalling NaN comes back quiet (1.3.1)");
+# IEEE 754 §6.2. 1.3.0 returned these unchanged; every other path in the tier already quieted them.
+assert_eq(ganita_f32_exp(0x7F800001), 0x7FC00001, "exp(sNaN) = the quiet NaN, payload kept");
+assert_eq(ganita_f32_exp2(0xFFA22222), 0xFFE22222, "exp2(-sNaN): quieted, sign and payload kept");
+assert_eq(ganita_f32_cbrt(0x7F800001), 0x7FC00001, "cbrt(sNaN) quieted");
+assert_eq(ganita_f32_sign(0x7F812345), 0x7FC12345, "sign(sNaN) quieted");
+assert_eq(ganita_f32_clamp(0xFF812345, 0, 0x3F800000), 0xFFC12345, "clamp(-sNaN, 0, 1) quieted");
+assert_eq(ganita_f32_min(0x7FC11111, 0x7F822222), 0x7FC22222, "min(qNaN, sNaN): b's NaN, quieted");
+assert_eq(ganita_f32_max(0x7F811111, 0x7F822222), 0x7FC22222, "max(sNaN, sNaN): b's, quieted");
+assert_eq(ganita_f32_min(0x7F822222, 0x3F800000), 0x3F800000, "min(sNaN, 1) = 1: a NaN operand is still ignored");
+assert_eq(ganita_f32_max(0xBF800000, 0xFF822222), 0xBF800000, "max(-1, -sNaN) = -1");
+assert_eq(ganita_f32_exp(0x7FC12345), 0x7FC12345, "exp(qNaN) unchanged");
+assert_eq(ganita_f32_cbrt(0xFFC12345), 0xFFC12345, "cbrt(-qNaN) unchanged");
+assert_eq(ganita_f32_abs(0xFF812345), 0x7F812345, "abs(-sNaN) = sNaN: a sign-bit operation, not quieted");
+assert_eq(ganita_f32_neg(0x7F812345), 0xFF812345, "neg(sNaN): a sign-bit operation, not quieted");
+
+test_group("f32: a NaN made from non-NaN arguments is 0x7FC00000 on every target (1.3.1)");
+# Through 1.3.0 these five returned the builtin's default NaN narrowed: 0xFFC00000 on x86_64, 0x7FC00000
+# on aarch64. asin, acos, acosh, atanh, tan and pow get theirs from math_advanced (the f64 rows above).
+assert_eq(ganita_f32_sqrt(0xBF800000), 0x7FC00000, "sqrt(-1) = 0x7FC00000");
+assert_eq(ganita_f32_sqrt(0xFF800000), 0x7FC00000, "sqrt(-inf) = 0x7FC00000");
+assert_eq(ganita_f32_sqrt(0x80000001), 0x7FC00000, "sqrt(-2^-149) = 0x7FC00000");
+assert_eq(ganita_f32_sqrt(0x80000000), 0x80000000, "sqrt(-0) = -0, not a NaN");
+assert_eq(ganita_f32_sqrt(0xFFC12345), 0xFFC12345, "sqrt(-qNaN): the NaN argument, not a created one");
+assert_eq(ganita_f32_ln(0xBF800000), 0x7FC00000, "ln(-1) = 0x7FC00000");
+assert_eq(ganita_f32_ln(0xFF800000), 0x7FC00000, "ln(-inf) = 0x7FC00000");
+assert_eq(ganita_f32_ln(0x80000000), 0xFF800000, "ln(-0) = -inf, not a NaN");
+assert_eq(ganita_f32_log2(0xC0000000), 0x7FC00000, "log2(-2) = 0x7FC00000");
+assert_eq(ganita_f32_log2(0x80000001), 0x7FC00000, "log2(-2^-149) = 0x7FC00000");
+assert_eq(ganita_f32_log2(0x80000000), 0xFF800000, "log2(-0) = -inf, not a NaN");
+assert_eq(ganita_f32_sin(0x7F800000), 0x7FC00000, "sin(+inf) = 0x7FC00000");
+assert_eq(ganita_f32_sin(0xFF800000), 0x7FC00000, "sin(-inf) = 0x7FC00000");
+assert_eq(ganita_f32_cos(0x7F800000), 0x7FC00000, "cos(+inf) = 0x7FC00000");
+assert_eq(ganita_f32_cos(0xFF800000), 0x7FC00000, "cos(-inf) = 0x7FC00000");
+assert_eq(ganita_f32_sin(0x80000000), 0x80000000, "sin(-0) = -0");
+assert_eq(ganita_f32_ln(0x3F800000), 0, "ln(1) = +0: the guard leaves the domain alone");
+
+test_group("f32 comparators: a NaN on either side, of either sign (1.3.1)");
+# Explicit patterns rather than a NaN made at run time: f32_from(0/0) is 0xFFC00000 on x86_64 and
+# 0x7FC00000 on aarch64, so rows built on it reach different guards per target. Each sum runs one
+# comparator over four NaNs (both signs, quiet and signalling) against six numbers in both operand
+# positions, and each NaN against itself: removing either guard of any comparator makes it non-zero.
+fn t_c_cmp(f, a, b): i64 {
+    if (f == 0) { return ganita_f32_lt(a, b); }
+    if (f == 1) { return ganita_f32_le(a, b); }
+    if (f == 2) { return ganita_f32_gt(a, b); }
+    return ganita_f32_ge(a, b);
+}
+# Comparator f on the NaN n against v and v against n.
+fn t_c_cmp_nv(f, n, v): i64 { return t_c_cmp(f, n, v) + t_c_cmp(f, v, n); }
+# Comparator f on the NaN n against itself and six numbers (±1, ±0, ±inf), both orders.
+fn t_c_cmp_nan(f, n): i64 {
+    var s = t_c_cmp(f, n, n) + t_c_cmp_nv(f, n, 0x3F800000) + t_c_cmp_nv(f, n, 0xBF800000);
+    s = s + t_c_cmp_nv(f, n, 0) + t_c_cmp_nv(f, n, 0x80000000);
+    return s + t_c_cmp_nv(f, n, 0x7F800000) + t_c_cmp_nv(f, n, 0xFF800000);
+}
+# Comparator f over the four NaNs.
+fn t_c_cmp_all(f): i64 {
+    var s = t_c_cmp_nan(f, 0x7FC00000) + t_c_cmp_nan(f, 0xFFC00000);
+    return s + t_c_cmp_nan(f, 0x7F800001) + t_c_cmp_nan(f, 0xFFBFFFFF);
+}
+assert_eq(t_c_cmp_all(0), 0, "lt is 0 with a NaN on either side, either sign, quiet or signalling");
+assert_eq(t_c_cmp_all(1), 0, "le likewise, NaN <= NaN included");
+assert_eq(t_c_cmp_all(2), 0, "gt likewise");
+assert_eq(t_c_cmp_all(3), 0, "ge likewise");
+# ...and the same numbers do compare when no NaN is involved.
+assert_eq(t_c_cmp(0, 0xFF800000, 0xBF800000) + t_c_cmp(1, 0x80000000, 0), 2, "lt(-inf, -1) and le(-0, +0)");
+assert_eq(t_c_cmp(2, 0x7F800000, 0x3F800000) + t_c_cmp(3, 0, 0x80000000), 2, "gt(inf, 1) and ge(+0, -0)");
+assert_eq(ganita_f32_lt(0xFFFFFFFF3F800000, 0x40000000), 1, "lt(1, 2) with a dirty high half");
+assert_eq(ganita_f32_gt(0x80000000, 0x5A5A5A5A00000000), 0, "gt(-0, +0) = 0: the zeros are equal");
+# Each comparator negates a negative operand's magnitude itself, a and b separately (inline since 1.3.1):
+# -2 against 1 in both orders reaches all eight of those steps, and fails if any one is dropped.
+assert_eq(ganita_f32_lt(0xC0000000, 0x3F800000), 1, "lt(-2, 1) = 1");
+assert_eq(ganita_f32_lt(0x3F800000, 0xC0000000), 0, "lt(1, -2) = 0");
+assert_eq(ganita_f32_le(0xC0000000, 0x3F800000), 1, "le(-2, 1) = 1");
+assert_eq(ganita_f32_le(0x3F800000, 0xC0000000), 0, "le(1, -2) = 0");
+assert_eq(ganita_f32_gt(0xC0000000, 0x3F800000), 0, "gt(-2, 1) = 0");
+assert_eq(ganita_f32_gt(0x3F800000, 0xC0000000), 1, "gt(1, -2) = 1");
+assert_eq(ganita_f32_ge(0xC0000000, 0x3F800000), 0, "ge(-2, 1) = 0");
+assert_eq(ganita_f32_ge(0x3F800000, 0xC0000000), 1, "ge(1, -2) = 1");
+
+test_group("f32 clamp/min/max: the zero order, lo > hi and NaN bounds, pinned (1.3.1)");
+assert_eq(ganita_f32_clamp(0x80000000, 0, 0x3F800000), 0, "clamp(-0, +0, 1) = +0, the bound's zero (Rust: -0)");
+assert_eq(ganita_f32_clamp(0, 0xBF800000, 0x80000000), 0x80000000, "clamp(+0, -1, -0) = -0 (Rust: +0)");
+assert_eq(ganita_f32_clamp(0, 0x80000000, 0x3F800000), 0, "clamp(+0, -0, 1) = +0: x inside keeps its zero, as Rust");
+assert_eq(ganita_f32_clamp(0x80000000, 0xBF800000, 0), 0x80000000, "clamp(-0, -1, +0) = -0, as Rust");
+assert_eq(ganita_f32_clamp(0xBF800000, 0, 0x80000000), 0x80000000, "clamp(-1, +0, -0) = -0: lo > hi, total order");
+assert_eq(ganita_f32_clamp(0, 0, 0x80000000), 0x80000000, "clamp(+0, +0, -0) = -0 though x is lo's pattern");
+assert_eq(ganita_f32_clamp(0x3F000000, 0x3F800000, 0), 0, "clamp(0.5, 1, 0) = 0: lo > hi returns hi (Rust panics)");
+assert_eq(ganita_f32_clamp(0xBF800000, 0x3F800000, 0), 0, "clamp(-1, 1, 0) = 0 (stdlib f64_clamp: 1)");
+assert_eq(ganita_f32_clamp(0xC0000000, 0x3F800000, 0xBF800000), 0xBF800000, "clamp(-2, 1, -1) = -1");
+assert_eq(ganita_f32_clamp(0x3F000000, 0x7FC00000, 0x3E800000), 0x3E800000,
+  "clamp(0.5, NaN, 0.25) = 0.25: a NaN lo is ignored");
+assert_eq(ganita_f32_clamp(0x3F000000, 0x3F400000, 0xFFC00000), 0x3F400000, "clamp(0.5, 0.75, -NaN) = 0.75");
+assert_eq(ganita_f32_clamp(0xC0400000, 0x7FC00000, 0x7F800001), 0xC0400000, "clamp(-3, NaN, sNaN) = -3");
+assert_eq(ganita_f32_min(0x80000000, 0), 0x80000000, "min(-0, +0) = -0, either order");
+assert_eq(ganita_f32_max(0x80000000, 0), 0, "max(-0, +0) = +0, either order");
+# clamp is min(max(x, lo), hi) bit for bit (a NaN x aside, quieted), over every triple of 14 edge values.
+fn t_c_edge(i): i64 {
+    if (i < 2) { return i << 31; }
+    if (i < 4) { return 0x3F800000 | ((i - 2) << 31); }
+    if (i < 6) { return 0x3F000000 | ((i - 4) << 31); }
+    if (i < 8) { return 0x7F800000 | ((i - 6) << 31); }
+    if (i < 10) { return 0x7F7FFFFF | ((i - 8) << 31); }
+    if (i < 12) { return 1 | ((i - 10) << 31); }
+    if (i == 12) { return 0x7FC00000; }
+    return 0xFF812345;
+}
+var C_CL_BAD = 0;
+var C_ci = 0;
+while (C_ci < 2744) {
+    var C_cx = t_c_edge(C_ci % 14);
+    var C_cl = t_c_edge((C_ci / 14) % 14);
+    var C_ch = t_c_edge(C_ci / 196);
+    var C_cw = ganita_f32_min(ganita_f32_max(C_cx, C_cl), C_ch);
+    if (t_is_nan(C_cx) == 1) { C_cw = C_cx | 0x00400000; }
+    if (ganita_f32_clamp(C_cx, C_cl, C_ch) != C_cw) { C_CL_BAD = C_CL_BAD + 1; }
+    C_ci = C_ci + 1;
+}
+assert_eq(C_CL_BAD, 0, "clamp == min(max(x, lo), hi) on all 2,744 triples of 14 edge values");
+
+test_group("f32 lerp: three single roundings, where the forms differ (1.3.1)");
+# Expected bits by exact rational arithmetic, each operation rounded to binary32, ties to even. (The
+# arguments go through untyped vars: a literal passed to a typed f32 param draws a compiler warning.)
+var C_L1E8 = 0x4CBEBC20;
+var C_LM3 = 0xBEAAAAAB;
+var C_L3 = 0x3EAAAAAB;
+var C_LE = 0x34000000;
+var C_LT = 0x3F800002;
+assert_eq(ganita_f32_lerp(C_L1E8, F_1, F_1), 0,
+  "lerp(1e8, 1, 1) = +0: 1 - 1e8 rounds to -1e8 in single (the 1.1.x f64 form gave 1.0)");
+assert_eq(ganita_f32_lerp(C_LM3, F_1, C_L3), 0x3DE38E3C,
+  "lerp(-1/3, 1, 1/3) = 0x3DE38E3C (the f64 form 0x3DE38E3A, an FMA-fused one 0x3DE38E3B)");
+assert_eq(ganita_f32_lerp(F_M1, C_LE, C_LT), 0x34C00000,
+  "lerp(-1, 2^-23, 1 + 2^-22) = 3·2^-23 (the f64 and the fused forms 0x34C00001)");
+
+test_group("f32 twins of sinh, cosh, tanh, asin, acos, asinh, acosh, atanh (1.3.1)");
+# Within 1 ulp of MPFR's binary32 value (they are not proven correctly rounded), and exact where the
+# value is decided by a special case. NaN results are checked as NaNs, not as bits.
+assert_eq(t_c_near(ganita_f32_sinh(0x3F800000), 0x3F966CFE), 1, "sinh(1)");
+assert_eq(t_c_near(ganita_f32_sinh(0xBF000000), 0xBF056680), 1, "sinh(-0.5)");
+assert_eq(t_c_near(ganita_f32_sinh(0x41200000), 0x462C14EE), 1, "sinh(10)");
+assert_eq(t_c_near(ganita_f32_sinh(0x42B00000), 0x7E7882B7), 1, "sinh(88)");
+assert_eq(t_c_near(ganita_f32_sinh(0x3A83126F), 0x3A831270), 1, "sinh(0.001)");
+assert_eq(ganita_f32_sinh(0x42B40000), 0x7F800000, "sinh(90) = +inf: past binary32's range");
+assert_eq(ganita_f32_sinh(1), 1, "sinh(2^-149) = 2^-149");
+assert_eq(ganita_f32_sinh(0x80000000), 0x80000000, "sinh(-0) = -0");
+assert_eq(ganita_f32_sinh(0xFF800000), 0xFF800000, "sinh(-inf) = -inf");
+assert_eq(t_is_nan(ganita_f32_sinh(0x7FC00000)), 1, "sinh(NaN) is NaN");
+assert_eq(t_c_near(ganita_f32_cosh(0x3E800000), 0x3F840558), 1, "cosh(0.25)");
+assert_eq(t_c_near(ganita_f32_cosh(0xC1200000), 0x462C14EF), 1, "cosh(-10)");
+assert_eq(t_c_near(ganita_f32_cosh(0x42B00000), 0x7E7882B7), 1, "cosh(88)");
+assert_eq(ganita_f32_cosh(0), 0x3F800000, "cosh(0) = 1");
+assert_eq(ganita_f32_cosh(0xFF800000), 0x7F800000, "cosh(-inf) = +inf");
+assert_eq(ganita_f32_cosh(0xC2B40000), 0x7F800000, "cosh(-90) = +inf");
+assert_eq(t_c_near(ganita_f32_tanh(0x3F000000), 0x3EEC9A9F), 1, "tanh(0.5)");
+assert_eq(t_c_near(ganita_f32_tanh(0xC0000000), 0xBF76CA83), 1, "tanh(-2)");
+assert_eq(t_c_near(ganita_f32_tanh(0x3E99999A), 0x3E9526EE), 1, "tanh(0.3)");
+assert_eq(ganita_f32_tanh(0x41200000), 0x3F800000, "tanh(10) = 1");
+assert_eq(ganita_f32_tanh(0xFF800000), 0xBF800000, "tanh(-inf) = -1");
+assert_eq(ganita_f32_tanh(0x80000000), 0x80000000, "tanh(-0) = -0");
+assert_eq(t_c_near(ganita_f32_asin(0x3F000000), 0x3F060A92), 1, "asin(0.5)");
+assert_eq(t_c_near(ganita_f32_asin(0xBF400000), 0xBF591A99), 1, "asin(-0.75)");
+assert_eq(t_c_near(ganita_f32_asin(0x3F7FFFFF), 0x3FC9048A), 1, "asin(1 - 2^-24)");
+assert_eq(t_c_near(ganita_f32_asin(0x3F083A1A), 0x3F0FA5B2), 1, "asin at a binary32-midpoint argument");
+assert_eq(ganita_f32_asin(0x3F800000), 0x3FC90FDB, "asin(1) = pi/2");
+assert_eq(ganita_f32_asin(0x80000000), 0x80000000, "asin(-0) = -0");
+assert_eq(t_is_nan(ganita_f32_asin(0x40000000)), 1, "asin(2) is NaN");
+assert_eq(t_c_near(ganita_f32_acos(0x3F000000), 0x3F860A92), 1, "acos(0.5)");
+assert_eq(t_c_near(ganita_f32_acos(0x3F7FFFFF), 0x39B504F3), 1, "acos(1 - 2^-24)");
+assert_eq(t_c_near(ganita_f32_acos(0xBF400000), 0x401ACE93), 1, "acos(-0.75)");
+assert_eq(ganita_f32_acos(0x3F800000), 0, "acos(1) = +0");
+assert_eq(ganita_f32_acos(0xBF800000), 0x40490FDB, "acos(-1) = pi");
+assert_eq(ganita_f32_acos(0), 0x3FC90FDB, "acos(0) = pi/2");
+assert_eq(t_is_nan(ganita_f32_acos(0xC0000000)), 1, "acos(-2) is NaN");
+# The two documented misrounds are within 1 ulp; the correctly rounded form gets them.
+assert_eq(t_c_near(ganita_f32_acos(0x328885A3), 0x3FC90FDB), 1, "acos(1.59e-8): within 1 ulp");
+assert_eq(t_c_near(ganita_f32_acos(0x39826222), 0x3FC907B5), 1, "acos(2.49e-4): within 1 ulp");
+var C_AC1 = 0x328885A3;
+var C_AC2 = 0x39826222;
+assert_eq(ganita_f32_acos_cr(C_AC1) + ganita_f32_acos_cr(C_AC2), 0x3FC90FDB + 0x3FC907B5,
+  "  ... and ganita_f32_acos_cr is correctly rounded at both");
+assert_eq(t_c_near(ganita_f32_asinh(0x3F800000), 0x3F61A1B3), 1, "asinh(1)");
+assert_eq(t_c_near(ganita_f32_asinh(0xC1200000), 0xC03FE2E3), 1, "asinh(-10)");
+assert_eq(t_c_near(ganita_f32_asinh(0x4B800000), 0x418AA123), 1, "asinh(2^24)");
+assert_eq(t_c_near(ganita_f32_asinh(0x4D000000), 0x419B43D5), 1, "asinh(2^27)");
+assert_eq(t_c_near(ganita_f32_asinh(0x7F7FFFFF), 0x42B2D4FC), 1, "asinh(FLT_MAX)");
+assert_eq(t_c_near(ganita_f32_asinh(0x3A83126F), 0x3A83126E), 1, "asinh(0.001)");
+assert_eq(ganita_f32_asinh(0x80000000), 0x80000000, "asinh(-0) = -0");
+assert_eq(t_c_near(ganita_f32_acosh(0x3F800001), 0x3A000000), 1, "acosh(1 + 2^-23)");
+assert_eq(t_c_near(ganita_f32_acosh(0x40000000), 0x3FA89214), 1, "acosh(2)");
+assert_eq(t_c_near(ganita_f32_acosh(0x3FC00000), 0x3F766165), 1, "acosh(1.5)");
+assert_eq(t_c_near(ganita_f32_acosh(0x5A000000), 0x4215B844), 1, "acosh(2^53)");
+assert_eq(t_c_near(ganita_f32_acosh(0x7F7FFFFF), 0x42B2D4FC), 1, "acosh(FLT_MAX)");
+assert_eq(ganita_f32_acosh(0x3F800000), 0, "acosh(1) = +0");
+assert_eq(t_is_nan(ganita_f32_acosh(0x3F000000)), 1, "acosh(0.5) is NaN");
+assert_eq(t_c_near(ganita_f32_atanh(0x3F000000), 0x3F0C9F54), 1, "atanh(0.5)");
+assert_eq(t_c_near(ganita_f32_atanh(0xBF000000), 0xBF0C9F54), 1, "atanh(-0.5)");
+assert_eq(t_c_near(ganita_f32_atanh(0x3F7FFFFF), 0x410AA123), 1, "atanh(1 - 2^-24)");
+assert_eq(t_c_near(ganita_f32_atanh(0x3A83126F), 0x3A831272), 1, "atanh(0.001)");
+assert_eq(ganita_f32_atanh(0x3F800000), 0x7F800000, "atanh(1) = +inf");
+assert_eq(ganita_f32_atanh(0xBF800000), 0xFF800000, "atanh(-1) = -inf");
+assert_eq(t_is_nan(ganita_f32_atanh(0x40000000)), 1, "atanh(2) is NaN");
+
+test_group("hypot_cr with two NaN arguments: x's NaN, quieted, the same bits on every target (1.3.1)");
+# impetus's hypot settles a NaN pair by x + y, which x86_64 answers with the first NaN and aarch64 with a signalling
+# one; ganita_f64_hypot_cr now returns x's NaN, quieted, itself. Exact bits (a NaN-blind compare would pass anything).
+var D_QA = 0x7FF8000000000AAA;
+var D_QB = 0xFFF8000000000123;
+var D_SA = 0x7FF0000000000BBB;
+var D_SB = 0xFFF4000000000DDD;
+var D_ONE = 0x3FF0000000000000;
+var D_INF = 0x7FF0000000000000;
+assert_eq(ganita_f64_hypot_cr(D_QA, D_SA), 0x7FF8000000000AAA, "hypot_cr(qNaN, sNaN) = x (aarch64 gave y's before)");
+assert_eq(ganita_f64_hypot_cr(D_QA, D_SB), 0x7FF8000000000AAA, "hypot_cr(qNaN, -sNaN) = x");
+assert_eq(ganita_f64_hypot_cr(D_QB, D_SA), 0xFFF8000000000123, "hypot_cr(-qNaN, sNaN) = x, its sign kept");
+assert_eq(ganita_f64_hypot_cr(D_SA, D_QA), 0x7FF8000000000BBB, "hypot_cr(sNaN, qNaN) = x, quieted");
+assert_eq(ganita_f64_hypot_cr(D_SB, D_SA), 0xFFFC000000000DDD, "hypot_cr(-sNaN, sNaN) = x, quieted");
+assert_eq(ganita_f64_hypot_cr(D_QB, D_QA), 0xFFF8000000000123, "hypot_cr(-qNaN, qNaN) = x");
+assert_eq(ganita_f64_hypot_cr(D_ONE, D_SA), 0x7FF8000000000BBB, "hypot_cr(1, sNaN) = y, quieted");
+assert_eq(ganita_f64_hypot_cr(D_INF, D_SA), D_INF, "hypot_cr(+inf, sNaN) = +inf: an infinity still wins");
+assert_eq(ganita_f64_hypot_cr(D_SB, D_INF | 0x8000000000000000), D_INF, "hypot_cr(-sNaN, -inf) = +inf");
+var D_QF = 0x7FC00AAA;
+var D_SF = 0x7F800BBB;
+assert_eq(ganita_f32_hypot_cr(D_QF, D_SF), 0x7FC00AAA, "f32 hypot_cr(qNaN, sNaN) = x");
+assert_eq(ganita_f32_hypot_cr(D_SF, D_QF), 0x7FC00BBB, "f32 hypot_cr(sNaN, qNaN) = x, quieted");
+
+test_group("the typed tier's boundary: f64 into f32 narrows, f32 into f64 keeps its bits (1.3.1)");
+# src/crmath_api.cyr's CALLING CONVENTION, pinned so that a compiler change in either direction shows here (then
+# update that paragraph). Expected bits: MPFR's.
+var D_TF32: f32 = 0.75;
+var D_TF64: f64 = 0.75;
+assert_eq(ganita_f32_exp_cr(D_TF64), 0x40077CEE, "a typed f64 into a binary32 _cr function is narrowed: RN32(e^0.75)");
+assert_eq(ganita_f64_exp_cr(f32_to(D_TF32)), 0x4000EF9DB467DCF8, "a typed f32 widened with f32_to: RN(e^0.75)");
+assert_eq(ganita_f64_exp_cr(D_TF32), 0x3FF0000000000000,
+  "a typed f32 into a binary64 _cr function is NOT widened: its bits are a subnormal, e^that = 1");
+# tanh_fast is untyped in both formats (bit patterns in and out), unlike its _cr twins: both call styles.
+var D_TB = 0x3F400000;
+assert_eq(ganita_f32_tanh_fast(D_TB), 0x3F22991F, "f32 tanh_fast(the bits of 0.75f) = RN32(tanh 0.75)");
+assert_eq(ganita_f32_tanh_fast(D_TF32), 0x3F22991F, "  ... and of a typed f32 0.75: the same");
+assert_eq(ganita_f32_tanh_cr(D_TF64), 0x3F22991F, "f32 tanh_cr narrows a typed f64 0.75");
+assert_eq(ganita_f32_tanh_fast(D_TF64), 0, "  ... f32 tanh_fast reads its low 32 bits (tanh +0): untyped, documented");
+var D_DB = 0x3FE8000000000000;
+assert_eq(ganita_f64_tanh_fast(D_DB), 0x3FE45323E552F228, "f64 tanh_fast(the bits of 0.75) = RN(tanh 0.75)");
+assert_eq(ganita_f64_tanh_fast(D_TF64), 0x3FE45323E552F228, "  ... and of a typed f64 0.75: the same");
+# A binary64 _cr result bound with no annotation is an f64 binding: + on it is binary64 addition (RN(e^0.75) + 1,
+# exact in its binade); load64 takes its pattern untyped, where + is integer addition (the next pattern).
+var D_EY = ganita_f64_exp_cr(D_DB);
+var D_F1: f64 = 1.0;
+var D_EY1 = D_EY + D_F1;
+assert_eq(D_EY1, 0x4008EF9DB467DCF8, "var y = ganita_f64_exp_cr(..) is an f64 binding: y + 1.0 is RN(e^0.75) + 1");
+var D_EYB = load64(&D_EY);
+assert_eq(D_EYB + 1, 0x4000EF9DB467DCF9, "  ... load64(&y) is its pattern, untyped: + 1 is the next pattern");
+
+test_group("f32 tanh_cr on tanh_fast: the narrowed correctly rounded binary64 tanh's bits (1.3.1)");
+# ganita_f32_tanh_cr is ganita_f64_tanh_fast narrowed (with exits below 2^-27 and from 10); it was compared with
+# the 1.3.0 form, the correctly rounded binary64 tanh narrowed, at all 2^32 arguments. This keeps comparing them
+# against that private reference, so a change to tanh_fast that misrounds is caught here.
+# The 1.3.0 binary32 tanh: RN64(tanh x), narrowed.
+fn t_d_tanhf_ref(b): i64 {
+    var xd: f64 = f32_to(b);
+    var y: f64 = _gcr_cr_tanh(xd);
+    return f32_from(y);
+}
+var D_TH_BAD = 0;
+var D_TH_FBAD = 0;
+var D_TH_B = 17;
+while (D_TH_B < 0x100000000) {
+    var D_TH_W = t_d_tanhf_ref(D_TH_B);
+    if (ganita_f32_tanh_cr(D_TH_B) != D_TH_W) { D_TH_BAD = D_TH_BAD + 1; }
+    if (ganita_f32_tanh_fast(D_TH_B) != D_TH_W) { D_TH_FBAD = D_TH_FBAD + 1; }
+    D_TH_B = D_TH_B + 16411;
+}
+assert_eq(D_TH_BAD, 0, "f32 tanh_cr = RN64(tanh x) narrowed at every 16411th binary32 pattern");
+assert_eq(D_TH_FBAD, 0, "  ... and so does f32 tanh_fast");
+var D_TN = 0x3AC37DE2;
+assert_eq(ganita_f32_tanh_cr(D_TN), 0x3AC37DD9, "f32 tanh_cr at 0x3AC37DE2, 5 binary64 ulps from a midpoint: MPFR's");
+assert_eq(ganita_f32_tanh_cr(D_TN | 0x80000000), 0xBAC37DD9, "  ... odd");
+var D_TX = 0x41200000;
+assert_eq(ganita_f32_tanh_cr(D_TX), 0x3F800000, "f32 tanh_cr(10) = 1, the saturation exit");
+assert_eq(ganita_f32_tanh_cr(D_TX | 0x80000000), 0xBF800000, "f32 tanh_cr(-10) = -1");
+var D_TQ = 0x7FC00ABC;
+assert_eq(ganita_f32_tanh_cr(D_TQ), 0x7FC00ABC, "f32 tanh_cr(NaN) = that NaN");
+
+test_group("atan_cr, correctly rounded atan in both formats (1.3.1)");
+# atan2_cr at (x, 1); the tier's MPFR rows are in tests/crmath.tcyr. Expected bits: MPFR's.
+assert_eq(ganita_f64_atan_cr(D_ONE), 0x3FE921FB54442D18, "atan_cr(1) = RN(pi/4)");
+assert_eq(ganita_f64_atan_cr(D_INF | 0x8000000000000000), 0xBFF921FB54442D18, "atan_cr(-inf) = -RN(pi/2)");
+var D_NZ = 0x8000000000000000;
+assert_eq(ganita_f64_atan_cr(D_NZ), 0x8000000000000000, "atan_cr(-0) = -0");
+assert_eq(ganita_f64_atan_cr(D_QA), 0x7FF8000000000AAA, "atan_cr(NaN) = that NaN");
+var D_AX = 0x40231E50BAE2BC5A;
+assert_eq(ganita_f64_atan_cr(D_AX), 0x3FF7770C1CCC0F81, "atan_cr(9.56...): its fast test fails, the accurate path's");
+var D_AM = 0x3D8D6B23;
+assert_eq(ganita_f32_atan_cr(D_AM), 0x3D8D31C3,
+  "f32 atan_cr at 0x3D8D6B23, whose RN64(atan) is a binary32 midpoint: the tie-break goes up (ganita_f32_atan: C2)");
+assert_eq(ganita_f32_atan_cr(D_AM | 0x80000000), 0xBD8D31C3, "  ... and its negative twin");
+
+test_group("linalg: the 1.3.1 review repros (1.3.1)");
+# The adversarial review of the overflow watch (lu family, gaussian_elim, least_squares). Every
+# expected value is exact rational arithmetic (Python fractions) correctly rounded, or a status
+# the doc states; never the code under test. Where a doc states a loss or a refusal, the pin
+# says so.
+# 1 when every one of the n words at p has its exponent field below 0x7FF (no ±inf, no NaN).
+fn t_rv_fin(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if ((load64(p + i * 8) & 0x7FF0000000000000) == 0x7FF0000000000000) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# Fill the n words at p with the sentinel 0x5A5A5A5A5A5A5A5A; returns p.
+fn t_rv_fill(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(p + i * 8, 0x5A5A5A5A5A5A5A5A);
+        i = i + 1;
+    }
+    return p;
+}
+# 1 when the n words at p all hold the sentinel of t_rv_fill.
+fn t_rv_filled(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(p + i * 8) != 0x5A5A5A5A5A5A5A5A) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# [m | (b0, b1, b2)], the 3x4 augmented system of a 3x3 m.
+fn t_rv_aug3(m, b0, b1, b2): i64 {
+    var g = ganita_mat_new(3, 4);
+    var i = 0;
+    while (i < 3) {
+        var j = 0;
+        while (j < 3) {
+            ganita_mat_set(g, i, j, ganita_mat_get(m, i, j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ganita_mat_set(g, 0, 3, b0);
+    ganita_mat_set(g, 1, 3, b1);
+    ganita_mat_set(g, 2, 3, b2);
+    return g;
+}
+# The n x n upper bidiagonal matrix with d on the diagonal and e just above it.
+fn t_rv_bidiag(n, d, e): i64 {
+    var m = ganita_mat_new(n, n);
+    var i = 0;
+    while (i < n) {
+        ganita_mat_set(m, i, i, d);
+        if (i + 1 < n) { ganita_mat_set(m, i, i + 1, e); }
+        i = i + 1;
+    }
+    return m;
+}
+# [m | b], n x (n+1), b's n words at bv.
+fn t_rv_augv(m, bv): i64 {
+    var n = ganita_mat_rows(m);
+    var g = ganita_mat_new(n, n + 1);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            ganita_mat_set(g, i, j, ganita_mat_get(m, i, j));
+            j = j + 1;
+        }
+        ganita_mat_set(g, i, n, load64(bv + i * 8));
+        i = i + 1;
+    }
+    return g;
+}
+# The n-word vector of zeros with v in its last word.
+fn t_rv_last(n, v): i64 {
+    var p = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        store64(p + i * 8, 0);
+        i = i + 1;
+    }
+    store64(p + (n - 1) * 8, v);
+    return p;
+}
+# 2^1023·L_n, L_n unit lower triangular with -1 below the diagonal.
+fn t_rv_lmat(n): i64 {
+    var g = ganita_mat_new(n, n);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < i) {
+            ganita_mat_set(g, i, j, 0xFFE0000000000000);
+            j = j + 1;
+        }
+        ganita_mat_set(g, i, i, 0x7FE0000000000000);
+        i = i + 1;
+    }
+    return g;
+}
+# [2^1023·L_n | 2^1023·(1, ..., 1)]: y = L^-1·b doubles every step, and the exact x is
+# (1, 2, 4, ..., 2^(n-1)).
+fn t_rv_lgrow(n): i64 {
+    var bv = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        store64(bv + i * 8, 0x7FE0000000000000);
+        i = i + 1;
+    }
+    return t_rv_augv(t_rv_lmat(n), bv);
+}
+var RV_EPS = LINALG_EPS;
+var RV_B = 0x7FE0000000000000;
+var RV_NB = 0xFFE0000000000000;
+# (1) inv / inv_into after a move solved 2^64·A^-1 and multiplied by 2^-64 only at the end, so
+# an exact entry above 2^960 came back +inf and 0·inf spread NaN, with 1. LINALG_EPS = 0 and
+# blockdiag(2^1023·[[1, 1], [1, -1]], 2^-1000): exact inverse [[2^-1024, 2^-1024, 0],
+# [2^-1024, -2^-1024, 0], [0, 0, 2^1000]]; the draft gave the column (NaN, NaN, +inf).
+LINALG_EPS = 0;
+var RV_C3 = t_m3(RV_B, RV_B, 0, RV_B, RV_NB, 0, 0, 0, 0x0170000000000000);
+var RV_C3I = ganita_mat_inv(RV_C3);
+var RV_C3O = ganita_mat_new(3, 3);
+var RV_C3R = ganita_mat_inv_into(RV_C3, RV_C3O, alloc(ganita_mat_inv_scratch_bytes(3)));
+var RV_C3P = ganita_mat_copy(RV_C3);
+var RV_C3PR = ganita_mat_inv_into(RV_C3P, RV_C3P, alloc(ganita_mat_inv_scratch_bytes(3)));
+# The 4x4 under LINALG_EPS = 1e-300: blockdiag(2^1023·[[1, 1], [1, -1]], [[2^27, 2^1023],
+# [0, 2^27]]): exact inv[2][3] = -2^969, inv[0][3] = inv[1][3] = 0 (the draft: -inf, NaN, NaN).
+LINALG_EPS = 0x01A56E1FC2F8F359;
+var RV_C4 = ganita_mat_new(4, 4);
+ganita_mat_set(RV_C4, 0, 0, RV_B);
+ganita_mat_set(RV_C4, 0, 1, RV_B);
+ganita_mat_set(RV_C4, 1, 0, RV_B);
+ganita_mat_set(RV_C4, 1, 1, RV_NB);
+ganita_mat_set(RV_C4, 2, 2, 0x41A0000000000000);
+ganita_mat_set(RV_C4, 2, 3, RV_B);
+ganita_mat_set(RV_C4, 3, 3, 0x41A0000000000000);
+var RV_C4I = ganita_mat_inv(RV_C4);
+var RV_C4O = ganita_mat_new(4, 4);
+var RV_C4R = ganita_mat_inv_into(RV_C4, RV_C4O, alloc(ganita_mat_inv_scratch_bytes(4)));
+# A column that overflows even in A's own scale refuses the inverse (0 / null), with nothing
+# written, out of place and in place; lu factors these (sign 1), so here inv's verdict and lu's
+# part. blockdiag(2^1023·[[1, 1], [1, -1]], [[2^-500, 2^100], [0, 2^-500]]): exact inv[2][3]
+# = -2^1100, past DBL_MAX. And the documented refusal of an inverse in range:
+# blockdiag(2^1023·[[1, 1], [1, -1]], [[2^1000, 2^1023], [0, 2^-77]]), exact inv[2][3] = -2^100,
+# whose product u_23·x_3 = 2^1100 overflows even with the working factor's 2^64 of room.
+LINALG_EPS = 0;
+var RV_CX = ganita_mat_new(4, 4);
+ganita_mat_set(RV_CX, 0, 0, RV_B);
+ganita_mat_set(RV_CX, 0, 1, RV_B);
+ganita_mat_set(RV_CX, 1, 0, RV_B);
+ganita_mat_set(RV_CX, 1, 1, RV_NB);
+ganita_mat_set(RV_CX, 2, 2, 0x20B0000000000000);
+ganita_mat_set(RV_CX, 2, 3, 0x4630000000000000);
+ganita_mat_set(RV_CX, 3, 3, 0x20B0000000000000);
+var RV_CXL = ganita_mat_lu(RV_CX, ganita_mat_new(4, 4), alloc(32));
+var RV_CXI = ganita_mat_inv(RV_CX);
+var RV_CXO = ganita_mat_new(4, 4);
+t_rv_fill(RV_CXO + 16, 16);
+var RV_CXR = ganita_mat_inv_into(RV_CX, RV_CXO, alloc(ganita_mat_inv_scratch_bytes(4)));
+var RV_CXP = ganita_mat_copy(RV_CX);
+var RV_CXPR = ganita_mat_inv_into(RV_CXP, RV_CXP, alloc(ganita_mat_inv_scratch_bytes(4)));
+var RV_CY = ganita_mat_copy(RV_CX);
+ganita_mat_set(RV_CY, 2, 2, 0x7E70000000000000);
+ganita_mat_set(RV_CY, 2, 3, RV_B);
+ganita_mat_set(RV_CY, 3, 3, 0x3B20000000000000);
+var RV_CYL = ganita_mat_lu(RV_CY, ganita_mat_new(4, 4), alloc(32));
+var RV_CYI = ganita_mat_inv(RV_CY);
+LINALG_EPS = RV_EPS;
+assert_eq(RV_C3I != 0 && RV_C3R == 1 && RV_C3PR == 1, 1,
+  "LINALG_EPS = 0, blockdiag(2^1023·[[1,1],[1,-1]], 2^-1000): inv, inv_into and in place all succeed");
+assert_eq(RV_C3I != 0 && ganita_mat_get(RV_C3I, 2, 2) == 0x7E70000000000000, 1,
+  "  ... inv[2][2] = 2^1000 exactly (the first 1.3.1 draft: +inf)");
+assert_eq(RV_C3I != 0 && (ganita_mat_get(RV_C3I, 0, 2) << 1) == 0 && (ganita_mat_get(RV_C3I, 1, 2) << 1) == 0, 1,
+  "  ... inv[0][2] and inv[1][2] are zeros, the exact 0 (the draft: NaN)");
+assert_eq(RV_C3I != 0 && ganita_mat_get(RV_C3I, 0, 0) == 0x0004000000000000
+  && ganita_mat_get(RV_C3I, 1, 1) == 0x8004000000000000, 1, "  ... inv[0][0] = 2^-1024, inv[1][1] = -2^-1024, exact");
+assert_eq(RV_C3I != 0 && t_rv_fin(RV_C3I + 16, 9) == 1, 1, "  ... no ±inf or NaN anywhere");
+assert_eq(RV_C3I != 0 && t_words_eq(RV_C3O + 16, RV_C3I + 16, 9) == 1
+  && t_words_eq(RV_C3P + 16, RV_C3I + 16, 9) == 1, 1,
+  "  ... inv_into and in place give inv's bits");
+assert_eq(RV_C4I != 0 && RV_C4R == 1, 1, "LINALG_EPS = 1e-300, the 4x4: inv and inv_into succeed");
+assert_eq(RV_C4I != 0 && ganita_mat_get(RV_C4I, 2, 3) == 0xFC80000000000000
+  && ganita_mat_get(RV_C4I, 3, 3) == 0x3E40000000000000, 1, "  ... inv[2][3] = -2^969, inv[3][3] = 2^-27, exact");
+assert_eq(RV_C4I != 0 && (ganita_mat_get(RV_C4I, 0, 3) << 1) == 0 && (ganita_mat_get(RV_C4I, 1, 3) << 1) == 0, 1,
+  "  ... inv[0][3] and inv[1][3] zeros (the draft: NaN)");
+assert_eq(RV_C4I != 0 && t_words_eq(RV_C4O + 16, RV_C4I + 16, 16) == 1, 1, "  ... inv_into == inv, bit for bit");
+assert_eq(RV_CXL, 1, "blockdiag(..., [[2^-500, 2^100], [0, 2^-500]]), LINALG_EPS = 0: lu factors (sign 1)");
+assert_eq(RV_CXI, 0, "  ... inv null: exact inv[2][3] = -2^1100 past DBL_MAX (the draft: 1 with NaN)");
+assert_eq(RV_CXR, 0, "  ... inv_into 0");
+assert_eq(t_rv_filled(RV_CXO + 16, 16), 1, "  ... and out untouched (every column is checked before the first write)");
+assert_eq(RV_CXPR == 0 && t_words_eq(RV_CXP + 16, RV_CX + 16, 16) == 1, 1, "  ... in place: 0, m untouched");
+assert_eq(RV_CYL == 1 && RV_CYI == 0, 1,
+  "blockdiag(..., [[2^1000, 2^1023], [0, 2^-77]]): lu 1, inv null, the documented refusal (exact -2^100)");
+# The documented edge of that watch: where the elimination did not overflow, inv keeps 1.3.0's bits,
+# unwatched. diag(2^-1000, 2^-1030) under the default LINALG_EPS, exact inverse diag(2^1000,
+# 2^1030), comes back [[2^1000, NaN], [0, +inf]], the 0·inf of 1.3.0's own solve (a pin).
+var RV_NM = ganita_mat_inv(t_m2(0x0170000000000000, 0, 0, 0x0000100000000000));
+assert_eq(RV_NM != 0 && ganita_mat_get(RV_NM, 0, 0) == 0x7E70000000000000
+  && ganita_mat_get(RV_NM, 1, 1) == 0x7FF0000000000000 && _linalg_is_nan(ganita_mat_get(RV_NM, 0, 1)) == 1, 1,
+  "inv(diag(2^-1000, 2^-1030)), not moved: 1.3.0's [[2^1000, NaN], [0, +inf]]");
+# (2) _linalg_lu_down scaled the finished rows too, so a finished pivot below 2^-1011 became 0 and
+# lu returned a sign over it (det read it as 2^-1077, inv divided by it); a pivot that rounds to 0
+# at the moved step made a 0/0 NaN refused as an overflow. Both are singular now: lu 0, det 0.0.
+# LINALG_EPS = 0. blockdiag(2^-1015, [[2^1000, 2^1023], [2^1000, -2^1023]]): exact det -2^1009.
+LINALG_EPS = 0;
+var RV_Z1 = t_m3(0x0080000000000000, 0, 0, 0, 0x7E70000000000000, RV_B, 0, 0x7E70000000000000, RV_NB);
+var RV_Z1L = ganita_mat_lu(RV_Z1, ganita_mat_new(3, 3), alloc(24));
+var RV_Z1D = ganita_mat_det(RV_Z1);
+var RV_Z1DI = ganita_mat_det_into(RV_Z1, alloc(ganita_mat_inv_scratch_bytes(3)));
+var RV_Z1I = ganita_mat_inv(RV_Z1);
+var RV_Z1O = ganita_mat_new(3, 3);
+t_rv_fill(RV_Z1O + 16, 9);
+var RV_Z1R = ganita_mat_inv_into(RV_Z1, RV_Z1O, alloc(ganita_mat_inv_scratch_bytes(3)));
+var RV_Z1G = ganita_mat_gaussian_elim(t_rv_aug3(RV_Z1, F64_ONE, F64_ONE, F64_ONE));
+var RV_Z2 = t_m3(0x10, 0, 0, 0, RV_B, RV_B, 0, RV_B, RV_NB);
+var RV_Z2L = ganita_mat_lu(RV_Z2, ganita_mat_new(3, 3), alloc(24));
+var RV_Z2D = ganita_mat_det(RV_Z2);
+# [[2^-1012, 2^1023], [2^-1012, -2^1023]]: the move is at step 0, and its own pivot 2^-1012 rounds
+# to 0 there (exact det -4096).
+var RV_B1 = t_m2(0x00B0000000000000, RV_B, 0x00B0000000000000, RV_NB);
+var RV_B1L = ganita_mat_lu(RV_B1, ganita_mat_new(2, 2), alloc(16));
+var RV_B1D = ganita_mat_det(RV_B1);
+var RV_B1I = ganita_mat_inv(RV_B1);
+var RV_B1G = ganita_mat_gaussian_elim(t_a2_aug2(0x00B0000000000000, RV_B, 0x00B0000000000000, RV_NB, F64_ONE, 0));
+LINALG_EPS = RV_EPS;
+assert_eq(RV_Z1L, 0, "LINALG_EPS = 0, blockdiag(2^-1015, ...): lu 0, singular (the draft: 1 over a 0 pivot)");
+assert_eq(RV_Z1D == 0 && RV_Z1DI == 0, 1, "  ... det and det_into 0.0 (the draft: -2^1011 for an exact -2^1009)");
+assert_eq(RV_Z1I == 0 && RV_Z1R == 0, 1, "  ... inv null, inv_into 0 (the draft: 1 with +inf and NaN)");
+assert_eq(t_rv_filled(RV_Z1O + 16, 9), 1, "  ... out untouched");
+assert_eq(RV_Z1G, 0, "  ... gaussian_elim 0, as lu");
+assert_eq(RV_Z2L == 0 && RV_Z2D == 0, 1,
+  "  ... the finished pivot 2^-1070 (0x10) the same: lu 0, det 0.0 (the draft: -inf)");
+assert_eq(RV_B1L == 0 && RV_B1D == 0, 1,
+  "[[2^-1012, 2^1023], [2^-1012, -2^1023]], LINALG_EPS = 0: lu 0, det 0.0 (the draft: det NaN, 'overflow')");
+assert_eq(RV_B1I == 0 && RV_B1G == 0, 1, "  ... inv null, gaussian_elim 0");
+assert_eq(_linalg_diag_zero(t_m2(F64_ONE, 0, 0, 0) + 16, 24, 0), 0, "_linalg_diag_zero(diag(1, 0), k = 0) = 0");
+assert_eq(_linalg_diag_zero(t_m2(F64_ONE, 0, 0, 0x8000000000000000) + 16, 24, 1), 1,
+  "  ... k = 1: 1, a -0.0 pivot is a zero");
+# (3) det's exponent path rounded twice for a subnormal result: dm·um to 53 bits, then into the
+# subnormals. LINALG_EPS = 0, diag(0x000F2120EAA3556D, 0x3FE35F10302633A8): exact product
+# correctly rounded 0x0009289D8C5DC613, 1.3.0's (the draft: ...C614).
+LINALG_EPS = 0;
+var RV_DR = ganita_mat_det(t_m2(0x000F2120EAA3556D, 0, 0, 0x3FE35F10302633A8));
+LINALG_EPS = RV_EPS;
+assert_eq(RV_DR, 0x0009289D8C5DC613, "det(diag(subnormal, 0.6)), LINALG_EPS = 0: RN(exact), one rounding");
+assert_eq(_linalg_det_last(0x3FF8000000000000, 0x3FF8000000000000, 0), 0x4002000000000000,
+  "_linalg_det_last(1.5, 1.5, 0) = 2.25");
+assert_eq(_linalg_det_last(0x3FF8000000000000, F64_ONE, 0 - 1075), 1, "  ... 1.5·2^-1075 rounds once, to 2^-1074");
+assert_eq(_linalg_det_last(F64_ONE, F64_ONE, 0 - 1075), 0, "  ... 2^-1075, a tie, to even: 0");
+assert_eq(_linalg_det_last(0x3FF0000000000001, 0x3FF0000000000001, 0 - 1074), 1,
+  "  ... (1 + 2^-52)^2·2^-1074 rounds to 2^-1074");
+assert_eq(_linalg_det_last(0xBFFC000000000000, 0x3FF4000000000000, 1023), 0xFFF0000000000000,
+  "  ... -1.75·1.25·2^1023 overflows: -inf");
+assert_eq(_linalg_det_last(F64_ONE, F64_ONE, 2047), 0x7FF0000000000000, "  ... 2^2047: +inf");
+assert_eq(_linalg_det_last(0xBFF0000000000000, F64_ONE, 0 - 2045), 0x8000000000000000, "  ... -2^-2045: -0.0");
+# (4) A move of b's column in gaussian_elim's back substitution, and least_squares', took the
+# components already solved down by 2^-64 too, so one below 2^-958 lost its bits (2^-1011 became
+# 0). They keep their values now. Exact x: diag(2^-30, 1) | (2^1000, 2^-1011) -> (+inf, 2^-1011);
+# with 1e-300 instead -> (+inf, 1e-300); 1.3.0 had both second components exact.
+var RV_A1 = t_a2_aug2(0x3E10000000000000, 0, 0, F64_ONE, 0x7E70000000000000, 0x00C0000000000000);
+assert_eq(ganita_mat_gaussian_elim(RV_A1), 1, "gaussian_elim(diag(2^-30, 1) | (2^1000, 2^-1011)): 1");
+assert_eq(ganita_mat_get(RV_A1, 0, 2) == 0x7FF0000000000000 && ganita_mat_get(RV_A1, 1, 2) == 0x00C0000000000000, 1,
+  "  ... x = (+inf, 2^-1011), the exact x rounded (the draft: x_1 = 0)");
+var RV_A2 = t_a2_aug2(0x3E10000000000000, 0, 0, F64_ONE, 0x7E70000000000000, 0x01A56E1FC2F8F359);
+assert_eq(ganita_mat_gaussian_elim(RV_A2) == 1 && ganita_mat_get(RV_A2, 1, 2) == 0x01A56E1FC2F8F359, 1,
+  "  ... with b_1 = 1e-300: x_1 = 1e-300 exactly (the draft: 2.3e-5 off)");
+var RV_LX = alloc(16);
+var RV_A3 = t_m2(0x3E10000000000000, 0, 0, F64_ONE);
+assert_eq(ganita_mat_least_squares(RV_A3, t_arr2(0x7E70000000000000, 0x00C0000000000000), RV_LX), 0,
+  "least_squares, the same system: 0");
+assert_eq(load64(RV_LX) == 0x7FF0000000000000 && load64(RV_LX + 8) == 0x00C0000000000000, 1,
+  "  ... x = (+inf, 2^-1011) (the draft: x_1 = 0)");
+assert_eq(ganita_mat_least_squares(RV_A3, t_arr2(0x7E70000000000000, 0x01A56E1FC2F8F359), RV_LX) == 0
+  && load64(RV_LX + 8) == 0x01A56E1FC2F8F359, 1, "  ... with 1e-300: x_1 = 1e-300 exactly");
+# FX_G5's system with a decoupled third row: 2^1022·[[1, 1, 0], [1, 1 + 2^-27, 0], [0, 0, 1]],
+# b = (2^999, 1.5·2^999, 1.1·2^22). Exact x (fractions): (-7.9999998807907104, 8, 1.1·2^-1000).
+var RV_G5 = ganita_mat_new(3, 3);
+ganita_mat_set(RV_G5, 0, 0, 0x7FD0000000000000);
+ganita_mat_set(RV_G5, 0, 1, 0x7FD0000000000000);
+ganita_mat_set(RV_G5, 1, 0, 0x7FD0000000000000);
+ganita_mat_set(RV_G5, 1, 1, 0x7FD0000002000000);
+ganita_mat_set(RV_G5, 2, 2, 0x7FD0000000000000);
+var RV_G5A = t_rv_aug3(RV_G5, 0x7E60000000000000, 0x7E68000000000000, 0x415199999999999A);
+assert_eq(ganita_mat_gaussian_elim(RV_G5A), 1, "gaussian_elim, FX_G5 plus a decoupled row: 1");
+assert_eq(ganita_mat_get(RV_G5A, 0, 3) == 0xC01FFFFFF8000000 && ganita_mat_get(RV_G5A, 1, 3) == 0x4020000000000000
+  && ganita_mat_get(RV_G5A, 2, 3) == 0x017199999999999A, 1,
+  "  ... x = (-7.99999988, 8, 1.1·2^-1000), the exact x rounded (the draft: x_2 3.6e-4 off)");
+var RV_G5X = alloc(24);
+assert_eq(ganita_mat_least_squares(RV_G5, t_arr3(0x7E60000000000000, 0x7E68000000000000, 0x415199999999999A),
+    RV_G5X) == 0 && load64(RV_G5X + 16) == 0x017199999999999A, 1, "  ... least_squares 0, x_2 the same, exactly");
+# Documented loss (gaussian_elim's and least_squares' RANGE): a move takes the b entry of each
+# row still to solve down by 2^-64, so a component that such an entry alone decides loses bits.
+# diag(1, 2^-30) | (2^-1011, 2^1000): exact (2^-1011, 2^1030) comes back (0, +inf); 1.3.0 gave
+# (NaN, +inf). And a move of b's column during the elimination rounds its entries the same way:
+# [[1, 0, 0], [-1, 1, 0], [0, 0, 1]] | (2^1023, 2^1023, 1e-300), exact (2^1023, 2^1024, 1e-300),
+# comes back (2^1023, +inf, 0x01A56E0000000000), 1e-300 rounded through 2^-1060 (1.3.0: all NaN).
+var RV_F = t_a2_aug2(F64_ONE, 0, 0, 0x3E10000000000000, 0x00C0000000000000, 0x7E70000000000000);
+assert_eq(ganita_mat_gaussian_elim(RV_F), 1, "gaussian_elim(diag(1, 2^-30) | (2^-1011, 2^1000)): 1");
+assert_eq(ganita_mat_get(RV_F, 0, 2) == 0 && ganita_mat_get(RV_F, 1, 2) == 0x7FF0000000000000, 1,
+  "  ... x = (0, +inf): the documented loss of a row still to solve (exact 2^-1011; 1.3.0: NaN)");
+# The same loss, carried by a coefficient (documented): U = [[1, 2^1023, 0], [0, 1, 0], [0, 0, 2^-30]]
+# with b = (1, 2^-1011, 2^1000), LINALG_EPS = 0 (its pivots are below 1e-12·2^1023), exact
+# x = (-4095, 2^-1011, 2^1030), gives (1, 0, +inf): x_1 is solved after the move, kept at 2^-64,
+# and 2^1023 times its lost 2^-1011 was x_0's 4096.
+var RV_K3 = t_m3(F64_ONE, RV_B, 0, 0, F64_ONE, 0, 0, 0, 0x3E10000000000000);
+var RV_K3A = t_rv_aug3(RV_K3, F64_ONE, 0x00C0000000000000, 0x7E70000000000000);
+LINALG_EPS = 0;
+var RV_K3S = ganita_mat_gaussian_elim(RV_K3A);
+LINALG_EPS = RV_EPS;
+assert_eq(RV_K3S, 1, "gaussian_elim, a lost 2^-1011 times 2^1023, LINALG_EPS = 0: 1");
+assert_eq(ganita_mat_get(RV_K3A, 0, 3) == F64_ONE && ganita_mat_get(RV_K3A, 1, 3) == 0
+  && ganita_mat_get(RV_K3A, 2, 3) == 0x7FF0000000000000, 1,
+  "  ... x = (1, 0, +inf) for the exact (-4095, 2^-1011, 2^1030): the documented loss (1.3.0: NaN)");
+# A component solved BEFORE the move keeps its value, and enters a later row's sum as the product
+# u_ij·x_j taken down whole, not as x_j taken down first: 2^-1011 times 2^1023 is 2^12, not 0.
+# [[2^-1074, 2^1023], [0, 1]] | (2^-50, 2^-1011), LINALG_EPS = 0: x_1 = 2^-1011; row 0's sum
+# 2^-50 - 2^12 over the pivot 2^-1074 overflows, and its exact x_0 = (2^-50 - 2^12)·2^1074 is
+# -inf rounded. Scaled the other way, x_1 would have rounded to 0 and x_0 come back +inf.
+LINALG_EPS = 0;
+var RV_PF = t_a2_aug2(1, RV_B, 0, F64_ONE, 0x3CD0000000000000, 0x00C0000000000000);
+var RV_PFS = ganita_mat_gaussian_elim(RV_PF);
+LINALG_EPS = RV_EPS;
+assert_eq(RV_PFS == 1 && ganita_mat_get(RV_PF, 0, 2) == 0xFFF0000000000000
+  && ganita_mat_get(RV_PF, 1, 2) == 0x00C0000000000000, 1,
+  "  ... the product taken down whole: x = (-inf, 2^-1011), the exact x rounded (scaled first: +inf)");
+var RV_E3 = t_m3(F64_ONE, 0, 0, 0xBFF0000000000000, F64_ONE, 0, 0, 0, F64_ONE);
+var RV_E3A = t_rv_aug3(RV_E3, RV_B, RV_B, 0x01A56E1FC2F8F359);
+assert_eq(ganita_mat_gaussian_elim(RV_E3A), 1, "gaussian_elim, b's column moved during the elimination: 1");
+assert_eq(ganita_mat_get(RV_E3A, 0, 3) == RV_B && ganita_mat_get(RV_E3A, 1, 3) == 0x7FF0000000000000
+  && ganita_mat_get(RV_E3A, 2, 3) == 0x01A56E0000000000, 1,
+  "  ... x = (2^1023, +inf, 0x01A56E0000000000): 1e-300 rounded once through the move (documented)");
+assert_eq(_linalg_ls_level(5, 7, 0 - 1, 0, 0 - 1, 0, 0 - 1, 0), 7, "_linalg_ls_level: no move, eb0");
+assert_eq(_linalg_ls_level(3, 960, 4, 0, 2, 0 - 64, 0 - 1, 0), 0, "  ... rows mr1 < j <= mr0: me0");
+assert_eq(_linalg_ls_level(2, 960, 4, 0, 2, 0 - 64, 0 - 1, 0), 0 - 64, "  ... j <= mr1: me1");
+assert_eq(_linalg_ls_level(0, 0, 3, 0 - 64, 3, 0 - 128, 1, 0 - 192), 0 - 192, "  ... j <= mr2: me2");
+# (5) The range refusal tests the arithmetic, not the solution (gaussian_elim's and
+# least_squares' docs, corrected): a strongly graded U overflows a product with x representable.
+# U = [[2^984, 2^1023, 0], [0, 2^984, 2^1023], [0, 0, 2^984]], b = (0, 0, 2^1023): exact
+# x = (2^117, -2^78, 2^39). gaussian_elim refuses it while lu factors it; 2^-100 times it is solved.
+var RV_U3 = t_m3(0x7D70000000000000, RV_B, 0, 0, 0x7D70000000000000, RV_B, 0, 0, 0x7D70000000000000);
+assert_eq(ganita_mat_gaussian_elim(t_rv_aug3(RV_U3, 0, 0, RV_B)), 0,
+  "gaussian_elim(U3 | (0, 0, 2^1023)), x = (2^117, -2^78, 2^39): 0, the documented range refusal");
+assert_eq(ganita_mat_lu(RV_U3, ganita_mat_new(3, 3), alloc(24)), 1, "  ... which lu factors (sign 1)");
+var RV_U3S = t_m3(0x7730000000000000, 0x79A0000000000000, 0, 0, 0x7730000000000000, 0x79A0000000000000, 0, 0,
+  0x7730000000000000);
+var RV_U3SA = t_rv_aug3(RV_U3S, 0, 0, 0x79A0000000000000);
+assert_eq(ganita_mat_gaussian_elim(RV_U3SA) == 1 && ganita_mat_get(RV_U3SA, 0, 3) == 0x4740000000000000
+  && ganita_mat_get(RV_U3SA, 1, 3) == 0xC4D0000000000000 && ganita_mat_get(RV_U3SA, 2, 3) == 0x4260000000000000, 1,
+  "  ... 2^-100 times it: 1 with the exact x");
+var RV_X3 = alloc(24);
+assert_eq(ganita_mat_least_squares(RV_U3, t_arr3(0, 0, RV_B), RV_X3), 0, "  ... least_squares (A past 2^1000): 0");
+assert_eq(load64(RV_X3) == 0x4740000000000000 && load64(RV_X3 + 8) == 0xC4D0000000000000
+  && load64(RV_X3 + 16) == 0x4260000000000000, 1, "  ... with the exact x");
+# The 4x4 and 5x5 upper bidiagonal, 2^984 on the diagonal and 2^1023 above, b = 2^1023·e_n:
+# exact x = (-2^156, 2^117, -2^78, 2^39) and (2^195, -2^156, 2^117, -2^78, 2^39).
+var RV_U4 = t_rv_bidiag(4, 0x7D70000000000000, RV_B);
+var RV_X4 = alloc(32);
+assert_eq(ganita_mat_least_squares(RV_U4, t_rv_last(4, RV_B), RV_X4), 0, "least_squares, the 4x4 bidiagonal: 0");
+assert_eq(load64(RV_X4) == 0xC9B0000000000000 && load64(RV_X4 + 8) == 0x4740000000000000
+  && load64(RV_X4 + 16) == 0xC4D0000000000000 && load64(RV_X4 + 24) == 0x4260000000000000, 1,
+  "  ... the exact x (its x' = x·2^-64 holds the products)");
+assert_eq(ganita_mat_gaussian_elim(t_rv_augv(RV_U4, t_rv_last(4, RV_B))), 0,
+  "  ... gaussian_elim refuses it (0): the documented range refusal");
+var RV_U5 = t_rv_bidiag(5, 0x7D70000000000000, RV_B);
+var RV_X5 = t_rv_fill(alloc(40), 5);
+assert_eq(ganita_mat_least_squares(RV_U5, t_rv_last(5, RV_B), RV_X5), 0 - 2,
+  "least_squares, the 5x5 bidiagonal, x = (2^195, ..., 2^39): -2, the documented range refusal");
+assert_eq(t_rv_filled(RV_X5, 5), 1, "  ... out_x untouched");
+assert_eq(ganita_mat_gaussian_elim(t_rv_augv(RV_U5, t_rv_last(5, RV_B))), 0, "  ... gaussian_elim 0");
+# b's column overflowing again after its move: 2^1023·L_66 | 2^1023, x_i = 2^i, y_65 = 2^1088.
+# Refused (0) though lu factors it; 2^1023·L_65 (y up to 2^1087) is solved exactly.
+var RV_L66 = t_rv_lgrow(66);
+assert_eq(ganita_mat_gaussian_elim(RV_L66), 0, "gaussian_elim(2^1023·L_66 | 2^1023): 0, b's column past 2^1088");
+assert_eq(ganita_mat_lu(t_rv_lmat(66), ganita_mat_new(66, 66), alloc(66 * 8)), 1,
+  "  ... lu factors 2^1023·L_66 (sign 1)");
+var RV_L65 = t_rv_lgrow(65);
+assert_eq(ganita_mat_gaussian_elim(RV_L65), 1, "gaussian_elim(2^1023·L_65 | 2^1023): 1");
+assert_eq(ganita_mat_get(RV_L65, 0, 65) == F64_ONE && ganita_mat_get(RV_L65, 64, 65) == 0x43F0000000000000, 1,
+  "  ... x_0 = 1, x_64 = 2^64, exact");
+# (6) least_squares lifted A below 2^-900 by 2^960 but b only when max|b| <= 2^40, so x' = x·2^-960
+# ran small components through the subnormals. b is now lifted as far as 2^1000 allows.
+# diag(2^-910, 2^-910) | (2^41, 1.1·2^-1022): exact (2^951, 1.1·2^-112), the draft x_1 9.1% off.
+var RV_LF = alloc(16);
+assert_eq(ganita_mat_least_squares(t_m2(0x0710000000000000, 0, 0, 0x0710000000000000),
+    t_arr2(0x4280000000000000, 0x001199999999999A), RV_LF), 0,
+  "least_squares(diag(2^-910, 2^-910), (2^41, 1.1·2^-1022)): 0");
+assert_eq(load64(RV_LF) == 0x7B60000000000000 && load64(RV_LF + 8) == 0x38F199999999999A, 1,
+  "  ... x = (2^951, 1.1·2^-112), the exact x rounded");
+# The 3x2 [[2^-901, 0], [0, 2^-901], [0, 0]] with b = (1.5·2^-1022, 2^41, 0): exact (1.5·2^-121,
+# 2^942); the draft gave x_0 = 0.
+var RV_T32 = ganita_mat_new(3, 2);
+ganita_mat_set(RV_T32, 0, 0, 0x07A0000000000000);
+ganita_mat_set(RV_T32, 1, 1, 0x07A0000000000000);
+var RV_T32X = alloc(16);
+assert_eq(ganita_mat_least_squares(RV_T32, t_arr3(0x0018000000000000, 0x4280000000000000, 0), RV_T32X), 0,
+  "least_squares, the tall 3x2 at 2^-901: 0");
+assert_eq(load64(RV_T32X) == 0x3868000000000000 && load64(RV_T32X + 8) == 0x7AD0000000000000, 1,
+  "  ... x = (1.5·2^-121, 2^942), exact (the draft: x_0 = 0)");
+# A dense one: [[2^-902, 1.5·2^-901], [2^-901, -2^-902], [0, 0]], b = (c, 2c, 2^53) with
+# c = 0x0123456789ABCDEF: exact x = (c·2^902, 0).
+var RV_D32 = ganita_mat_new(3, 2);
+ganita_mat_set(RV_D32, 0, 0, 0x0790000000000000);
+ganita_mat_set(RV_D32, 0, 1, 0x07A8000000000000);
+ganita_mat_set(RV_D32, 1, 0, 0x07A0000000000000);
+ganita_mat_set(RV_D32, 1, 1, 0x8790000000000000);
+var RV_D32X = alloc(16);
+assert_eq(ganita_mat_least_squares(RV_D32, t_arr3(0x0123456789ABCDEF, 0x0133456789ABCDEF, 0x4340000000000000), RV_D32X),
+  0, "least_squares, the dense 3x2 at 2^-901: 0");
+assert_eq(load64(RV_D32X), 0x3983456789ABCDEF, "  ... x_0 = c·2^902, exact (the draft: 1.2e-4 off)");
+# b past 2^1000 enters as b·2^-64, and the draft then solved x' = x·2^-1024: the column
+# (2^-910, 0, 0) with b = (1.1·2^-946, 2^1002, 0), exact x = 1.1·2^-36 (2^1002 is residual), came
+# back 2.2e-5 off. Q^T·b's first word is lifted after the reflections: exact, as 1.3.0 had it.
+var RV_C31 = ganita_mat_new(3, 1);
+ganita_mat_set(RV_C31, 0, 0, 0x0710000000000000);
+var RV_C31X = alloc(8);
+assert_eq(ganita_mat_least_squares(RV_C31, t_arr3(0x04D199999999999A, 0x7E90000000000000, 0), RV_C31X), 0,
+  "least_squares, a column at 2^-910 under b past 2^1000: 0");
+assert_eq(load64(RV_C31X), 0x3DB199999999999A, "  ... x = 1.1·2^-36, exact (the draft: 0x3DB1998000000000)");
+# _linalg_inv_col, called directly: column 0 of inv([[4, 3], [6, 3]]) into the working vector, and
+# again against 2^-64·e_0 — the same words times 2^-64, exactly at this size.
+var RV_IS = alloc(ganita_mat_inv_scratch_bytes(2));
+var RV_IA = t_m2(t_d(4), t_d(3), t_d(6), t_d(3));
+_linalg_inv_lu(RV_IA, 2, RV_IS, 0);
+var RV_IO = ganita_mat_new(2, 2);
+_linalg_inv_solve(2, RV_IS, RV_IO, 0);
+var RV_IW = RV_IS + 16 + 8 * 4 + 8 * 2;
+_linalg_inv_col(2, RV_IS, 0, F64_ONE);
+assert_eq(load64(RV_IW) == ganita_mat_get(RV_IO, 0, 0) && load64(RV_IW + 8) == ganita_mat_get(RV_IO, 1, 0), 1,
+  "_linalg_inv_col(k = 0, one = 1): inv's column 0 in the working vector");
+_linalg_inv_col(2, RV_IS, 0, _LINALG_2M64);
+assert_eq(load64(RV_IW) == f64_mul(ganita_mat_get(RV_IO, 0, 0), _LINALG_2M64)
+  && load64(RV_IW + 8) == f64_mul(ganita_mat_get(RV_IO, 1, 0), _LINALG_2M64), 1,
+  "  ... one = 2^-64: that column times 2^-64");
+# _linalg_inv_moved on two moved factors of (1), LINALG_EPS = 0: out = 0 only checks, 1 for the
+# 2^-1000 corner, 0 for the [[2^-500, 2^100], [0, 2^-500]] one (-2^1100 overflows in m's scale).
+var RV_MS = alloc(ganita_mat_inv_scratch_bytes(4));
+var RV_MD = 0;
+LINALG_EPS = 0;
+var RV_MS1 = _linalg_inv_lu(RV_C3, 3, RV_MS, &RV_MD);
+var RV_MR1 = _linalg_inv_moved(3, RV_MS, 0);
+var RV_MD2 = 0;
+var RV_MS2 = _linalg_inv_lu(RV_CX, 4, RV_MS, &RV_MD2);
+var RV_MR2 = _linalg_inv_moved(4, RV_MS, 0);
+LINALG_EPS = RV_EPS;
+assert_eq(RV_MS1 == 1 && RV_MD == 1 && RV_MR1 == 1, 1,
+  "_linalg_inv_moved: the 2^-1000 corner's factor (sign 1, no swap) is moved, every column checks out: 1");
+assert_eq(RV_MS2 == 1 && RV_MD2 == 1 && RV_MR2 == 0, 1, "  ... the [[2^-500, 2^100], [0, 2^-500]] one's: 0");
 
 var r = assert_summary();

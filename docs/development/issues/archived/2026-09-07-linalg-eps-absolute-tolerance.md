@@ -1,5 +1,16 @@
 # `LINALG_EPS` is an absolute 1e-12, so every singularity verdict depends on the caller's units
 
+> **Corrected at 1.3.1 (2026-12-07).** The 1.2.4 banner below calls the QR half closed. For
+> `least_squares`, and for `qr` on a matrix whose columns differ in scale, it closed only in
+> 1.3.1. 1.2.4 made the reflector skip test relative to the input's *largest entry*, not to the
+> column, so a full-rank column far below max|A| was still skipped: `qr` left R
+> non-triangular, and `least_squares` returned 0 with a finite wrong x (a line fit over
+> nanosecond timestamps). A column that really is degenerate was still skipped and then divided
+> by in back substitution, the `least_squares` defect described below, with status 0: A = 0 gave
+> x = (NaN, +inf). 1.3.1 judges each column against its own norm as well, never skipping one
+> 1.3.0 reflected, and `least_squares` returns -2 for a design that is rank-deficient, or
+> numerically so at `LINALG_EPS`, before writing `out_x`. The rest of the banner stands.
+>
 > ✅ **RESOLVED in ganita 1.2.4** (2026-09-08). `LINALG_EPS` is now a RELATIVE
 > factor, multiplied by a magnitude taken from the data at each use site: the
 > matrix scale for the pivot tests in `lu` and `gaussian_elim`, the input's

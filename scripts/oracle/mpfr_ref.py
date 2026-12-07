@@ -9,8 +9,9 @@
 - **binary32**: the same at 24 bits with binary32's range (emin = -148, emax = 128), for the `ganita_f32_*_cr` tier.
 
 sharira 2.1.1's scripts/oracle/mpfr_ref.py (jantu's, mastishk's, rasayan's, ushma's and kimiya's before it), with the
-sixteen functions of ganita's tier: exp, expm1, ln, log1p, log2, log10, sin, cos, tan, acos, asin, atan2, hypot,
-pow, tanh and sincos. No Python package is needed: MPFR (libmpfr.so.6, MPFR 4.x) is called through ctypes. Stdlib only.
+seventeen functions of ganita's tier: exp, expm1, ln, log1p, log2, log10, sin, cos, tan, acos, asin, atan, atan2,
+hypot, pow, tanh and sincos. No Python package is needed: MPFR (libmpfr.so.6, MPFR 4.x) is called through ctypes.
+Stdlib only.
 """
 import ctypes
 import ctypes.util
@@ -37,7 +38,7 @@ _m.mpfr_get_d.restype = ctypes.c_double
 _m.mpfr_subnormalize.argtypes = [_P, ctypes.c_int, ctypes.c_int]
 _m.mpfr_cmp_d.argtypes = [_P, ctypes.c_double]
 
-_UNARY = ("exp", "expm1", "log", "log1p", "log2", "log10", "sin", "cos", "tan", "acos", "asin", "tanh")
+_UNARY = ("exp", "expm1", "log", "log1p", "log2", "log10", "sin", "cos", "tan", "acos", "asin", "atan", "tanh")
 _BINARY = ("pow", "atan2", "hypot")
 for _name in _UNARY:
     getattr(_m, "mpfr_" + _name).argtypes = [_P, _P, ctypes.c_int]
@@ -114,6 +115,7 @@ def cos(x): return _call(_F64, "cos", (x,))
 def tan(x): return _call(_F64, "tan", (x,))
 def acos(x): return _call(_F64, "acos", (x,))
 def asin(x): return _call(_F64, "asin", (x,))
+def atan(x): return _call(_F64, "atan", (x,))
 def tanh(x): return _call(_F64, "tanh", (x,))
 def atan2(y, x): return _call(_F64, "atan2", (y, x))
 def hypot(x, y): return _call(_F64, "hypot", (x, y))
@@ -138,6 +140,7 @@ def cosf(x): _need32(x); return _call(_F32, "cos", (x,))
 def tanf(x): _need32(x); return _call(_F32, "tan", (x,))
 def acosf(x): _need32(x); return _call(_F32, "acos", (x,))
 def asinf(x): _need32(x); return _call(_F32, "asin", (x,))
+def atanf(x): _need32(x); return _call(_F32, "atan", (x,))
 def tanhf(x): _need32(x); return _call(_F32, "tanh", (x,))
 def atan2f(y, x): _need32(y, x); return _call(_F32, "atan2", (y, x))
 def hypotf(x, y): _need32(x, y); return _call(_F32, "hypot", (x, y))
@@ -166,10 +169,10 @@ def side(name, args, y):
 
 # The binary64 and binary32 references by ganita's function names (`ganita_f64_<name>_cr`, `ganita_f32_<name>_cr`).
 F64 = {"exp": exp, "expm1": expm1, "ln": log, "log1p": log1p, "log2": log2, "log10": log10, "sin": sin, "cos": cos,
-       "tan": tan, "acos": acos, "asin": asin, "tanh": tanh, "atan2": atan2, "hypot": hypot, "pow": pow}
+       "tan": tan, "acos": acos, "asin": asin, "atan": atan, "tanh": tanh, "atan2": atan2, "hypot": hypot, "pow": pow}
 F32 = {"exp": expf, "expm1": expm1f, "ln": logf, "log1p": log1pf, "log2": log2f, "log10": log10f, "sin": sinf,
-       "cos": cosf, "tan": tanf, "acos": acosf, "asin": asinf, "tanh": tanhf, "atan2": atan2f, "hypot": hypotf,
-       "pow": powf}
+       "cos": cosf, "tan": tanf, "acos": acosf, "asin": asinf, "atan": atanf, "tanh": tanhf, "atan2": atan2f,
+       "hypot": hypotf, "pow": powf}
 
 
 def self_checks():
@@ -189,6 +192,10 @@ def self_checks():
     assert asin(1.0) == math.pi / 2 and asin(-1.0) == -math.pi / 2 and bits(asin(-0.0)) == bits(-0.0)
     assert math.isnan(asin(1.5)) and asin(2.0 ** -30) == 2.0 ** -30 and f32_bits(asinf(1.0)) == 0x3FC90FDB
     assert bits(atan2(0.0, 1.0)) == 0 and bits(atan2(-0.0, 1.0)) == bits(-0.0) and atan2(0.0, -1.0) == math.pi
+    assert bits(atan(-0.0)) == bits(-0.0) and atan(math.inf) == math.pi / 2 and atan(-math.inf) == -math.pi / 2
+    assert atan(1.0) == math.pi / 4 and math.isnan(atan(math.nan)) and atan(2.0 ** -30) == 2.0 ** -30
+    assert all(atan(x) == atan2(x, 1.0) for x in (0.1, -0.75, 3.0, 1e300, 5e-324, 2.0 ** -26 * 1.5))
+    assert f32_bits(atanf(1.0)) == 0x3F490FDB and f32_bits(atanf(from_bits32(0x3D8D6B23))) == 0x3D8D31C3
     assert bits(sin(0.0)) == 0 and bits(sin(-0.0)) == bits(-0.0) and math.isnan(sin(math.inf))
     assert hypot(math.inf, math.nan) == math.inf and hypot(3.0, 4.0) == 5.0 and bits(hypot(-0.0, 0.0)) == 0
     assert bits(expm1(-0.0)) == bits(-0.0) and expm1(-math.inf) == -1.0 and bits(log1p(-0.0)) == bits(-0.0)

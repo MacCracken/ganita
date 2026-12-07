@@ -12,7 +12,7 @@
 #
 # Found by tanmatra's Cyrius-port parity harness: the golden row libm::pow(-1.0, f64::MAX),
 # where Rust libm 0.2.16 gives 1.0. Filed with
-# docs/development/issues/2026-11-08-pow-minus-one-huge-even-exponent.md.
+# docs/development/issues/archived/2026-11-08-pow-minus-one-huge-even-exponent.md.
 #
 # Build and run from the ganita repo root:
 #   cyrius build docs/development/issues/repros/2026-11-08-pow-minus-one-huge-even-exponent.cyr /tmp/powm1

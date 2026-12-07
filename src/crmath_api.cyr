@@ -1,37 +1,51 @@
 # ganita crmath_api — the correctly rounded (CR) tier: `ganita_f64_<f>_cr` and `ganita_f32_<f>_cr` (1.3.0).
 #
-# WHAT IT IS. An opt-in tier beside ganita's existing math: sixteen functions, each the IEEE-754
+# WHAT IT IS. An opt-in tier beside ganita's existing math: seventeen functions, each the IEEE-754
 # round-to-nearest-even of the exact mathematical value for EVERY argument (subnormal results, overflow and the
 # C99 Annex F special values included), with the same bits on every target. The existing `ganita_f64_*`,
 # `ganita_f32_*` and stdlib `f64_*` functions keep their bits; a consumer that wants the correctly rounded value
-# calls the `_cr` name. Requested in docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md by
-# the consumers that had each written or vendored a private copy (impetus, kimiya, pravash, ushma, soorat, pramana,
-# rasayan, sharira, bodh; jantu at binary32 too).
+# calls the `_cr` name. Requested in docs/development/issues/archived/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md
+# by the consumers that had each written or vendored a private copy (impetus, kimiya, pravash, ushma, soorat,
+# pramana, rasayan, sharira, bodh; jantu at binary32 too).
 #
 # WHERE IT COMES FROM. The work is in src/crmath.cyr and src/crmath_data.cyr, vendored by scripts/vendor_crmath.py
 # from verified sibling code at its git tags (kimiya 2.0.1: exp, expm1, ln, log10, pow, sin, cos, sincos, atan2,
 # acos; pramana 2.0.1: log1p, tan, log2; ushma 2.0.0: tanh; impetus 2.0.0: hypot; sharira 2.1.1 and jantu 2.0.1: the
 # binary32 narrowing). This file is ganita's own: the public names, asin in both formats (no sibling had one: its
-# section below builds it from kimiya's acos pieces), and the binary32 functions none of the siblings had (expm1,
-# log2, log10, tan, tanh, hypot). Only + − × ÷, f64_sqrt, f64_floor and integer operations: no x87, no
-# stdlib polyfill, so x86_64 and aarch64 give identical bits (scripts/oracle/cr_verify.py checks it).
+# section below builds it from kimiya's acos pieces), atan in both formats (1.3.1: kimiya's atan2 at (x, 1)), and
+# the binary32 functions none of the siblings had (expm1, log2, log10, tan, tanh, hypot). Only + − × ÷, f64_sqrt,
+# f64_floor and integer operations: no x87, no stdlib polyfill, so x86_64 and aarch64 give identical bits
+# (scripts/oracle/cr_verify.py checks it).
 #
 # CALLING CONVENTION. The binary64 functions are typed for typed-code ports: `x: f64` parameters and an `: f64`
-# return (`ganita_f64_sincos_cr`: `(f64, f64)`). ganita's untyped bit-pattern style works unchanged, because a
-# value crosses a typed boundary by its bits, never by conversion: an untyped i64 argument holding an f64's bit
-# pattern lands in the parameter as that f64, and an untyped binding of the result receives the result's bit
-# pattern. So `var y = ganita_f64_exp_cr(xb)` with xb holding bits gives the bits of RN(e^x), and
-# `var y: f64 = ganita_f64_exp_cr(x)` with `x: f64` gives the f64. (Pass a variable or an f64 expression, not a
-# bare integer literal: the compiler warns that a literal keeps its integer bits.) The binary32 functions take
-# `x: f32` parameters and return the binary32 bit pattern in the low 32 bits of an i64, as the rest of ganita's
-# f32 tier does (src/math_f32.cyr); a parameter accepts a typed f32 or an untyped bit pattern alike.
-# tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
+# return (`ganita_f64_sincos_cr`: `(f64, f64)`). The binary32 functions take `x: f32` parameters and return the
+# binary32 bit pattern in the low 32 bits of an i64, as the rest of ganita's f32 tier does (src/math_f32.cyr). How a
+# value crosses a typed boundary depends on its type (cyrius 6.7.18; none of these warns, bar small literals):
+# - An UNTYPED value crosses by its bits, so ganita's untyped bit-pattern style works unchanged: `var y =
+#   ganita_f64_exp_cr(xb)` with xb holding an f64's bit pattern gives the bits of RN(e^x). An untyped argument of a
+#   binary32 function must hold a binary32 pattern: an f64 pattern there is read by its low 32 bits.
+# - That `var y`, a binary64 function's result bound with no annotation, is an F64 binding: passing y on, storing it
+#   and the bit operators (& | ^ << >>) keep its bits, but arithmetic and comparisons with y on the left are binary64
+#   operations, an integer operand read as a bit pattern (`y + 1` leaves y as it is, and draws a warning). For
+#   integer arithmetic on the pattern, take it untyped first: `var yb = load64(&y);`.
+# - A typed F64 (a variable, a float literal, an f64 builtin's or an `: f64` function's result) given to an `: f32`
+#   parameter, or bound to an f32, is NARROWED: rounded to the nearest binary32, ties to even, as f32_from rounds.
+#   (A binary64 result narrowed so is rounded twice: for RN32 call the binary32 function.)
+# - A typed F32 given to an `: f64` parameter, or bound to an f64, is NOT widened: its 32-bit pattern is read as a
+#   binary64 (a tiny positive subnormal), so ganita_f64_exp_cr of a typed f32 0.75 returns 1. Widen with f32_to
+#   first. A binary32 function's i64 result is a bit pattern: bind it untyped or to an f32, never to an f64.
+# - A bare integer literal keeps its integer bits. The compiler warns for a non-zero one below 2^52, in an f32 or an
+#   f64 slot, nested in another call or not; 0 and a literal from 2^52 up (a binary64 pattern) pass silently.
+#   Pass a variable or a float expression.
+# ganita_f64_tanh_fast and ganita_f32_tanh_fast (end of file) are UNTYPED, unlike their `_cr` twins: a typed f64
+# given to ganita_f32_tanh_fast is read by its low 32 bits, not narrowed, and ganita_f64_tanh_fast's result bound to
+# an f32 keeps its low 32 bits. tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
 #
 # ACCURACY, binary64. kimiya's, pramana's and ushma's functions are two-phase (Ziv): a fast path with a proven
 # error bound and a rounding test, then a triple-double accurate path (below 2^-135 relative by its operation
 # count, measured 2^-150), past the hardest-to-round cases known (Lefèvre–Muller: 2^-113 for exp, 2^-118 for ln)
-# or expected over 2^64 arguments (about 2^-117). exp, ln, sin, cos, tan, acos, asin, atan2, expm1, log1p, tanh are
-# transcendental at every algebraic argument where they are not trivially exact, so they have no ties; log2 and
+# or expected over 2^64 arguments (about 2^-117). exp, ln, sin, cos, tan, acos, asin, atan, atan2, expm1, log1p, tanh
+# are transcendental at every algebraic argument where they are not trivially exact, so they have no ties; log2 and
 # log10 are exact only at powers of 2 and 10; pow's exact and midpoint cases are found in integer arithmetic before
 # its accurate path rounds. impetus's hypot decides undecided cases exactly (x² + y² against the candidate's
 # midpoints' squares in 364-bit fixed point), so its exact ties round to even. Evidence: each sibling's MPFR
@@ -48,11 +62,13 @@
 # scripts/oracle/f32_midpoints.py enumerates it over all 2^32 inputs and checks each tie-break against MPFR
 # (scripts/oracle/f32_midpoints.tsv; tests/crmath.tcyr asserts every row and every side function's sign): that is a
 # proof by exhaustion, given the binary64 function's correct rounding. Per function:
-# - exp, expm1, log2, tanh: no binary32 argument has a midpoint binary64 result, so narrowing alone is correct.
-# - ln 8, log1p 11, log10 4, sin 4, cos 8 (sincos both), tan 2, acos 2 midpoint arguments, each tie-broken by the
-#   function's triple-double accurate path stopped before its rounding (`_gcr_<f>_side`) and checked against MPFR.
-#   The ln, log1p, sin, cos and acos lists equal sharira's and jantu's independent scans; expm1, log2, log10, tan
-#   and tanh are new.
+# - exp, expm1, log2, tanh: no binary32 argument has a midpoint binary64 result, so narrowing alone is correct. tanh
+#   narrows ganita_f64_tanh_fast (1.3.1), which is within a binary64 ulp of RN64(tanh x) where RN64(tanh x) is at
+#   least 5 binary64 ulps from every binary32 midpoint, so it narrows alike: identical bits at all 2^32 arguments.
+# - ln 8, log1p 11, log10 4, sin 4, cos 8 (sincos both), tan 2, acos 2, asin 2, atan 2 midpoint arguments, each
+#   tie-broken by the function's triple-double accurate path stopped before its rounding (`_gcr_<f>_side`; atan's is
+#   atan2's at (x, 1)) and checked against MPFR. The exp, ln, log1p, sin, cos and acos lists equal sharira's and
+#   jantu's independent scans; expm1, log2, log10, tan, asin, atan and tanh are new.
 # - hypot: the tie-break is exact (x² + y² against m², all exact in binary64): correct for every pair, ties to even.
 # - pow and atan2 (two arguments, 2^64 pairs, not enumerable): exact results are found exactly (`_gcr_pow_exact`;
 #   atan2's exact tiny quotient on a subnormal midpoint rounds toward zero), and an inexact value on a midpoint is
@@ -161,6 +177,17 @@ fn ganita_f64_asin_cr(x: f64): f64 {
     return r;
 }
 
+# atan x in [−π/2, π/2], correctly rounded: kimiya's correctly rounded atan2 at (x, 1), whose angle is atan x
+# exactly (its fast atan core and rounding test, then its accurate core; Lefèvre and Muller's arctan worst cases
+# are among the test rows). atan(±0) = ±0, atan(±∞) = ±π/2 (rounded), NaN for NaN (the NaN itself). ganita's own
+# name (1.3.1) on kimiya's code; about the cost of ganita_f64_atan2_cr.
+#must_use
+fn ganita_f64_atan_cr(x: f64): f64 {
+    var one: f64 = 1.0;
+    var r: f64 = _gcr_cr_atan2(x, one);
+    return r;
+}
+
 # atan2(y, x), the angle of the point (x, y) in [−π, π], correctly rounded; y first, as ganita_f64_atan2. The C99
 # Annex F special values (signed zeros, ±π and ±π/2 on the axes, ±π/4 and ±3π/4 at infinities); a quotient whose
 # atan lands on a subnormal midpoint rounds toward zero. (kimiya's `_km_cr_atan2`.)
@@ -171,10 +198,23 @@ fn ganita_f64_atan2_cr(y: f64, x: f64): f64 {
 }
 
 # √(x² + y²), correctly rounded, with no intermediate overflow or underflow; an exact midpoint (a Pythagorean triple
-# with a 54-bit odd hypotenuse) rounds to even. +∞ when either is infinite (even with a NaN), else NaN when either
-# is NaN; |x| when y is 0. (impetus's `_im_cr_hypot`.)
+# with a 54-bit odd hypotenuse) rounds to even. +∞ when either is infinite (even with a NaN), else a NaN when either
+# is NaN: x's if x is one, else y's, quieted (sign and payload kept), the same bits on every target (1.3.1: two NaN
+# arguments are settled here, before impetus's x + y, where x86_64 returns the first NaN and aarch64 a signalling
+# one); |x| when y is 0. (impetus's `_im_cr_hypot`.) Its slow path (results below 2^-1021, exact ties, and the rare
+# pairs its phase 1 cannot decide, as hypot(1, 2^-26)) adds 1 to `_gcr_im_hypot_slow_calls`, impetus's TEST
+# INSTRUMENTATION, vendored with it (tests/crmath.tcyr and scripts/oracle/cr_verify.py read it): a plain global, so
+# not thread-safe (concurrent slow-path calls lose counts) and the library's only global written at run time. It
+# never feeds a result; it waits on impetus to move it out of the shipped code.
 #must_use
 fn ganita_f64_hypot_cr(x: f64, y: f64): f64 {
+    var ux = load64(&x);
+    if ((ux & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
+        if ((load64(&y) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
+            var q: f64 = ux | 0x0008000000000000;   # both NaN: x's, quieted by its bits
+            return q;
+        }
+    }
     var r: f64 = _gcr_im_hypot(x, y);
     return r;
 }
@@ -445,7 +485,7 @@ fn ganita_f32_acos_cr(x: f32): i64 {
 # asin x, correctly rounded to binary32, as bits: the correctly rounded binary64 asin, narrowed, and an argument
 # whose binary64 result is a binary32 midpoint settled by the accurate path's sign (_gcr_asin_side). ganita's own
 # (1.3.0), on sharira's method. The scan of all 2^32 arguments (scripts/oracle/f32_midpoints.tsv) finds two:
-# ±0.53213656 (0x3F083A1A), whose binary64 result 0x3FE1F4B650000000 is a midpoint with asin x just below it.
+# ±0.53213656 (0x3F083A1A), whose binary64 result 0x3FE1F4B650000000 is a midpoint with |asin x| just below it.
 #must_use
 fn ganita_f32_asin_cr(x: f32): i64 {
     var xd: f64 = f32_to(x);
@@ -453,6 +493,17 @@ fn ganita_f32_asin_cr(x: f32): i64 {
     if (_gcr_f32_is_mid(y) == 0) { return f32_from(y); }
     var s = _gcr_asin_side(xd, y);
     return _gcr_f32_pick(y, s);
+}
+
+# atan x, correctly rounded to binary32, as bits: sharira's binary32 atan2 at (x, 1), that is the correctly rounded
+# binary64 atan narrowed, and an argument whose binary64 result is a binary32 midpoint settled by the accurate atan
+# core's sign (`_gcr_atan2_side`). The scan of all 2^32 arguments (scripts/oracle/f32_midpoints.tsv) finds two:
+# ±0.069052 (0x3D8D6B23), whose binary64 result 0x3FB1A63850000000 is a midpoint with |atan x| just above it, so
+# 0x3D8D31C3 (ganita_f32_atan rounds it down). ganita's own name (1.3.1); about the cost of ganita_f32_atan2_cr.
+#must_use
+fn ganita_f32_atan_cr(x: f32): i64 {
+    var one: f32 = 1.0;
+    return _gcr_cr_atan2f(x, one);
 }
 
 # atan2(y, x), correctly rounded to binary32, as bits: sharira's `_shar_cr_atan2f`. A binary64 result on a binary32
@@ -490,7 +541,11 @@ fn _gcr_hypotf_side(x: f64, y: f64, m: f64): i64 {
 
 # √(x² + y²), correctly rounded to binary32, as bits: impetus's correctly rounded binary64 hypot of the widened
 # arguments, narrowed, and a binary64 result on a binary32 midpoint settled exactly (_gcr_hypotf_side), so exact
-# ties round to even. The specials are the binary64 function's (+∞ when either is infinite, even with a NaN).
+# ties round to even. The specials are the binary64 function's (+∞ when either is infinite, even with a NaN; else
+# x's NaN if x is one, else y's, quieted: widening quiets both, and of two quiet NaNs every target returns the
+# first). Only a pair phase 1 cannot decide (as hypot(1, 2^-26)) reaches the slow path and its test counter (above).
+# Since 1.3.1 ganita_f32_hypot (src/math_f32.cyr) is correctly rounded by an exact binary32 method and gives these
+# bits on every pair (30,003,267 compared), about 14 times faster; this one stays as the tier's own reference.
 #must_use
 fn ganita_f32_hypot_cr(x: f32, y: f32): i64 {
     var xd: f64 = f32_to(x);
@@ -581,14 +636,25 @@ fn ganita_f32_tan_cr(x: f32): i64 {
     return _gcr_f32_pick(y, s);
 }
 
-# tanh x, correctly rounded to binary32, as bits: the correctly rounded binary64 tanh, narrowed. No tie-break is
-# needed: the scan over all 2^32 arguments found no binary32 midpoint among the binary64 results, so the narrowing is
-# RN32(tanh x) at every argument (ganita's own).
+# tanh x, correctly rounded to binary32, as bits (ganita's own): x itself below 2^-27, ±1 from 10 (tanh 10 is
+# within 2^-27 of 1), and between them ganita_f64_tanh_fast narrowed (1.3.1; the correctly rounded binary64 tanh
+# narrowed before, at about twice the cost on [-3, 3]). Why that is RN32(tanh x): the scan of all 2^32 arguments
+# finds no binary32 midpoint among the values RN64(tanh x), which on [2^-27, 10) stay at least 5 binary64 ulps from
+# every binary32 midpoint (nearest at 0x3AC37DE2); tanh_fast is within 1 binary64 ulp of RN64 (its error is under 1.5
+# ulp), so it narrows as RN64 does. Checked at all 2^32 arguments: the same bits as the 1.3.0 form (NaNs included).
+# Its correctness rests on tanh_fast staying within 4 binary64 ulps of RN64 at binary32 arguments (ADR 0007).
 #must_use
 fn ganita_f32_tanh_cr(x: f32): i64 {
     var xd: f64 = f32_to(x);
-    var y: f64 = _gcr_cr_tanh(xd);
-    return f32_from(y);
+    var ax = load64(&xd) & 0x7FFFFFFFFFFFFFFF;
+    if (ax < 0x3E40000000000000) { return f32_from(xd); }       # |x| < 2^-27, ±0 and subnormals: tanh x rounds to x
+    if (ax >= 0x4024000000000000) {                             # |x| ≥ 10, ±∞ included: ±1
+        if (ax <= 0x7FF0000000000000) {
+            if (load64(&xd) < 0) { return 0xBF800000; }
+            return 0x3F800000;
+        }
+    }
+    return f32_from(ganita_f64_tanh_fast(xd));
 }
 
 # ================================================================
@@ -597,12 +663,12 @@ fn ganita_f32_tanh_cr(x: f32): i64 {
 
 # Cephes' tanh rational for |x| < 0.625, tanh x = x + x·z·P(z)/Q(z), z = x² (Moshier, Cephes
 # Math Library 2.x, tanh.c): P = (P0·z + P1)·z + P2, Q = ((z + Q0)·z + Q1)·z + Q2.
-var _GTF_P0 = 0xBFEEDC5BAAFD6F4B;          # -9.64399179425052238628e-1
-var _GTF_P1 = 0xC058D26A0E26682D;          # -9.92877231001918586564e1
-var _GTF_P2 = 0xC0993AC030580563;          # -1.61468768441708447952e3
-var _GTF_Q0 = 0x405C33F28A581B86;          #  1.12811678491632931402e2
-var _GTF_Q1 = 0x40A176FA0E5535FA;          #  2.23548839060100448583e3
-var _GTF_Q2 = 0x40B2EC102442040C;          #  4.84406305325125486048e3
+const _GTF_P0 = 0xBFEEDC5BAAFD6F4B;        # -9.64399179425052238628e-1
+const _GTF_P1 = 0xC058D26A0E26682D;        # -9.92877231001918586564e1
+const _GTF_P2 = 0xC0993AC030580563;        # -1.61468768441708447952e3
+const _GTF_Q0 = 0x405C33F28A581B86;        #  1.12811678491632931402e2
+const _GTF_Q1 = 0x40A176FA0E5535FA;        #  2.23548839060100448583e3
+const _GTF_Q2 = 0x40B2EC102442040C;        #  4.84406305325125486048e3
 
 # tanh(x), FAST AND NOT CORRECTLY ROUNDED: the opt-in form for activation functions (GELU), where
 # tanh is the per-element cost (filed by attn11, archived/2026-11-09-tanh-cost-on-gelu-consumers.md).
@@ -612,11 +678,16 @@ var _GTF_Q2 = 0x40B2EC102442040C;          #  4.84406305325125486048e3
 #   0.625 <= |x| <= 20  1 - 2/(e^(2|x|) + 1), e^(2|x|) from ganita_f64_exp_cr, the tier's correctly
 #                       rounded exp: plain arithmetic, so every target gives the same bits
 #   |x| > 20            ±1, the correctly rounded value (1 - tanh|x| < 2^-54 from |x| ~ 19.1)
-# Odd bit for bit (computed on |x|, then negated), ±0 kept, ±inf → ±1, a NaN returned as itself.
-# ACCURACY, measured against MPFR over 2,000,000 arguments (a third of them within 2^-44 of the 0.625 cut): at
-# most 0.83 ulp below 0.625, 1.33 ulp on [0.625, 2) and 0.55 ulp above, where ganita_f64_tanh reaches 2.09 ulp on
-# the same arguments. So it is always within 1 ulp of ganita_f64_tanh_cr (tests/ganita.tcyr checks 4,001 points).
-# It is not correctly rounded: about 4 % of arguments below 0.625 and 20 % on [0.625, 2) are 1 ulp off.
+# Odd bit for bit (computed on |x|, then negated), ±0 kept, ±inf → ±1, a NaN returned as itself. Untyped: bit
+# patterns in and out, unlike the `_cr` functions (the header's CALLING CONVENTION), as ganita_f64_tanh.
+# ACCURACY: at most 0.95 ulp below 0.625, 1.35 ulp on [0.625, 2) and 0.57 ulp above. These are first-order error
+# bounds (0.947 just below atanh(1/2), where the result's ulp halves; 1.3452 at 0.625; 0.5625 as e^(2|x|) passes 63),
+# attained against MPFR to 0.914 at 0x3FE16DCF3DF40FFD, 1.3448 at 0x3FE4000000193037 and 0.5618 at
+# 0x40009592C61714A6; scripts/oracle/gen_crmath_tests.py checks its rows, those three included, against the figures
+# here. (1.3.0 gave 0.83, 1.33 and 0.55: maxima of a 2,000,000-argument sample, which the tails exceed.)
+# ganita_f64_tanh reaches 2.18 ulp. Every bound is under 1.5 ulp, so it is always within 1 ulp of
+# ganita_f64_tanh_cr. It is not correctly rounded: about 4 % of arguments below 0.625 and 20 % on [0.625, 2) are
+# 1 ulp off (the 1.3.0 sample).
 # COST, x86_64, pinned, net of the loop: 52–54 ns over GELU's [-3, 3] (ganita_f64_tanh 96–99 ns, 1.2.4's quotient of
 # two f64_exp builtins 49–51 ns), 37 ns on [0.001, 1) and 62 ns from 1 to 20.
 #must_use
@@ -641,9 +712,11 @@ fn ganita_f64_tanh_fast(x): i64 {
 
 # tanh x in binary32, FAST: ganita_f64_tanh_fast widened and narrowed (1.3.0, ADR 0007), the binary32 result as
 # bits like the rest of the f32 tier. It is CORRECTLY ROUNDED for every binary32 argument: it equals
-# ganita_f32_tanh_cr on all 2,139,095,041 non-negative ones up to +inf, checked exhaustively at 1.3.0, and both are
-# odd bit for bit. (The binary64 error above, at most 1.83 binary64 ulp from RN64, never crosses a binary32 midpoint.)
-# It costs about half of ganita_f32_tanh_cr.
+# ganita_f32_tanh_cr at all 2^32 inputs, NaNs included (checked at 1.3.0 and again at 1.3.1, when
+# ganita_f32_tanh_cr came to be built on it), and both are odd bit for bit. (The binary64 result is within 1
+# binary64 ulp of RN64, which never crosses a binary32 midpoint.) Untyped like its binary64 form: give it a binary32
+# pattern or a typed f32, never a typed f64 (read by its low 32 bits). It costs what ganita_f32_tanh_cr does between
+# 2^-27 and 10, and more outside, where ganita_f32_tanh_cr returns at once.
 #must_use
 fn ganita_f32_tanh_fast(x): i64 {
     return f32_from(ganita_f64_tanh_fast(f32_to(x)));

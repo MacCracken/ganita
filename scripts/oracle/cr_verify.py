@@ -2,22 +2,22 @@
 and aarch64.
 
     python3 -I -B scripts/oracle/cr_verify.py                       # every function, ELF then aarch64 (qemu)
-    python3 -I -B scripts/oracle/cr_verify.py --only exp,hypotf     # a subset of the thirty functions
+    python3 -I -B scripts/oracle/cr_verify.py --only exp,hypotf     # a subset of the thirty-four functions
     python3 -I -B scripts/oracle/cr_verify.py --targets elf         # one target
     python3 -I -B scripts/oracle/cr_verify.py --work DIR            # driver source, binaries and job files in DIR
                                                                     # (default build/cr-verify)
     python3 -I -B scripts/oracle/cr_verify.py --only ln --tamper ln # self-test: must report mismatches and exit 1
 
 The functions: `ganita_f64_<f>_cr` for f = exp, expm1, ln, log1p, log2, log10, sin, cos, sincos, tan, acos, asin,
-atan2, hypot, pow and tanh (names here as is), and `ganita_f32_<f>_cr` (names with an `f`: expf … tanhf). Exit
-status 1 on any mismatch, fast/full disagreement, midpoint-test disagreement or cross-target difference; 2 on a build or run
-failure.
+atan, atan2, hypot, pow and tanh (names here as is), and `ganita_f32_<f>_cr` (names with an `f`: expf … tanhf). Exit
+status 1 on any mismatch, fast/full disagreement, midpoint-test disagreement or cross-target difference, or a binary64
+function that never fell back to its accurate path; 2 on a build or run failure.
 
 sharira 2.1.1's scripts/oracle/cr_verify.py (mastishk's, rasayan's, ushma's and kimiya's before it), adapted to
-ganita's sixteen functions in both formats. This is a faithfulness check of the vendored copy, sized to that job: the
-siblings already ran 10^6 arguments per function per target. Its argument families are the siblings' own, copied
-(seeded with random.Random, deterministic), and then cut to about TARGET64 arguments per binary64 function and
-TARGET32 per binary32 function, every special and hard case kept:
+ganita's seventeen functions in both formats (sixteen at 1.3.0; atan joined at 1.3.1). This is a faithfulness check
+of the vendored copy, sized to that job: the siblings already ran 10^6 arguments per function per target. Its
+argument families are the siblings' own, copied (seeded with random.Random, deterministic), and then cut to about
+TARGET64 arguments per binary64 function and TARGET32 per binary32 function, every special and hard case kept:
 - sharira's (kimiya 2.0.1's): exp, ln and log10 (`args_log`, powers of 10 included), sin, cos, sincos and tan
   (`args_sc`: near k·π/2, the closest doubles to k·π/2 per binade, Payne–Hanek's huge arguments, the published hard
   cases), acos, atan2 (every exponent difference, subnormal and exact quotients), pow (Hubrecht–Jeannerod–
@@ -25,7 +25,9 @@ TARGET32 per binary32 function, every special and hard case kept:
   sincosf, acosf, atan2f and powf;
 - kimiya 2.0.1's `args_expm1`; bodh 2.0.1's `args_tanh` (ushma's), `args_log1p` and `args_log2` (its own);
 - ganita's own: asin and asinf (1.3.0: acos's families, with the 2^-26 edge of asin's x-itself range and the
-  ±1/√2 branch point), hypot (exact results and exact midpoints from Pythagorean triples, every exponent difference,
+  ±1/√2 branch point), atan and atanf (1.3.1: atan2's families at (x, 1): Lefèvre–Muller's arctan worst cases, every
+  binade, atan2's tiny-quotient and π/2 ends, the atan table's j/256 points), hypot (exact results and exact
+  midpoints from Pythagorean triples, every exponent difference,
   subnormal and first-binade results, the overflow end), and the binary32 families of the functions new to the
   binary32 tier (expm1f, log1pf, log2f, log10f, tanf, tanhf, hypotf), a near-midpoint screen of pairs for powf,
   atan2f and hypotf, and every midpoint argument of scripts/oracle/f32_midpoints.tsv (all 2^32 inputs of the
@@ -34,8 +36,12 @@ Each binary64 function gets the full result (the public name) compared with MPFR
 N_ACC of the arguments plus the special+hard section (`_gcr_cr_<f>_acc`; hypot: impetus's fixed-point slow path
 `_gcr_im_hypot_slow` called on the scaled operands as `_gcr_im_hypot` would); the fast path checked against the full
 result wherever its rounding test passes (hypot: phase 1, read off `_gcr_im_hypot_slow_calls`); and the same bits and
-flags on every target. Each binary32 function gets its bits against MPFR at 24 bits, the binary64 result it narrows
-against MPFR at 53, and the driver's midpoint test (`_gcr_f32_is_mid`) against this script's.
+flags on every target. Every binary64 function's special section carries scripts/oracle/gen_crmath_tests.py's DISPATCH
+arguments, where the fast path's test fails, and a run in which the public name never fell back to its accurate path
+fails (1.3.1: log2's and log10's random families had not reached it). Each binary32 function gets its bits against
+MPFR at 24 bits, the binary64 result it narrows against MPFR at 53, and the driver's midpoint test
+(`_gcr_f32_is_mid`) against this script's. The two-argument specials include signalling NaNs and NaN payloads, so the
+cross-target comparison sees which NaN each target returns (1.3.1: hypot's NaN pair).
 
 The driver is generated into --work and built with `cyrius build` (any compiler warning fails it). Targets run one
 at a time (one qemu at a time), and every target must give the same bits and flags as the first. Stdlib only,
@@ -65,6 +71,7 @@ def _load(name):
 
 mpfr_ref = _load("mpfr_ref")
 M = mpfr_ref
+GEN = _load("gen_crmath_tests")   # its DISPATCH arguments (the fast path's test fails at each)
 
 # (id, name, public entry, accurate entry (None for binary32), MPFR references (one per output), glibc
 # names). Ids are kimiya's for binary64 where it has one (10: its probe-only sincos), ganita's for tan (11) and
@@ -82,6 +89,7 @@ FUNCS64 = [
     (11, "tan", (M.tan,), ("tan",)),
     (9, "acos", (M.acos,), ("acos",)),
     (13, "asin", (M.asin,), ("asin",)),
+    (14, "atan", (M.atan,), ("atan",)),
     (8, "atan2", (M.atan2,), ("atan2",)),
     (12, "hypot", (M.hypot,), ("hypot",)),
     (5, "pow", (M.pow,), ("pow",)),
@@ -89,12 +97,12 @@ FUNCS64 = [
 ]
 REF32 = {"exp": (M.expf,), "expm1": (M.expm1f,), "ln": (M.logf,), "log1p": (M.log1pf,), "log2": (M.log2f,),
          "log10": (M.log10f,), "sin": (M.sinf,), "cos": (M.cosf,), "sincos": (M.sinf, M.cosf), "tan": (M.tanf,),
-         "acos": (M.acosf,), "asin": (M.asinf,), "atan2": (M.atan2f,), "hypot": (M.hypotf,), "pow": (M.powf,),
-         "tanh": (M.tanhf,)}
+         "acos": (M.acosf,), "asin": (M.asinf,), "atan": (M.atanf,), "atan2": (M.atan2f,), "hypot": (M.hypotf,),
+         "pow": (M.powf,), "tanh": (M.tanhf,)}
 FUNCS = []
 for _fid, _n, _refs, _gl in FUNCS64:
     _pub = "sincos" if _n == "sincos" else _n
-    _core = {"hypot": "_gcr_im_hypot"}.get(_n, f"_gcr_cr_{_n}")
+    _core = {"hypot": "_gcr_im_hypot", "atan": "_gcr_cr_atan2"}.get(_n, f"_gcr_cr_{_n}")   # atan: atan2 at (x, 1)
     FUNCS.append((_fid, _n, f"ganita_f64_{_pub}_cr", "crv_hypot_slow" if _n == "hypot" else _core + "_acc", _refs,
                   _gl))
 for _fid, _n, _refs, _gl in FUNCS64:
@@ -375,9 +383,14 @@ def args_sc(rng, lim):
     ]
 
 
+# NaNs with payloads, signalling ones among them (Python keeps their bits), for the two-argument specials: the
+# cross-target comparison is exact, so it sees which of two NaNs a target returns.
+NANS = [fb(0x7FF8000000000AAA), fb(0xFFF8000000000123), fb(0x7FF0000000000BBB), fb(0xFFF4000000000DDD)]
+
+
 def atan2_specials():
     vals = [0.0, -0.0, fb(1), -fb(1), 1.0, -1.0, 2.0, -0.5, fb(0x7FEFFFFFFFFFFFFF), -fb(0x7FEFFFFFFFFFFFFF),
-            INF, -INF, NAN, 3.0, -3.0, 2.0 ** -1022, -(2.0 ** -1022), 1e300, -1e-300]
+            INF, -INF, NAN, 3.0, -3.0, 2.0 ** -1022, -(2.0 ** -1022), 1e300, -1e-300] + NANS
     return [(y, x) for y in vals for x in vals]
 
 
@@ -502,6 +515,51 @@ def args_asin(rng, lim):
     ]
 
 
+def args_atan(rng, lim):
+    """ganita's own (1.3.1): atan2's families at (x, 1). atan2 reduces |x| ≤ 1 to the quotient |x|/1 and |x| > 1 to
+    1/|x| (π/2 minus), with the atan table at j/256 and a tiny-quotient branch below 2^-59; Lefèvre and Muller's
+    arctan worst cases (HARD_ATAN) and their neighbours."""
+    sp = list(SPECIALS) + HARD_ATAN + [-h for h in HARD_ATAN] + [ulps(h, d) for h in HARD_ATAN for d in range(-5, 6)]
+    edges = []
+    for v in (2.0 ** -59, 2.0 ** -60, 2.0 ** -26, 2.0 ** -25, 1.0, 2.0 ** 59, 2.0 ** 60, 2.0 ** 53):
+        edges += around(v, 300) + around(-v, 300)
+    jpts = []
+    for _ in range(40_000):                      # |x| or 1/|x| near (j + 1/2)/256 and j/256
+        j = rng.randint(1, 255)
+        for z in ((j + 0.5) / 256, j / 256 + 2.0 ** -rng.uniform(20, 52)):
+            jpts.append(math.copysign(z, rng.random() - 0.5))
+            jpts.append(math.copysign(1.0 / z, rng.random() - 0.5))
+    return [
+        ("special+hard", sp),
+        ("binade-uniform", binade_uniform(rng, 300_000, -1074, 1023)),
+        ("[-10, 10]", [rng.uniform(-10.0, 10.0) for _ in range(150_000)]),
+        ("near 0 and the x-itself end", [math.copysign(2.0 ** -rng.uniform(15, 65), rng.random() - 0.5)
+                                         for _ in range(60_000)] + edges),
+        ("|x| or 1/|x| near j/256", jpts),
+        ("huge |x|, the pi/2 end", [math.copysign(2.0 ** rng.uniform(20, 1023), rng.random() - 0.5)
+                                    for _ in range(40_000)]),
+    ]
+
+
+def args_atanf(rng, lim):
+    """ganita's own (1.3.1): atanf's families, with every midpoint argument of the scan (added by gen_args)."""
+    sp = list(SPECIALS32) + [s * v for v in (2.0 ** -12, 2.0 ** -13, 1.0, 2.0 ** 12, 2.0 ** 24, F32_MAX)
+                             for s in (1.0, -1.0)]
+    jpts = []
+    for _ in range(5_000):
+        j = rng.randint(1, 255)
+        for z in ((j + 0.5) / 256, j / 256 + 2.0 ** -rng.uniform(10, 23)):
+            jpts.append(f32(math.copysign(z, rng.random() - 0.5)))
+            jpts.append(f32(math.copysign(1.0 / z, rng.random() - 0.5)))
+    return [
+        ("special+hard", sp),
+        ("binade-uniform", binade_uniform32(rng, 60_000, -149, 127)),
+        ("[-20, 20]", [f32(rng.uniform(-20.0, 20.0)) for _ in range(20_000)]),
+        ("near +-1", around32(1.0, 3000) + around32(-1.0, 3000)),
+        ("|x| or 1/|x| near j/256", jpts),
+    ]
+
+
 def args_acos(rng, lim):
     sp = list(SPECIALS) + [ulps(2.0 ** -56, d) for d in range(-3, 4)] + [-ulps(2.0 ** -56, d) for d in range(-3, 4)] + \
         [1.0000000000000002, -1.0000000000000002, 2.0, -2.0] + HARD_ACOS + [-h for h in HARD_ACOS] + \
@@ -564,7 +622,7 @@ def pow_specials():
     ys = [0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 0.5, -0.5, 2.5, -2.5, INF, -INF, NAN,
           fb(0x7FEFFFFFFFFFFFFF), -fb(0x7FEFFFFFFFFFFFFF), 2.0 ** 53, 2.0 ** 53 + 2, 2.0 ** 53 - 1,
           -(2.0 ** 53 - 1), 2.0 ** 64, 2.0 ** 63 + 2 ** 11, fb(1), -fb(1), 1e-300, 1075.0, -1075.0]
-    return [(x, y) for x in xs for y in ys]
+    return [(x, y) for x in xs + NANS for y in ys + NANS]
 
 
 def args_pow(rng, lim):
@@ -1015,7 +1073,8 @@ def args_hypot(rng, lim):
     exponent difference; the filing's |x|, |y| < 10; results in the first normal binade and below (the slow path's
     subnormal grid); the overflow end; b/a at the 2^-54 switch."""
     sp = [0.0, -0.0, INF, -INF, NAN, fb(1), -fb(1), fb(0x0010000000000000), fb(0x000FFFFFFFFFFFFF),
-          fb(0x7FEFFFFFFFFFFFFF), -fb(0x7FEFFFFFFFFFFFFF), 1.0, -1.0, 3.0, 4.0, 0.5, 2.0 ** -1022, 1e300, 1e-300]
+          fb(0x7FEFFFFFFFFFFFFF), -fb(0x7FEFFFFFFFFFFFFF), 1.0, -1.0, 3.0, 4.0, 0.5, 2.0 ** -1022, 1e300,
+          1e-300] + NANS
     special = [(x, y) for x in sp for y in sp] + [(3.0, 4.0), (5.0, 12.0), (2.0 ** 1023, 2.0 ** 1023),
                                                    (fb(3), fb(4)), (1.0, 2.0 ** -54), (1.0, ulps(2.0 ** -54, 1))]
     exact = []
@@ -1199,20 +1258,22 @@ SCREEN32 = {
     "tanf": ((math.tan,), -12, 6, True),
     "acosf": ((math.acos,), -30, -1, True),
     "asinf": ((math.asin,), -30, -1, True),
+    "atanf": ((math.atan,), -30, 30, True),
     "tanhf": ((math.tanh,), -12, 4, True),
 }
 SEEDS = {"exp": 1001, "expm1": 1002, "ln": 1004, "log10": 1005, "pow": 1006, "sin": 1007, "cos": 1008,
-         "sincos": 1007, "atan2": 1009, "acos": 1010, "asin": 1013, "tan": 1011, "hypot": 1012, "tanh": 1040,
+         "sincos": 1007, "atan2": 1009, "acos": 1010, "asin": 1013, "atan": 1014, "tan": 1011, "hypot": 1012,
+         "tanh": 1040,
          "log1p": 1041,
          "log2": 1042}       # kimiya's, bodh's and ganita's; sincos on sin's arguments; binary32: + 6100
 ARGS64 = {"exp": args_exp, "expm1": args_expm1, "ln": args_log, "log10": args_log, "pow": args_pow,
           "sin": args_sc, "cos": args_sc, "sincos": args_sc, "tan": args_sc, "atan2": args_atan2, "acos": args_acos,
-          "asin": args_asin,
+          "asin": args_asin, "atan": args_atan,
           "hypot": args_hypot, "tanh": args_tanh, "log1p": args_log1p, "log2": args_log2}
 ARGS32 = {"expf": args_expf, "expm1f": args_expm1f, "logf": args_logf, "log1pf": args_log1pf, "log2f": args_log2f,
           "log10f": args_log10f, "sinf": args_sc32, "cosf": args_sc32, "sincosf": args_sc32, "tanf": args_tanf,
-          "acosf": args_acosf, "asinf": args_asinf, "atan2f": args_atan2f_g, "hypotf": args_hypotf, "powf": args_powf_g,
-          "tanhf": args_tanhf}
+          "acosf": args_acosf, "asinf": args_asinf, "atanf": args_atanf, "atan2f": args_atan2f_g, "hypotf": args_hypotf,
+          "powf": args_powf_g, "tanhf": args_tanhf}
 
 
 def cut(rng, sections, target):
@@ -1235,6 +1296,8 @@ def gen_args(f, lim, quick):
     fid, name = f[0], f[1]
     if fid < 100:
         sections = ARGS64[name](random.Random(SEEDS[name]), lim)
+        disp = [tuple(fb(w) for w in a) if isinstance(a, tuple) else fb(a) for a in GEN.DISPATCH[name]]
+        sections[0] = (sections[0][0], sections[0][1] + disp)
         sections = cut(random.Random(SEEDS[name] + 1), sections, TARGET64 // (QUICK_DIV if quick else 1))
     else:
         base = NAME64[fid]
@@ -1296,7 +1359,7 @@ fn crv_arity(fid): i64 {
     var b = fid % 100;
     if (b == 5 || b == 8 || b == 12) { return 2; }
     if (b == 0 || b == 2 || b == 3 || b == 4 || b == 6 || b == 7 || b == 9 || b == 10 || b == 11) { return 1; }
-    if (b == 13) { return 1; }
+    if (b == 13 || b == 14) { return 1; }
     if (b == 40 || b == 41 || b == 42) { return 1; }
     return 0;
 }
@@ -1363,6 +1426,10 @@ fn crv_run(fid, mode, a: f64, b: f64): (f64, f64, i64) {
         if (fid == 8) { z = _gcr_cr_atan2_acc(a, b); }
         if (fid == 9) { z = _gcr_cr_acos_acc(a); }
         if (fid == 13) { z = _gcr_cr_asin_acc(a); }
+        if (fid == 14) {
+            var one: f64 = 1.0;
+            z = _gcr_cr_atan2_acc(a, one);
+        }
         if (fid == 11) { z = _gcr_cr_tan_acc(a); }
         if (fid == 12) { z = crv_hypot_slow(a, b); }
         if (fid == 40) { z = _gcr_cr_tanh_acc(a); }
@@ -1432,6 +1499,13 @@ fn crv_run(fid, mode, a: f64, b: f64): (f64, f64, i64) {
         var f14, o14 = _gcr_cr_asin_fast(a);
         rf = f14;
         ok = o14;
+    }
+    if (fid == 14) {
+        r = ganita_f64_atan_cr(a);
+        var one14: f64 = 1.0;
+        var f15, o15 = _gcr_cr_atan2_fast(a, one14);
+        rf = f15;
+        ok = o15;
     }
     if (fid == 11) {
         r = ganita_f64_tan_cr(a);
@@ -1549,6 +1623,10 @@ fn crv_f32(fid, a, b, r, w): i64 {
     if (fid == 113) {
         rb = ganita_f32_asin_cr(xf);
         y = ganita_f64_asin_cr(xd);
+    }
+    if (fid == 114) {
+        rb = ganita_f32_atan_cr(xf);
+        y = ganita_f64_atan_cr(xd);
     }
     if (fid == 111) {
         rb = ganita_f32_tan_cr(xf);
@@ -1846,6 +1924,10 @@ def check64(work, targets, f, xs, acc, spans, t0, tally):
               f"[{t_run:.0f} s]")
         tally.append((name, t, len(xs), len(bad), len(acc), len(bad_acc), xdiff))
         failed |= bool(bad or bad_acc or bad_fast or xdiff)
+        if slow == 0:
+            print(f"  NEVER FELL BACK: {full} took its fast path at every argument on {t}, so its accurate path was "
+                  "not tested through the public name (gen_crmath_tests.py's DISPATCH should prevent this)")
+            failed = True
         if t == targets[0]:
             rates = [f"{tag} {(b - a) - sum(flags[a:b])}/{b - a}" for tag, a, b in spans]
             print("         fallbacks by section: " + "; ".join(rates))

@@ -15,9 +15,10 @@ counts them on a line of their own.
   - `scripts/oracle/cr_verify.py` against MPFR 4.2.2: about 250,000 arguments per binary64 function plus about
     20,000 with the accurate path forced, and 112,000–121,000 per binary32 function. 0 mismatches, with bits and
     fast-path flags identical on x86_64 and aarch64.
-  - An exhaustive 2^32 midpoint scan for the eleven one-argument binary32 functions: exp, expm1, log2 and tanh have
-    no midpoint; the others' midpoints are tie-broken, and each is checked against MPFR.
-  - 7,471 assertions in `tests/crmath.tcyr`.
+  - An exhaustive 2^32 midpoint scan for the twelve one-argument binary32 functions (corrected at 1.3.1: this line
+    said eleven, and 1.3.0's scan covered twelve): exp, expm1, log2 and tanh have no midpoint; the others' midpoints
+    are tie-broken, and each is checked against MPFR.
+  - 7,751 assertions in `tests/crmath.tcyr` (corrected at 1.3.1: this line said 7,471, and 1.3.0's suite ran 7,751).
 - **Costs** (x86_64, pinned, binary64 / binary32 ns):
   - exp 49 / 59, expm1 52 / 52, ln 58 / 70, log1p 94 / 107, log2 117 / 113, log10 75 / 88;
   - sin 92 / 100, cos 94 / 105, sincos 127 / 143, tan 189 / 195, acos 149 / 164;

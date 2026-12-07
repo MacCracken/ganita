@@ -36,15 +36,31 @@
 # 1.2.6 and recorded in docs/adr/0002-element-cap-is-policy.md, which also says
 # when to revisit it. tests/ganita.tcyr pins the value, and pins that it stays at
 # or below what a single allocation can hold.
-var GANITA_MAT_MAX_ELEMS = 33554430;
+#
+# ⚠ A `const` AS OF 1.3.1. It was a `var`, and the guard above is only as good as
+# the value: one runtime `GANITA_MAT_MAX_ELEMS = 0x7FFFFFFFFFFFFFFF`, or a second
+# top-level `var` of the same name ("last definition wins"), let
+# ganita_mat_new(2^30, 2^31) wrap 16 + rows*cols*8 to 16 bytes and zero-fill off the
+# heap. The compiler now refuses an assignment, an address-of and a redeclaration, so
+# changing the policy is an edit here and a superseding ADR, as ADR 0002 says.
+const GANITA_MAT_MAX_ELEMS = 33554430;
+
+# The NaN this module and linalg.cyr CREATE (1.3.1): the f64 failure value of trace,
+# det, condition, frobenius, max_norm and dot, and nothing else. It used to be
+# f64_div(0, 0), whose sign is the target's choice (0xFFF8... on x86_64, 0x7FF8... on
+# aarch64); this is the same quiet NaN on every target, the correctly rounded tier's
+# and Rust's f64::NAN. A NaN that IEEE arithmetic produces from the caller's values
+# (a NaN entry carried through, inf - inf, 0·inf) is still whatever the target's
+# arithmetic produces.
+const _GANITA_MAT_QNAN = 0x7FF8000000000000;
 
 # Allocate WITHOUT the zero fill — internal use only.
 #
 # ganita_mat_new's zero fill is part of its public contract: a fresh matrix reads
-# as zeros. But nine callers inside this module and linalg.cyr write every
-# element immediately afterwards, so for them the fill is a second full pass over
-# the buffer that nothing can observe. This keeps the CWE-190 guard — which is
-# the part that matters — and skips only the fill.
+# as zeros. But many callers in this module and linalg.cyr write every element
+# immediately afterwards, so for them the fill is a second full pass over the
+# buffer that nothing can observe. This keeps the CWE-190 guard — which is the part
+# that matters — and skips only the fill.
 #
 # ⚠ Use this ONLY where every element is provably written before any read. The
 # guard is identical; the memory is not zeroed.
@@ -70,25 +86,34 @@ fn ganita_mat_new(rows, cols): i64 {
     if (m == 0) { return 0; }
     store64(m, rows);
     store64(m + 8, cols);
-    var i = 0;
-    while (i < rows * cols) {
-        store64(m + 16 + i * 8, 0);
-        i = i + 1;
+    var p = m + 16;
+    var e = m + sz;
+    while (p < e) {
+        store64(p, 0);
+        p = p + 8;
     }
     return m;
 }
 
-# Get number of rows
+# Get number of rows.
+# ⚠ UNCHECKED, like ganita_mat_get / ganita_mat_set below: it loads the header word
+# and nothing else, so a null m is a read of address 0 (SIGSEGV). It is the accessor
+# every function here calls first; the public functions test their own arguments for
+# null before they call it (1.3.1). A caller holding a pointer that may be null tests it.
 fn ganita_mat_rows(m): i64 { return load64(m); }
-# Get number of columns
+# Get number of columns. ⚠ UNCHECKED — see ganita_mat_rows.
 fn ganita_mat_cols(m): i64 { return load64(m + 8); }
 
 # Get element at (row, col) — returns f64 bit pattern.
 #
-# ⚠ UNCHECKED BY DESIGN, and the only function pair here that is. This computes
-# `m + 16 + (r*cols + c)*8` and dereferences it with no bounds test, because it
-# sits inside every inner loop in linalg.cyr and a per-element branch there is
-# measurable where a per-call one is not. Two consequences a caller owns:
+# ⚠ UNCHECKED BY DESIGN, like ganita_mat_set and the header accessors
+# ganita_mat_rows / ganita_mat_cols above; every other function here checks its
+# arguments. This computes
+# `m + 16 + (r*cols + c)*8` and dereferences it with no bounds test, because it is
+# the per-element accessor: a caller's loop calls it once per element, where a
+# per-element branch is measurable and a per-call one is not. (linalg.cyr's own
+# factor and solve loops walk row pointers instead as of 1.3.1 — see POINTER POLICY
+# below — and keep it for setup and cold paths.) Two consequences a caller owns:
 # an out-of-range (r, c) is an out-of-bounds read (CWE-125), and for very large
 # r the product `r * cols + c` can itself wrap i64 (CWE-190) and land anywhere.
 # Validate `0 <= r < rows` and `0 <= c < cols` yourself before indexing from
@@ -120,15 +145,21 @@ fn ganita_mat_identity(n): i64 {
     return m;
 }
 
-# Create a matrix from a flat array of f64 values. Propagates null from
-# ganita_mat_new for non-positive / overflow-prone dims (CWE-190 guard).
+# Create a matrix from a flat array of rows*cols f64 values (the caller guarantees that
+# length; a flat array carries none). Returns 0 (null) for a null data, before anything
+# is allocated (1.3.1: it was dereferenced), and propagates ganita_mat_new's null for
+# non-positive / overflow-prone dims (CWE-190 guard).
 fn ganita_mat_from(rows, cols, data): i64 {
+    if (data == 0) { return 0; }
     var m = _ganita_mat_new_raw(rows, cols);
     if (m == 0) { return 0; }
-    var i = 0;
-    while (i < rows * cols) {
-        store64(m + 16 + i * 8, load64(data + i * 8));
-        i = i + 1;
+    var p = m + 16;
+    var e = p + rows * cols * 8;
+    var q = data;
+    while (p < e) {
+        store64(p, load64(q));
+        p = p + 8;
+        q = q + 8;
     }
     return m;
 }
@@ -146,12 +177,15 @@ fn ganita_mat_add(a, b): i64 {
     if ((ganita_mat_rows(b) != rows) || (ganita_mat_cols(b) != cols)) { return 0; }
     var c = _ganita_mat_new_raw(rows, cols);
     if (c == 0) { return 0; }
-    var i = 0;
-    while (i < rows * cols) {
-        var va = load64(a + 16 + i * 8);
-        var vb = load64(b + 16 + i * 8);
-        store64(c + 16 + i * 8, f64_add(va, vb));
-        i = i + 1;
+    var pa = a + 16;
+    var pb = b + 16;
+    var pc = c + 16;
+    var e = pc + rows * cols * 8;
+    while (pc < e) {
+        store64(pc, f64_add(load64(pa), load64(pb)));
+        pa = pa + 8;
+        pb = pb + 8;
+        pc = pc + 8;
     }
     return c;
 }
@@ -166,12 +200,15 @@ fn ganita_mat_sub(a, b): i64 {
     if ((ganita_mat_rows(b) != rows) || (ganita_mat_cols(b) != cols)) { return 0; }
     var c = _ganita_mat_new_raw(rows, cols);
     if (c == 0) { return 0; }
-    var i = 0;
-    while (i < rows * cols) {
-        var va = load64(a + 16 + i * 8);
-        var vb = load64(b + 16 + i * 8);
-        store64(c + 16 + i * 8, f64_sub(va, vb));
-        i = i + 1;
+    var pa = a + 16;
+    var pb = b + 16;
+    var pc = c + 16;
+    var e = pc + rows * cols * 8;
+    while (pc < e) {
+        store64(pc, f64_sub(load64(pa), load64(pb)));
+        pa = pa + 8;
+        pb = pb + 8;
+        pc = pc + 8;
     }
     return c;
 }
@@ -184,10 +221,13 @@ fn ganita_mat_scale(a, scalar): i64 {
     var cols = ganita_mat_cols(a);
     var c = _ganita_mat_new_raw(rows, cols);
     if (c == 0) { return 0; }
-    var i = 0;
-    while (i < rows * cols) {
-        store64(c + 16 + i * 8, f64_mul(load64(a + 16 + i * 8), scalar));
-        i = i + 1;
+    var pa = a + 16;
+    var pc = c + 16;
+    var e = pc + rows * cols * 8;
+    while (pc < e) {
+        store64(pc, f64_mul(load64(pa), scalar));
+        pa = pa + 8;
+        pc = pc + 8;
     }
     return c;
 }
@@ -204,7 +244,7 @@ fn ganita_mat_scale(a, scalar): i64 {
 # neighbouring allocation into every element at small sizes, and SIGSEGV at
 # large ones. The check is one load and one compare per CALL, outside the
 # O(m*n*k) triple loop — it does not belong inside ganita_mat_get, which this
-# loop invokes twice per multiply-accumulate.
+# loop invoked twice per multiply-accumulate until 1.2.4 hoisted its row pointers.
 fn ganita_mat_mul(a, b): i64 {
     if (a == 0 || b == 0) { return 0; }
     var m = ganita_mat_rows(a);
@@ -229,12 +269,34 @@ fn ganita_mat_mul(a, b): i64 {
 # ⚡ Raw pointers in the accumulation loop (1.2.4). ganita_mat_get re-reads the
 # column count from the header and recomputes the whole offset on every call,
 # and this loop would call it TWICE per multiply-accumulate — the measured cost
-# was 2x to 3.7x over a hoisted base. This is the one loop in the library where
-# that is worth open-coding, because the O(m*n*k) multiply is the only loop of
-# its size; everywhere else the accessors stay, since a per-element saving that
-# nobody can measure is not worth an off-by-one that writes out of bounds. It is
-# a kernel rather than the body of ganita_mat_mul so that there is still exactly
-# ONE copy of this pointer arithmetic.
+# was 2x to 3.7x over a hoisted base. It is a kernel rather than the body of
+# ganita_mat_mul so that there is still exactly ONE copy of this pointer arithmetic.
+#
+# POINTER POLICY (1.3.1). Through 1.3.0 this was "the one loop in the library" with
+# raw pointers, on the ground that the O(m*n*k) multiply was the only loop of its size
+# and a per-element saving nobody can measure is not worth an off-by-one that writes
+# out of bounds. The 1.3.1 audit measured both halves, and the first was false: the
+# factorisations are O(n^3) too. Two kinds of loop now walk pointers, each with the same
+# f64 operations on the same words in the same order as its get/set form (bit-identical,
+# checked differentially against the accessor code):
+#   - the whole-matrix walks — mat_new's fill, from, add, sub, scale, transpose, and
+#     linalg's copy, neg, submatrix, max_norm and is_symmetric: 1.25x (scale) to 6.5x (submatrix);
+#   - the factor and solve loops — lu (and through it det, det_into, inv, inv_into),
+#     lu_solve, cholesky, cholesky_solve, gaussian_elim, qr and least_squares (the
+#     Householder step, Q's update and transpose) and eigen_sym (the rotation, the pivot
+#     search, the row-maximum repair and the phase-2 scan): 1.6x to 1.9x at 3x3, about
+#     2x for the O(n^2) solves at n = 40, 2.9x to 5.2x for the O(n^3) loops at 40x40
+#     (the 1.3.1 rows of tests/ganita.bcyr, best of 5 interleaved runs on one core).
+# A walk starts from a base computed ONCE per row (or column) from the header or from a
+# shape the function has just checked — an out-param's shape is checked before it is
+# written, so its stride is the n·8 or cols·8 the walk uses — and stops at an end
+# computed once, so no index arithmetic is repeated per element. What it saves is the
+# call: cycc stores rbx and r12-r15 on entry to every fn, so the two-line ganita_mat_get
+# compiles to about 40 instructions, a pointer step to a few. The accessors stay where
+# the access is not a loop along a row or a column: O(n) setup (the identity's diagonal,
+# reading eigenvalues off), cold paths (the range guards, qr's column-relative branch),
+# and the O(n^2) passes beside an O(n^3) one (least_squares' back substitution, the
+# SVD's output copies, pseudo_inv's row scaling).
 #
 # a_row walks A's row i contiguously (stride 8). bp walks B's column j
 # (stride n*8). cp walks where product entry (i, j) is stored: along C's row i
@@ -272,20 +334,27 @@ fn _ganita_mat_mul_into(a, b, c, transposed): i64 {
     return 0;
 }
 
-# Transpose: returns new matrix, or 0 if it cannot be allocated (propagates
-# ganita_mat_new's null).
+# Transpose: returns new matrix, or 0 for a null a or if it cannot be allocated
+# (propagates ganita_mat_new's null).
+#
+# ⚡ A pointer walk (1.3.1; see POINTER POLICY above): row i of a is read
+# contiguously and written down column i of t, stride rows*8. Words only move.
 fn ganita_mat_transpose(a): i64 {
     if (a == 0) { return 0; }
     var rows = ganita_mat_rows(a);
     var cols = ganita_mat_cols(a);
     var t = _ganita_mat_new_raw(cols, rows);
     if (t == 0) { return 0; }
+    var tstep = rows * 8;
+    var src = a + 16;
     var i = 0;
     while (i < rows) {
-        var j = 0;
-        while (j < cols) {
-            ganita_mat_set(t, j, i, ganita_mat_get(a, i, j));
-            j = j + 1;
+        var dst = t + 16 + i * 8;
+        var e = src + cols * 8;
+        while (src < e) {
+            store64(dst, load64(src));
+            src = src + 8;
+            dst = dst + tstep;
         }
         i = i + 1;
     }
@@ -300,7 +369,19 @@ fn ganita_mat_transpose(a): i64 {
 # matrix it reads the 16-byte {rows, cols} header as the first two elements and
 # every value shifted by two slots, returning a plausible wrong answer with no
 # diagnostic. Pass `m + 16` if you have a matrix, or use ganita_mat_col.
+#
+# Both arrays must hold n words (the caller guarantees it; a flat array carries no
+# length). n <= 0 is the empty sum, +0.0, and reads neither pointer. A null a or b with
+# n > 0 returns NaN (1.3.1; it was dereferenced), the module's _GANITA_MAT_QNAN.
 fn ganita_mat_dot(a, b, n): i64 {
+    # Two nested tests rather than one `n > 0 && (a == 0 || b == 0)`: this is a hot
+    # small-n kernel, and the nested form measured about +2% per call against +15%.
+    if (a == 0) {
+        if (n > 0) { return _GANITA_MAT_QNAN; }
+    }
+    if (b == 0) {
+        if (n > 0) { return _GANITA_MAT_QNAN; }
+    }
     var sum = f64_from(0);
     var i = 0;
     while (i < n) {
@@ -310,27 +391,68 @@ fn ganita_mat_dot(a, b, n): i64 {
     return sum;
 }
 
-# Print matrix to stdout, each entry as hundredths. A NaN or infinite entry is
-# printed as NaN, inf or -inf (1.2.12): through 1.2.11 the saturating f64_to turned
-# NaN into a plausible 0/100 and an infinity into a large finite-looking integer.
+# n bytes of the string s into buf; returns n. (memcpy would make lib/string.cyr a
+# declared leaf of the bundle for one call site.)
+fn _ganita_mat_put(buf, s, n): i64 {
+    var k = 0;
+    while (k < n) {
+        store8(buf + k, load8(s + k));
+        k = k + 1;
+    }
+    return n;
+}
+
+# One entry of ganita_mat_print, its trailing space included, into buf (at least 64
+# bytes); returns the byte count. ganita_mat_print writes exactly these bytes, so this
+# is where its text is defined and tested.
+#   - a NaN: "NaN "; +inf: "inf "; -inf: "-inf " (1.2.12: through 1.2.11 the saturating
+#     f64_to turned a NaN into a plausible 0/100 and an infinity into a large
+#     finite-looking integer);
+#   - a finite v whose hundredths h = v·100 (one rounding) lie in [-2^63, 2^63): the
+#     integer f64_to(h), truncated toward zero, then "/100 " — 1.5 is "150/100 ";
+#   - any other finite v, |v| >= about 9.2234e16 (1.3.1): fmt_float(v, 2)'s text then
+#     " ", so 1e17 is "100000000000000000.00 " and 1e300 is "1.00e+300 ". Through 1.3.0
+#     these went through the same saturating f64_to as the infinities had: 1e17 printed
+#     as 9223372036854775807/100, a finite number 8% too small, and 1e300 exactly as
+#     +inf had printed before 1.2.12.
+fn _ganita_mat_fmt_entry(v, buf): i64 {
+    if ((v & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
+        return _ganita_mat_put(buf, "NaN ", 4);
+    }
+    if (v == 0x7FF0000000000000) {
+        return _ganita_mat_put(buf, "inf ", 4);
+    }
+    if (v == 0xFFF0000000000000) {
+        return _ganita_mat_put(buf, "-inf ", 5);
+    }
+    var h = f64_mul(v, f64_from(100));
+    # 2^63 and -2^63 as bit patterns: f64_to saturates at or past the first and below
+    # the second, so those entries take the decimal form.
+    if (f64_ge(h, 0x43E0000000000000) == 1 || f64_lt(h, 0xC3E0000000000000) == 1) {
+        var fl = fmt_float_buf(v, buf, 2);
+        store8(buf + fl, 32);
+        return fl + 1;
+    }
+    var len = fmt_int_buf(f64_to(h), buf);
+    return len + _ganita_mat_put(buf + len, "/100 ", 5);
+}
+
+# Print matrix to stdout, one row per line as "[ e e ... ]", each entry as
+# _ganita_mat_fmt_entry formats it: its hundredths over 100 (truncated toward zero), or
+# NaN, inf, -inf, or fmt_float(v, 2) for |v| >= about 9.2234e16 (1.3.1). Returns 0, or
+# -2 for a null m with nothing printed (1.3.1; it was dereferenced).
 fn ganita_mat_print(m): i64 {
+    if (m == 0) { return 0 - 2; }
     var rows = ganita_mat_rows(m);
     var cols = ganita_mat_cols(m);
+    var buf[64];
     var i = 0;
     while (i < rows) {
         syscall(1, 1, "[ ", 2);
         var j = 0;
         while (j < cols) {
-            var v = ganita_mat_get(m, i, j);
-            if ((v & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
-                syscall(1, 1, "NaN ", 4);
-            }
-            if (v == 0x7FF0000000000000) { syscall(1, 1, "inf ", 4); }
-            if (v == 0xFFF0000000000000) { syscall(1, 1, "-inf ", 5); }
-            if ((v & 0x7FF0000000000000) != 0x7FF0000000000000) {
-                fmt_int(f64_to(f64_mul(v, f64_from(100))));
-                syscall(1, 1, "/100 ", 5);
-            }
+            var len = _ganita_mat_fmt_entry(ganita_mat_get(m, i, j), &buf);
+            syscall(1, 1, &buf, len);
             j = j + 1;
         }
         syscall(1, 1, "]\n", 2);

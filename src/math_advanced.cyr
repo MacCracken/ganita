@@ -1,8 +1,17 @@
 # ganita math_advanced — transcendental + number-theory carved from
 # cyrius stdlib lib/math.cyr at v6.1.26. Needs stdlib lib/math.cyr in scope on
-# every target: the F64_* constants, the f64 builtin polyfills, and (for
-# ganita_f64_tan, 1.2.11) its private fdlibm argument reduction `_f64_rem_pio2`,
-# which stdlib math has carried only since cyrius 6.6.9 — see ADR 0003.
+# every target: the f64 builtin polyfills, and (for ganita_f64_tan, 1.2.11) its
+# private fdlibm argument reduction `_f64_rem_pio2`, which stdlib math has carried
+# only since cyrius 6.6.9 — see ADR 0003. Through 1.3.0 this module's own code also
+# read stdlib's F64_ONE, F64_TWO, F64_HALF, F64_PI, F64_PI_2, F64_PI_4 and F64_LN2,
+# which are writable vars: a consumer that assigned one changed results here. From
+# 1.3.1 it reads private const copies of the same bits (_GN_ONE ... _GN_LN2 below),
+# and every private constant of this module is a const. That covers this module's
+# reads only: the stdlib code it calls still reads stdlib's vars, so such a write can
+# still move a result through it. _f64_rem_pio2 reads F64_ONE and F64_HALF from
+# |x| = 2^20·π/2 up (ganita_f64_tan, every target), and on aarch64 the exp, ln and
+# atan polyfills behind f64_exp, f64_ln and f64_atan read F64_ONE, F64_HALF, F64_TWO,
+# F64_LOG2E and F64_ONE_HALF (cosh, sinh, asinh, acosh, atan2, ... there).
 #
 # ACCURACY POLICY (1.2.4, extended 1.2.11). Three failure modes recur across this
 # module, and the guards below name which one they close:
@@ -21,11 +30,12 @@
 #   OVERFLOW — squaring or exponentiating before the final scaling reaches +inf
 #     for inputs whose ANSWER is perfectly representable. hypot's entire reason
 #     for existing is not to do this, and it did. Closed by scaling out the
-#     larger magnitude first, by an asymptotic form in the large regime, or by
-#     moving a power of 2 out of the exponential: past exp's overflow, sinh and
-#     cosh take e^|x|/2 as exp(|x| - c)·2^2042, where c is the double nearest
-#     2043·ln 2 and |x| - c is exact. exp(|x| - ln 2), whose argument rounds,
-#     was ~500 ulp off.
+#     larger magnitude first (and from 1.3.1 by an exact recomputation where that
+#     form's own rounding still reached +inf just below DBL_MAX), by an asymptotic
+#     form in the large regime, or by moving a power of 2 out of the exponential:
+#     past exp's overflow, sinh and cosh take e^|x|/2 as exp(|x| - c)·2^2042,
+#     where c is the double nearest 2043·ln 2 and |x| - c is exact.
+#     exp(|x| - ln 2), whose argument rounds, was ~500 ulp off.
 #   INFINITY — an infinite argument has a defined answer (an infinity, ±1, 0,
 #     an angle such as atan2's ±π/4) or none at all (tan: NaN),
 #     and the general path must not be trusted to reach it through intermediate
@@ -34,31 +44,57 @@
 #     stdlib's f64_exp also returned NaN for ±inf; that was fixed upstream at
 #     cyrius 6.6.1, and the guards stay because the reason above still holds.
 #
+# NaN (1.3.1). A NaN this module creates from non-NaN arguments is _GN_QNAN,
+# 0x7FF8000000000000, on every target (Rust's f64::NAN, and the correctly rounded
+# tier's): pow of a negative base to a non-integral power, asin and acos outside
+# [-1, 1], acosh below 1, atanh outside [-1, 1], tan(±inf). Through 1.3.0 each was
+# the target's default NaN, 0xFFF8000000000000 on x86_64 and 0x7FF8000000000000 on
+# aarch64. A NaN argument propagates quieted: that NaN, sign and payload kept, with
+# the quiet bit (bit 51) set, so a signaling NaN never comes back signaling (IEEE
+# 754-2008 §6.2; through 1.3.0 sinh, cosh, tanh, cbrt, acos, acosh, atanh, atan2 and
+# hypot returned one as it was, and pow returned a fresh default NaN). Where two
+# arguments are NaN, pow returns its base's, atan2 y's and hypot x's. fmod is the
+# one exception, documented above it: it keeps x86-64 glibc's fmod bits.
+#
 # Filed with reproductions in
 # docs/development/issues/archived/2026-09-07-f64-transcendental-accuracy.md, and
 # (1.2.11) archived/2026-09-30-f64-hyperbolic-and-asin-cancellation-band.md and
 # archived/2026-09-30-f64-sinh-cosh-overflow-band.md.
 
+# Private copies of the stdlib F64_* values this module reads (1.3.1): the same bits,
+# held as const so that no assignment anywhere can change them.
+const _GN_ONE = 0x3FF0000000000000;       # 1.0 (stdlib F64_ONE)
+const _GN_TWO = 0x4000000000000000;       # 2.0 (F64_TWO)
+const _GN_HALF = 0x3FE0000000000000;      # 0.5 (F64_HALF)
+const _GN_PI = 0x400921FB54442D18;        # π, the double nearest it (F64_PI)
+const _GN_PI_2 = 0x3FF921FB54442D18;      # π/2 (F64_PI_2)
+const _GN_PI_4 = 0x3FE921FB54442D18;      # π/4 (F64_PI_4)
+const _GN_LN2 = 0x3FE62E42FEFA39EF;       # ln 2, the double nearest it (F64_LN2)
+# The NaN conventions of the header: the one NaN this module creates, and the quiet
+# bit it sets on a NaN argument.
+const _GN_QNAN = 0x7FF8000000000000;
+const _GN_QUIET = 0x0008000000000000;
+
 # 2^-26. Below this the series truncated to its first term, x, is the answer:
 # correctly rounded where the next term is x^3/6 (sinh), and within 2/3 ulp where
 # it is x^3/3 (tanh, atanh), which passes half a ulp from about 1.82·2^-27.
-var _F64_TINY = 0x3E50000000000000;
+const _GN_TINY = 0x3E50000000000000;
 # 709.0 — just under where f64_exp overflows (~709.78). Above it cosh leaves its
 # two-exponential form for _gn_exp_half (e^|x|/2), which stays finite as far as
 # the answer does: to about 710.4759.
-var _F64_EXP_BIG = 0x4086280000000000;
+const _GN_EXP_BIG = 0x4086280000000000;
 # 2^26. Above it, sqrt(x^2 ± 1) equals |x| to within an ulp, so the asymptotic
 # form is exact and the x*x that would overflow is never formed.
-var _F64_SQ_BIG = 0x4190000000000000;
+const _GN_SQ_BIG = 0x4190000000000000;
 
 # True when an f64 bit pattern is an infinity, either sign.
-fn _f64_is_inf(v): i64 {
+fn _gn_is_inf(v): i64 {
     if ((v & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000) { return 1; }
     return 0;
 }
 
 # True when an f64 bit pattern is a NaN — max exponent, non-zero mantissa.
-fn _f64_is_nan_pat(v): i64 {
+fn _gn_is_nan_pat(v): i64 {
     if (((v >> 52) & 0x7FF) != 0x7FF) { return 0; }
     if ((v & 0x000FFFFFFFFFFFFF) == 0) { return 0; }
     return 1;
@@ -82,22 +118,22 @@ fn _f64_is_nan_pat(v): i64 {
 # large-argument e^a/2 that sinh and cosh share. Word extraction is integer
 # arithmetic on the bit pattern, every float operation an f64_* call (see the pow
 # core's ⚠ note below), and `>>>` is the arithmetic shift.
-var _GK_LN2_HI = 0x3FE62E42FEE00000;      # ln 2, high 32 bits: k·ln2_hi is exact for |k| <= 1024
-var _GK_LN2_LO = 0x3DEA39EF35793C76;      # ln 2 - ln2_hi
-var _GK_INVLN2 = 0x3FF71547652B82FE;      # 1/ln 2
-var _GK_EXPM1_OVT = 0x40862E42FEFA39EF;   # 709.78...: e^x and e^x - 1 overflow above (o_threshold)
-var _GK_Q1 = 0xBFA11111111110F4;          # expm1's Remez coefficients, scaled for hxs = x·x/2
-var _GK_Q2 = 0x3F5A01A019FE5585;
-var _GK_Q3 = 0xBF14CE199EAADBB7;
-var _GK_Q4 = 0x3ED0CFCA86E65239;
-var _GK_Q5 = 0xBE8AFDB76E09C32D;
-var _GK_LP1 = 0x3FE5555555555593;         # log1p's Remez coefficients (e_log.c's Lg1..Lg7)
-var _GK_LP2 = 0x3FD999999997FA04;
-var _GK_LP3 = 0x3FD2492494229359;
-var _GK_LP4 = 0x3FCC71C51D8E78AF;
-var _GK_LP5 = 0x3FC7466496CB03DE;
-var _GK_LP6 = 0x3FC39A09D078C69F;
-var _GK_LP7 = 0x3FC2F112DF3E5244;
+const _GK_LN2_HI = 0x3FE62E42FEE00000;      # ln 2, high 32 bits: k·ln2_hi is exact for |k| <= 1024
+const _GK_LN2_LO = 0x3DEA39EF35793C76;      # ln 2 - ln2_hi
+const _GK_INVLN2 = 0x3FF71547652B82FE;      # 1/ln 2
+const _GK_EXPM1_OVT = 0x40862E42FEFA39EF;   # 709.78...: e^x and e^x - 1 overflow above (o_threshold)
+const _GK_Q1 = 0xBFA11111111110F4;          # expm1's Remez coefficients, scaled for hxs = x·x/2
+const _GK_Q2 = 0x3F5A01A019FE5585;
+const _GK_Q3 = 0xBF14CE199EAADBB7;
+const _GK_Q4 = 0x3ED0CFCA86E65239;
+const _GK_Q5 = 0xBE8AFDB76E09C32D;
+const _GK_LP1 = 0x3FE5555555555593;         # log1p's Remez coefficients (e_log.c's Lg1..Lg7)
+const _GK_LP2 = 0x3FD999999997FA04;
+const _GK_LP3 = 0x3FD2492494229359;
+const _GK_LP4 = 0x3FCC71C51D8E78AF;
+const _GK_LP5 = 0x3FC7466496CB03DE;
+const _GK_LP6 = 0x3FC39A09D078C69F;
+const _GK_LP7 = 0x3FC2F112DF3E5244;
 
 # expm1(x) = e^x - 1, without f64_exp(x) - 1's cancellation near 0 (s_expm1.c).
 # x = k·ln2 + r, |r| <= ln2/2, with ln 2 in two words, so r is held as hi - lo
@@ -140,8 +176,8 @@ fn _gn_expm1(x): i64 {
             }
         } else {
             # k = x/ln2 rounded to nearest: add ±1/2, then f64_to truncates.
-            var hf = F64_HALF;
-            if (xsb == 1) { hf = F64_HALF | 0x8000000000000000; }
+            var hf = _GN_HALF;
+            if (xsb == 1) { hf = _GN_HALF | 0x8000000000000000; }
             k = f64_to(f64_add(f64_mul(_GK_INVLN2, x), hf));
             var tk = f64_from(k);
             hi = f64_sub(x, f64_mul(tk, _GK_LN2_HI));
@@ -153,35 +189,35 @@ fn _gn_expm1(x): i64 {
         if (hx < 0x3C900000) { return x; }           # |x| < 2^-54: x itself (and ±0)
     }
     # x is now r, |r| <= ln2/2 (to within the reduction's rounding).
-    var hfx = f64_mul(F64_HALF, x);
+    var hfx = f64_mul(_GN_HALF, x);
     var hxs = f64_mul(x, hfx);
     var r1 = f64_mul(hxs, _GK_Q5);
     r1 = f64_mul(hxs, f64_add(_GK_Q4, r1));
     r1 = f64_mul(hxs, f64_add(_GK_Q3, r1));
     r1 = f64_mul(hxs, f64_add(_GK_Q2, r1));
-    r1 = f64_add(F64_ONE, f64_mul(hxs, f64_add(_GK_Q1, r1)));
+    r1 = f64_add(_GN_ONE, f64_mul(hxs, f64_add(_GK_Q1, r1)));
     var t = f64_sub(0x4008000000000000, f64_mul(r1, hfx));          # 3 - r1·x/2
     var e = f64_mul(hxs, f64_div(f64_sub(r1, t), f64_sub(0x4018000000000000, f64_mul(x, t))));   # 6 - x·t
     if (k == 0) { return f64_sub(x, f64_sub(f64_mul(x, e), hxs)); }   # c is 0
     var twopk = (0x3FF + k) << 52;                   # 2^k (unused, and not finite, at k = 1024)
     e = f64_sub(f64_mul(x, f64_sub(e, c)), c);
     e = f64_sub(e, hxs);
-    if (k == 0 - 1) { return f64_sub(f64_mul(F64_HALF, f64_sub(x, e)), F64_HALF); }
+    if (k == 0 - 1) { return f64_sub(f64_mul(_GN_HALF, f64_sub(x, e)), _GN_HALF); }
     if (k == 1) {
         if (f64_lt(x, 0xBFD0000000000000) == 1) {    # r < -1/4
-            return f64_mul(0xC000000000000000, f64_sub(e, f64_add(x, F64_HALF)));
+            return f64_mul(0xC000000000000000, f64_sub(e, f64_add(x, _GN_HALF)));
         }
-        return f64_add(F64_ONE, f64_mul(F64_TWO, f64_sub(x, e)));
+        return f64_add(_GN_ONE, f64_mul(_GN_TWO, f64_sub(x, e)));
     }
     var y = 0;
     if (k <= 0 - 2 || k > 56) {                      # e^x < 1/2 or > 2^56: - 1 cannot cancel
-        y = f64_sub(F64_ONE, f64_sub(e, x));
+        y = f64_sub(_GN_ONE, f64_sub(e, x));
         if (k == 1024) {
-            y = f64_mul(f64_mul(y, F64_TWO), 0x7FE0000000000000);   # ·2·2^1023
+            y = f64_mul(f64_mul(y, _GN_TWO), 0x7FE0000000000000);   # ·2·2^1023
         } else {
             y = f64_mul(y, twopk);
         }
-        return f64_sub(y, F64_ONE);
+        return f64_sub(y, _GN_ONE);
     }
     if (k < 20) {
         t = (0x3FF00000 - (0x200000 >> k)) << 32;    # 1 - 2^-k
@@ -190,7 +226,7 @@ fn _gn_expm1(x): i64 {
     }
     t = (0x3FF - k) << 52;                           # 2^-k
     y = f64_sub(x, f64_add(e, t));
-    y = f64_add(y, F64_ONE);
+    y = f64_add(y, _GN_ONE);
     return f64_mul(y, twopk);
 }
 
@@ -215,7 +251,7 @@ fn _gn_log1p(x): i64 {
         }
         if (ax < 0x3E200000) {                       # |x| < 2^-29: x - x²/2 suffices
             if (ax < 0x3C900000) { return x; }       # |x| < 2^-54: x itself (and ±0)
-            return f64_sub(x, f64_mul(f64_mul(x, x), F64_HALF));
+            return f64_sub(x, f64_mul(f64_mul(x, x), _GN_HALF));
         }
         # sqrt(2)/2 <= 1 + x < sqrt(2) (both bounds slightly loose, so the path
         # below, committed to its correction term, never meets k = 0).
@@ -228,13 +264,13 @@ fn _gn_log1p(x): i64 {
     if (hx >= 0x7FF00000) { return f64_add(x, x); } # +inf, or a NaN
     if (k != 0) {
         if (hx < 0x43400000) {                       # x < 2^53: 1 + x rounds, c keeps the loss
-            u = f64_add(F64_ONE, x);
+            u = f64_add(_GN_ONE, x);
             hu = u >> 32;
             k = (hu >> 20) - 1023;
             if (k > 0) {
-                c = f64_sub(F64_ONE, f64_sub(u, x));
+                c = f64_sub(_GN_ONE, f64_sub(u, x));
             } else {
-                c = f64_sub(x, f64_sub(u, F64_ONE));
+                c = f64_sub(x, f64_sub(u, _GN_ONE));
             }
             c = f64_div(c, u);
         } else {                                     # 1 is at most half an ulp of x
@@ -251,9 +287,9 @@ fn _gn_log1p(x): i64 {
             u = (u & 0xFFFFFFFF) | ((hu | 0x3FE00000) << 32);
             hu = (0x00100000 - hu) >> 2;
         }
-        f = f64_sub(u, F64_ONE);
+        f = f64_sub(u, _GN_ONE);
     }
-    var hfsq = f64_mul(f64_mul(F64_HALF, f), f);
+    var hfsq = f64_mul(f64_mul(_GN_HALF, f), f);
     var dk = f64_from(k);
     var rr = 0;
     if (hu == 0) {                                   # |f| < 2^-20
@@ -262,12 +298,12 @@ fn _gn_log1p(x): i64 {
             c = f64_add(c, f64_mul(dk, _GK_LN2_LO));
             return f64_add(f64_mul(dk, _GK_LN2_HI), c);
         }
-        rr = f64_mul(hfsq, f64_sub(F64_ONE, f64_mul(0x3FE5555555555555, f)));   # 2/3
+        rr = f64_mul(hfsq, f64_sub(_GN_ONE, f64_mul(0x3FE5555555555555, f)));   # 2/3
         if (k == 0) { return f64_sub(f, rr); }
         return f64_sub(f64_mul(dk, _GK_LN2_HI),
           f64_sub(f64_sub(rr, f64_add(f64_mul(dk, _GK_LN2_LO), c)), f));
     }
-    var s = f64_div(f, f64_add(F64_TWO, f));
+    var s = f64_div(f, f64_add(_GN_TWO, f));
     var z = f64_mul(s, s);
     rr = f64_mul(z, _GK_LP7);
     rr = f64_mul(z, f64_add(_GK_LP6, rr));
@@ -293,12 +329,12 @@ fn _gn_log1p(x): i64 {
 # relative error of the same size: at most 0.26 ulp. Sampled against mpmath this
 # branch stays within 1.04 ulp; FreeBSD's k = 1799 (8.6e-17 off) reached 1.40,
 # and (w/2)·w with w = exp(a/2), which doubles exp's error, 2.5.
-var _GK_KLN2 = 0x40962066151ADD8B;        # 1416.0996898839683, the double nearest 2043·ln 2
-var _GK_2P1023 = 0x7FE0000000000000;      # 2^1023
-var _GK_2P1019 = 0x7FA0000000000000;      # 2^1019: 2^1023·2^1019 = 2^2042
+const _GK_KLN2 = 0x40962066151ADD8B;        # 1416.0996898839683, the double nearest 2043·ln 2
+const _GK_2P1023 = 0x7FE0000000000000;      # 2^1023
+const _GK_2P1019 = 0x7FA0000000000000;      # 2^1019: 2^1023·2^1019 = 2^2042
 # e^a/2 for a >= 22, a not NaN (see above). +inf gives +inf.
 fn _gn_exp_half(a): i64 {
-    if (f64_gt(a, _GK_EXPM1_OVT) == 0) { return f64_mul(F64_HALF, f64_exp(a)); }
+    if (f64_gt(a, _GK_EXPM1_OVT) == 0) { return f64_mul(_GN_HALF, f64_exp(a)); }
     var y = f64_exp(f64_sub(a, _GK_KLN2));
     return f64_mul(f64_mul(y, _GK_2P1023), _GK_2P1019);
 }
@@ -306,17 +342,17 @@ fn _gn_exp_half(a): i64 {
 # sinh(x), computed on |x| and re-signed, so sinh(-x) is -sinh(x) bit for bit.
 # By |x|: below 2^-26, x itself; below 22, fdlibm e_sinh.c's expm1 form; from 22,
 # e^|x|/2 (_gn_exp_half), which overflows to +inf only where the answer does
-# (|x| > ~710.4759). sinh(±inf) = ±inf; sinh(NaN) = NaN.
+# (|x| > ~710.4759). sinh(±inf) = ±inf; a NaN comes back quieted.
 fn ganita_f64_sinh(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
     # CANCELLATION: for tiny x the two exponentials are both ~1 and their
     # difference is pure rounding noise. sinh(x) = x + x^3/6 + ..., so x is the
     # correctly-rounded answer here. Returned exactly 0.0 below ~1e-17 before.
     var a = f64_abs(x);
-    if (f64_lt(a, _F64_TINY) == 1) { return x; }
+    if (f64_lt(a, _GN_TINY) == 1) { return x; }
     # INFINITY: sinh(±inf) = ±inf, answered directly rather than through the
     # overflow branch below.
-    if (_f64_is_inf(x) == 1) { return x; }
+    if (_gn_is_inf(x) == 1) { return x; }
     var h = 0;
     if (f64_lt(a, 0x4036000000000000) == 1) {
         # CANCELLATION above 2^-26 too: (e^x - e^-x)/2 differences two numbers
@@ -326,12 +362,12 @@ fn ganita_f64_sinh(x): i64 {
         # (2E - E²/(E+1))/2 below 1 and (E + E/(E+1))/2 from 1 up: nothing
         # cancels. The bound is fdlibm's 22, where the next branch takes over.
         var t = _gn_expm1(a);
-        if (f64_lt(a, F64_ONE) == 1) {
-            h = f64_sub(f64_mul(F64_TWO, t), f64_div(f64_mul(t, t), f64_add(t, F64_ONE)));
+        if (f64_lt(a, _GN_ONE) == 1) {
+            h = f64_sub(f64_mul(_GN_TWO, t), f64_div(f64_mul(t, t), f64_add(t, _GN_ONE)));
         } else {
-            h = f64_add(t, f64_div(t, f64_add(t, F64_ONE)));
+            h = f64_add(t, f64_div(t, f64_add(t, _GN_ONE)));
         }
-        h = f64_mul(F64_HALF, h);
+        h = f64_mul(_GN_HALF, h);
     } else {
         # |x| >= 22: sinh|x| = (e^|x|/2)·(1 - e^-2|x|), and e^-2|x| <= e^-44 <
         # 2^-63 is far below half an ulp, so e^|x|/2 is all that is left. Forming
@@ -347,49 +383,45 @@ fn ganita_f64_sinh(x): i64 {
     return h;
 }
 
-# cosh(x) = (exp(x) + exp(-x)) / 2. cosh(±inf) = +inf; cosh(NaN) = NaN.
+# cosh(x) = (exp(x) + exp(-x)) / 2. cosh(±inf) = +inf; a NaN comes back quieted.
 # cosh has no cancellation — the terms ADD — so it needs only the infinity and
 # overflow guards.
 fn ganita_f64_cosh(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
     var a = f64_abs(x);
-    if (_f64_is_inf(x) == 1) { return a; }
+    if (_gn_is_inf(x) == 1) { return a; }
     # OVERFLOW: above ~709.78 f64_exp(|x|) is +inf, but cosh stays finite to
     # ~710.4759. Past 709 cosh is e^|x|/2 to well within half an ulp, the same
     # _gn_exp_half as ganita_f64_sinh, for the same reason.
-    if (f64_gt(a, _F64_EXP_BIG) == 1) { return _gn_exp_half(a); }
-    # ⚡ ONE exp, not two: e^-|x| = 1/e^|x|. Bounded at |x| < 500 because
-    # beyond it the reciprocal is heading for the subnormal range, where it loses
-    # precision, and the overflow branch above takes over at 709. Inside the
-    # bound e^|x| is comfortably normal (up to 1.4e217) and the reciprocal costs
-    # one rounding against a whole second polyfill evaluation. Computed on |x|,
-    # so cosh(-x) is cosh(x) bit for bit: through 1.2.10 a negative x formed
-    # e^|x| as the rounded 1/exp(x), and about one argument in six came back an
-    # ulp away from its mirror.
+    if (f64_gt(a, _GN_EXP_BIG) == 1) { return _gn_exp_half(a); }
     var ex = f64_exp(a);
-    var enx = f64_from(0);
-    if (f64_lt(a, f64_from(500)) == 1) {
-        enx = f64_div(F64_ONE, ex);
-    } else {
-        enx = f64_exp(f64_neg(a));
-    }
-    return f64_div(f64_add(ex, enx), F64_TWO);
+    # ⚡ From 22 up e^-|x| < 2.8e-10 is under half an ulp of e^|x| (>= 3.5e9, ulp
+    # >= 4.7e-7), so e^|x| + e^-|x| rounds to e^|x| and cosh is e^|x|/2 exactly as
+    # the sum gave it (fdlibm e_cosh.c's split). Through 1.3.0 this range still
+    # formed e^-|x| — a division, and from 500 a second exp — only for the sum to
+    # round it away (1.3.1; bit-identical).
+    if (f64_lt(a, 0x4036000000000000) == 0) { return f64_mul(_GN_HALF, ex); }
+    # ONE exp, not two: e^-|x| = 1/e^|x|, one rounding against a whole second
+    # exp. Computed on |x|, so cosh(-x) is cosh(x) bit for bit: through 1.2.10 a
+    # negative x formed e^|x| as the rounded 1/exp(x), and about one argument in
+    # six came back an ulp away from its mirror.
+    return f64_div(f64_add(ex, f64_div(_GN_ONE, ex)), _GN_TWO);
 }
 
-# tanh(x), computed on |x| and re-signed. tanh(±inf) = ±1; tanh(NaN) = NaN.
+# tanh(x), computed on |x| and re-signed. tanh(±inf) = ±1; a NaN comes back quieted.
 # Saturates for |x| > 20: from |x| ~ 19.1 up, 1 - |tanh(x)| ~ 2·e^(-2|x|) is
 # under half a ULP of 1.0, so ±1.0 IS the correctly rounded value and returning
 # it is BIT-EXACT for every finite x. Before the saturation existed, |x| > ~709
 # overflowed f64_exp and the quotient form returned inf/inf = NaN (e.g. GELU's
 # tanh(c·(x+a·x³)) on a large activation).
 fn ganita_f64_tanh(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
     # CANCELLATION: tanh(x) = x - x^3/3 + ..., and below 2^-26 x is within 2/3 ulp
     # (correctly rounded below about 1.82·2^-27; above that the cubic term passes
     # half a ulp, but the expm1 form below does worse there than x). The quotient
     # form returned exactly 0.0 for every |x| below ~1e-17.
     var a = f64_abs(x);
-    if (f64_lt(a, _F64_TINY) == 1) { return x; }
+    if (f64_lt(a, _GN_TINY) == 1) { return x; }
     if (f64_gt(x, f64_from(20)) == 1) { return f64_from(1); }
     if (f64_lt(x, f64_from(0 - 20)) == 1) { return f64_from(0 - 1); }
     # CANCELLATION above 2^-26 too: (e^x - e^-x)/(e^x + e^-x) loses about eps/|x|
@@ -398,36 +430,15 @@ fn ganita_f64_tanh(x): i64 {
     # 1 - 2/(E+2) from 1 up. Neither subtracts nearly equal numbers.
     var t = 0;
     var z = 0;
-    if (f64_lt(a, F64_ONE) == 1) {
+    if (f64_lt(a, _GN_ONE) == 1) {
         t = _gn_expm1(f64_mul(0xC000000000000000, a));   # -2|x|
-        z = f64_div(f64_neg(t), f64_add(t, F64_TWO));
+        z = f64_div(f64_neg(t), f64_add(t, _GN_TWO));
     } else {
-        t = _gn_expm1(f64_mul(F64_TWO, a));
-        z = f64_sub(F64_ONE, f64_div(F64_TWO, f64_add(t, F64_TWO)));
+        t = _gn_expm1(f64_mul(_GN_TWO, a));
+        z = f64_sub(_GN_ONE, f64_div(_GN_TWO, f64_add(t, _GN_TWO)));
     }
     if (((x >> 63) & 1) == 1) { return f64_neg(z); }
     return z;
-}
-
-# True when an f64 holds an exact integer value.
-fn _f64_is_int(v): i64 {
-    # floor(inf) == inf and floor(NaN) is NaN != NaN, so the bare test below
-    # called an infinity an integer — which routed ganita_f64_pow's negative-base
-    # branch into computing a parity for it. Non-finite values are not integers.
-    if (_f64_is_nan_pat(v) == 1) { return 0; }
-    if (_f64_is_inf(v) == 1) { return 0; }
-    if (f64_floor(v) == v) { return 1; }
-    return 0;
-}
-
-# Parity of an integral f64. Every |v| >= 2^53 is even by construction: at that
-# magnitude consecutive f64 values are 2 apart, so no odd integer is
-# representable and the f64_to() narrowing below would be meaningless anyway.
-fn _f64_int_is_odd(v): i64 {
-    var a = f64_abs(v);
-    if (f64_ge(a, f64_from(9007199254740992)) == 1) { return 0; }
-    if (f64_to(a) & 1 == 1) { return 1; }
-    return 0;
 }
 
 # pow(base, exp) — C99 Annex F (IEEE-754) semantics.
@@ -438,7 +449,9 @@ fn _f64_int_is_odd(v): i64 {
 #
 #   pow(x, ±0)       = 1       for every x, NaN included
 #   pow(+1, y)       = 1       for every y, NaN included
-#   pow(x, y)        = NaN     if either is NaN (after the two rows above)
+#   pow(x, y)        = NaN     if either is NaN (after the two rows above): that
+#                              NaN, quieted, the base's if both are (1.3.1; through
+#                              1.3.0 a fresh NaN, payload lost, sign by target)
 #   pow(±0, y<0)     = ±inf    for y an odd integer (the sign of the zero)
 #                    = +inf    otherwise
 #   pow(±0, y>0)     = ±0      for y an odd integer
@@ -450,7 +463,8 @@ fn _f64_int_is_odd(v): i64 {
 #                    = -inf / +inf for y > 0: odd integer / otherwise
 #   pow(+inf, y)     = +0 for y < 0,  +inf for y > 0
 #   pow(x<0, y)      = ±|x|^y  for y an integer (sign from y's parity), and NaN
-#                              for a non-integral y: undefined in the reals
+#                              (_GN_QNAN) for a non-integral y: undefined in the
+#                              reals
 #
 # 1.1.4 added the zero and negative-base rows; before them every base <= 0
 # returned NaN. 1.2.7 completes the table: before it, the NaN check ran ahead of
@@ -461,22 +475,38 @@ fn _f64_int_is_odd(v): i64 {
 # gave +0 on x86; a bit-pattern literal (0x8000000000000000) always could
 # produce -0, and from cyrius 6.6.8 f64_neg and unary minus do too.
 fn ganita_f64_pow(base, exp): i64 {
+    # ⚡ Every special case is read off the magnitude bits ab and ae (sign cleared),
+    # inline, as ganita_f64_atan2 does: a NaN's magnitude is above +inf's pattern, an
+    # infinity's equals it, a zero's is 0, and for the rest the signed compare of two
+    # magnitudes orders them as values. Through 1.3.0 these were helper calls
+    # (1.3.1; the same tests in the same order, bit-identical).
+    var ab = base & 0x7FFFFFFFFFFFFFFF;
+    var ae = exp & 0x7FFFFFFFFFFFFFFF;
     # x^0 = 1 for every x. First, so it wins over every row below.
-    if ((exp & 0x7FFFFFFFFFFFFFFF) == 0) { return F64_ONE; }
+    if (ae == 0) { return _GN_ONE; }
     # 1^y = 1 for every y — ahead of the NaN check, because it holds for NaN too.
-    if (base == F64_ONE) { return F64_ONE; }
+    if (base == _GN_ONE) { return _GN_ONE; }
 
-    # NaN in, NaN out.
-    if (_f64_is_nan_pat(base) == 1 || _f64_is_nan_pat(exp) == 1) {
-        return f64_div(f64_from(0), f64_from(0));
-    }
+    # NaN in, NaN out: the NaN argument itself, quieted, the base's first.
+    if (ab > 0x7FF0000000000000) { return base | _GN_QUIET; }
+    if (ae > 0x7FF0000000000000) { return exp | _GN_QUIET; }
 
     var eneg = (exp >> 63) & 1;
+    # eint: y is an integer — finite (floor(inf) == inf, but an infinity is not an
+    # integer: through 1.2.3 calling it one routed a negative base into a parity for
+    # it) and floor(y) == y. odd: its parity. Every |y| >= 2^53 is even, since
+    # consecutive doubles are 2 apart there, and below it f64_to is exact.
+    var eint = 0;
     var odd = 0;
-    if (_f64_is_int(exp) == 1) { odd = _f64_int_is_odd(exp); }
+    if (ae < 0x7FF0000000000000) {
+        if (f64_floor(exp) == exp) {
+            eint = 1;
+            if (ae < 0x4340000000000000) { odd = f64_to(ae) & 1; }
+        }
+    }
 
     # zero base: the sign of the zero survives an odd integral exponent.
-    if ((base & 0x7FFFFFFFFFFFFFFF) == 0) {
+    if (ab == 0) {
         var zsign = base & 0x8000000000000000;
         if (eneg == 1) {
             if (odd == 1) { return 0x7FF0000000000000 | zsign; }
@@ -487,17 +517,16 @@ fn ganita_f64_pow(base, exp): i64 {
     }
 
     # infinite exponent: only |base| against 1 matters (and -1 gives 1).
-    if (_f64_is_inf(exp) == 1) {
-        var ab = base & 0x7FFFFFFFFFFFFFFF;
-        if (ab == F64_ONE) { return F64_ONE; }
+    if (ae == 0x7FF0000000000000) {
+        if (ab == _GN_ONE) { return _GN_ONE; }
         var small = 0;
-        if (f64_lt(ab, F64_ONE) == 1) { small = 1; }
+        if (ab < _GN_ONE) { small = 1; }
         if (small == eneg) { return 0x7FF0000000000000; }   # |x|<1 to -inf, |x|>1 to +inf
         return 0;
     }
 
     # infinite base: the sign of y picks inf or 0, an odd integer y keeps -inf's sign.
-    if (_f64_is_inf(base) == 1) {
+    if (ab == 0x7FF0000000000000) {
         var isign = 0;
         if (odd == 1) { isign = base & 0x8000000000000000; }
         if (eneg == 1) { return isign; }
@@ -505,16 +534,17 @@ fn ganita_f64_pow(base, exp): i64 {
     }
 
     # ⚡ EVERY FINITE CASE GOES THROUGH _gn_pow_pos (1.2.8) — fdlibm's e_pow core, which
-    # carries log2(x) and y·log2(x) in extra precision, so the result is within 1 ulp
-    # everywhere and EXACT for an integer power that is representable (pow(7,2) is 49,
-    # pow(10,15) is 1e15). It replaced two paths that were each hundreds of ulp out:
+    # carries log2(x) and y·log2(x) in extra precision, so the result is within 1 ulp of
+    # the correctly rounded value wherever it has been measured (see _gn_pow_pos) and
+    # EXACT for an integer power that is representable (pow(7,2) is 49, pow(10,15) is
+    # 1e15). It replaced two paths that were each hundreds of ulp out:
     # `exp(y·ln x)` loses |y·ln x| ulp to the rounding of y·ln x (909 ulp at
     # |y·ln x| = 667), and the 1.2.4 binary-exponentiation path for integral |y| <= 1024
     # doubles its relative error at every squaring (772 ulp for pow(1.0000144, -916)).
     # A negative base is real only for an integral exponent; its sign is y's parity.
-    if ((base >> 63) & 1 == 1) {
-        if (_f64_is_int(exp) == 0) { return f64_div(f64_from(0), f64_from(0)); }
-        var mag = _gn_pow_pos(base & 0x7FFFFFFFFFFFFFFF, exp);
+    if (((base >> 63) & 1) == 1) {
+        if (eint == 0) { return _GN_QNAN; }
+        var mag = _gn_pow_pos(ab, exp);
         if (odd == 1) { return mag | 0x8000000000000000; }
         return mag;
     }
@@ -530,47 +560,50 @@ fn ganita_f64_pow(base, exp): i64 {
 # log2(ax) = t1 + t2 in about 70 bits (t1 has its low 32 bits clear), y·log2(ax) =
 # p_h + p_l split the same way, then 2^(p_h + p_l) by an integer n plus a rational
 # approximation on [-0.5, 0.5]. Accuracy: within 1 ulp of the correctly rounded value
-# (40,000 inputs from this code, 200,000 more from a bit-exact model of it across the
-# whole exponent range), and an integer power that is representable comes back exactly.
+# wherever it has been measured (40,000 inputs from this code, 200,000 more from a
+# bit-exact model of it across the whole exponent range, and from 1.3.1 MPFR sweeps of
+# the |y| > 2^31 branch below), and an integer power that is representable comes back
+# exactly. A sweep, not a proof. Through 1.3.0 that branch was up to ~710 ulp out (see
+# it): the 1.2.8 sweeps never sampled it where its error shows.
 #
 # ⚠ Every f64 operation is an f64_* call on bit patterns, and every word manipulation
 # is integer arithmetic on those patterns — a builtin's RESULT is never an operand of
 # + - * / here, because since cyrius 6.6.10 that is a FLOAT operation (it was an integer
 # one before), and this file must mean the same thing on every toolchain.
 # `>>>` is the arithmetic shift (the high word of a negative z is negative, as in C).
-var _GP_BP1 = 0x3FF8000000000000;      # 1.5
-var _GP_DPH1 = 0x3FE2B80340000000;     # log2(1.5) high
-var _GP_DPL1 = 0x3E4CFDEB43CFD006;     # log2(1.5) tail
-var _GP_TWO53 = 0x4340000000000000;
-var _GP_HALF = 0x3FE0000000000000;
-var _GP_QRTR = 0x3FD0000000000000;
-var _GP_THRD = 0x3FD5555555555555;
-var _GP_THREE = 0x4008000000000000;
-var _GP_TWO = 0x4000000000000000;
-var _GP_L1 = 0x3FE3333333333303;
-var _GP_L2 = 0x3FDB6DB6DB6FABFF;
-var _GP_L3 = 0x3FD55555518F264D;
-var _GP_L4 = 0x3FD17460A91D4101;
-var _GP_L5 = 0x3FCD864A93C9DB65;
-var _GP_L6 = 0x3FCA7E284A454EEF;
-var _GP_P1 = 0x3FC555555555553E;
-var _GP_P2 = 0xBF66C16C16BEBD93;
-var _GP_P3 = 0x3F11566AAF25DE2C;
-var _GP_P4 = 0xBEBBBD41C5D26BF1;
-var _GP_P5 = 0x3E66376972BEA4D0;
-var _GP_LG2 = 0x3FE62E42FEFA39EF;
-var _GP_LG2_H = 0x3FE62E4300000000;
-var _GP_LG2_L = 0xBE205C610CA86C39;
-var _GP_OVT = 0x3C971547652B82FE;      # -(1024 - log2(ovfl + .5ulp))
-var _GP_CP = 0x3FEEC709DC3A03FD;       # 2/(3 ln 2)
-var _GP_CP_H = 0x3FEEC709E0000000;
-var _GP_CP_L = 0xBE3E2FE0145B01F5;
-var _GP_IVLN2 = 0x3FF71547652B82FE;    # 1/ln 2
-var _GP_IVLN2_H = 0x3FF7154760000000;
-var _GP_IVLN2_L = 0x3E54AE0BF85DDF44;
-var _GP_TWOM54 = 0x3C90000000000000;   # 2^-54
-var _GP_INF = 0x7FF0000000000000;
-var _GP_HI = 0xFFFFFFFF00000000;       # keeps the high word (fdlibm's SET_LOW_WORD(x, 0))
+const _GP_BP1 = 0x3FF8000000000000;      # 1.5
+const _GP_DPH1 = 0x3FE2B80340000000;     # log2(1.5) high
+const _GP_DPL1 = 0x3E4CFDEB43CFD006;     # log2(1.5) tail
+const _GP_TWO53 = 0x4340000000000000;
+const _GP_HALF = 0x3FE0000000000000;
+const _GP_QRTR = 0x3FD0000000000000;
+const _GP_THRD = 0x3FD5555555555555;
+const _GP_THREE = 0x4008000000000000;
+const _GP_TWO = 0x4000000000000000;
+const _GP_L1 = 0x3FE3333333333303;
+const _GP_L2 = 0x3FDB6DB6DB6FABFF;
+const _GP_L3 = 0x3FD55555518F264D;
+const _GP_L4 = 0x3FD17460A91D4101;
+const _GP_L5 = 0x3FCD864A93C9DB65;
+const _GP_L6 = 0x3FCA7E284A454EEF;
+const _GP_P1 = 0x3FC555555555553E;
+const _GP_P2 = 0xBF66C16C16BEBD93;
+const _GP_P3 = 0x3F11566AAF25DE2C;
+const _GP_P4 = 0xBEBBBD41C5D26BF1;
+const _GP_P5 = 0x3E66376972BEA4D0;
+const _GP_LG2 = 0x3FE62E42FEFA39EF;
+const _GP_LG2_H = 0x3FE62E4300000000;
+const _GP_LG2_L = 0xBE205C610CA86C39;
+const _GP_OVT = 0x3C971547652B82FE;      # -(1024 - log2(ovfl + .5ulp))
+const _GP_CP = 0x3FEEC709DC3A03FD;       # 2/(3 ln 2)
+const _GP_CP_H = 0x3FEEC709E0000000;
+const _GP_CP_L = 0xBE3E2FE0145B01F5;
+const _GP_IVLN2 = 0x3FF71547652B82FE;    # 1/ln 2
+const _GP_IVLN2_H = 0x3FF7154760000000;
+const _GP_IVLN2_L = 0x3E54AE0BF85DDF44;
+const _GP_TWOM54 = 0x3C90000000000000;   # 2^-54
+const _GP_INF = 0x7FF0000000000000;
+const _GP_HI = 0xFFFFFFFF00000000;       # keeps the high word (fdlibm's SET_LOW_WORD(x, 0))
 
 # log2(ax) = t1 + t2 for a normal-or-subnormal ax > 0 with |y| <= 2^31, written to out[0..1].
 fn _gn_pow_log2(ax, out): i64 {
@@ -590,13 +623,13 @@ fn _gn_pow_log2(ax, out): i64 {
         else { n = n + 1; ix = ix - 0x00100000; }
     }
     ax = (ix << 32) | (ax & 0xFFFFFFFF);
-    var bp = F64_ONE;
+    var bp = _GN_ONE;
     var dph = 0;
     var dpl = 0;
     if (k == 1) { bp = _GP_BP1; dph = _GP_DPH1; dpl = _GP_DPL1; }
     # ss = s_h + s_l = (ax - bp) / (ax + bp)
     var u = f64_sub(ax, bp);
-    var v = f64_div(F64_ONE, f64_add(ax, bp));
+    var v = f64_div(_GN_ONE, f64_add(ax, bp));
     var ss = f64_mul(u, v);
     var s_h = ss & _GP_HI;
     var t_h = (((ix >> 1) | 0x20000000) + 0x00080000 + (k << 18)) << 32;
@@ -662,7 +695,7 @@ fn _gn_pow_exp2(p_h, p_l, z): i64 {
     t = f64_mul(zz, zz);
     var t1 = f64_sub(zz, f64_mul(t, _gn_pow_ppoly(t)));
     var r = f64_sub(f64_div(f64_mul(zz, t1), f64_sub(t1, _GP_TWO)), f64_add(w, f64_mul(zz, w)));
-    zz = f64_sub(F64_ONE, f64_sub(r, zz));
+    zz = f64_sub(_GN_ONE, f64_sub(r, zz));
     var hj = (zz >>> 32) + (n << 20);
     if ((hj >>> 20) > 0) { return ((hj & 0xFFFFFFFF) << 32) | (zz & 0xFFFFFFFF); }
     # subnormal result: scale by 2^n in ONE rounding — raise the exponent by 54, then
@@ -679,7 +712,7 @@ fn _gn_pow_exp2(p_h, p_l, z): i64 {
 # integral y, and each finite |y| > 2^64 is one, so pow(-1, 1e20) was +inf and
 # pow(-1, -1e20) +0 through 1.2.15 (filed 2026-11-08). pow(+1, y) never reaches here.
 fn _gn_pow_pos(ax, y): i64 {
-    if (ax == F64_ONE) { return F64_ONE; }
+    if (ax == _GN_ONE) { return _GN_ONE; }
     var ix = ax >> 32;
     var hy = y >>> 32;
     var iy = hy & 0x7FFFFFFF;
@@ -694,11 +727,23 @@ fn _gn_pow_pos(ax, y): i64 {
         }
         if (ix < 0x3FEFFFFF) { if (hy < 0) { return _GP_INF; } return 0; }
         if (ix > 0x3FF00000) { if (hy > 0) { return _GP_INF; } return 0; }
-        # |1 - x| <= 2^-20: log(x) = t - t^2/2 + t^3/3 - t^4/4 is exact enough
-        var t = f64_sub(ax, F64_ONE);
+        # |1 - x| <= 2^-20: log(x) = t - t^2/2 + t^3/3 - t^4/4 is exact enough, and
+        # log2(x) = u + v with u = ivln2_h·t, v the rest. u must be EXACT: t1 - u below
+        # recovers v's share only if it is, and |y·log2 x| (up to ~1075) multiplies
+        # whatever u lost into the exponent. ivln2_h has 24 significant bits and
+        # t = x - 1 up to 32 here, so the product can round (fdlibm assumed t had 20
+        # trailing zeros). Through 1.3.0 it did, and pow was up to ~710 ulp out for
+        # |y| > 2^31 with x within ~3.5e-7 of 1, sometimes +inf for a finite answer.
+        # 1.3.1 splits t = th + tl: th keeps 29 significant bits, so ivln2_h·th has at
+        # most 53 and is exact; tl = t - th is exact and goes into v as tl·ivln2_h
+        # (exact too, <= 48 bits). Where t has <= 29 bits, th = t and tl = +0, and
+        # every result is the 1.3.0 one bit for bit.
+        var t = f64_sub(ax, _GN_ONE);
         var w = f64_mul(f64_mul(t, t), f64_sub(_GP_HALF, f64_mul(t, f64_sub(_GP_THRD, f64_mul(t, _GP_QRTR)))));
-        var u = f64_mul(_GP_IVLN2_H, t);
-        var v = f64_sub(f64_mul(t, _GP_IVLN2_L), f64_mul(w, _GP_IVLN2));
+        var th = t & 0xFFFFFFFFFF000000;
+        var tl = f64_sub(t, th);
+        var u = f64_mul(_GP_IVLN2_H, th);
+        var v = f64_sub(f64_add(f64_mul(t, _GP_IVLN2_L), f64_mul(tl, _GP_IVLN2_H)), f64_mul(w, _GP_IVLN2));
         t1 = f64_add(u, v) & _GP_HI;
         t2 = f64_sub(v, f64_sub(t1, u));
     } else {
@@ -740,20 +785,20 @@ fn _gn_pow_pos(ax, y): i64 {
 
 # 2^54 — scales a subnormal into the normal range, exactly, before its exponent
 # is split.
-var _F64_2P54 = 0x4350000000000000;
+const _GN_2P54 = 0x4350000000000000;
 # The Chebyshev line A + B·f for cbrt(f) on [1, 2), within 0.9% everywhere.
-var _F64_CBRT_SEED_A = 0x3FE80F7C664572CF;    # 0.7518903729902265
-var _F64_CBRT_SEED_B = 0x3FD073DCDCFBC427;    # 0.25707170086303893
+const _GN_CBRT_SEED_A = 0x3FE80F7C664572CF;    # 0.7518903729902265
+const _GN_CBRT_SEED_B = 0x3FD073DCDCFBC427;    # 0.25707170086303893
 # 2^(1/3) and 2^(2/3), correctly rounded: the seed's scale when m = 2f or 4f.
-var _F64_CBRT2 = 0x3FF428A2F98D728B;
-var _F64_CBRT4 = 0x3FF965FEA53D6E3D;
+const _GN_CBRT2 = 0x3FF428A2F98D728B;
+const _GN_CBRT4 = 0x3FF965FEA53D6E3D;
 
 # Sign of h³ − mant·2^sh as -1, 0 or +1, EXACTLY, for h < 2^55, mant < 2^53 and
 # 104 <= sh < 110. The integers are up to 165 bits wide, so they are carried in
 # 26-bit limbs: every limb product is below 2^52 and no column sums more than
 # three of them, so nothing here comes near the i64 range. This comparison is
 # the entire rounding decision in ganita_f64_cbrt.
-fn _f64_cbrt_cmp(h, mant, sh): i64 {
+fn _gn_cbrt_cmp(h, mant, sh): i64 {
     var mk = 0x3FFFFFF;
     var h0 = h & mk;
     var h1 = (h >> 26) & mk;
@@ -819,12 +864,12 @@ fn _f64_cbrt_cmp(h, mant, sh): i64 {
 # root. At most 53 exact comparisons, whatever the input. ganita_f64_cbrt falls
 # back to this only if its approximation is ever further out than its bound
 # says it can be, so that its termination never rests on that bound.
-fn _f64_cbrt_bisect(mant, sh): i64 {
+fn _gn_cbrt_bisect(mant, sh): i64 {
     var lo = 0x0010000000000000;
     var hi = 0x0020000000000000;
     while (lo < hi) {
         var mid = lo + (hi - lo) / 2;
-        if (_f64_cbrt_cmp(mid + mid + 1, mant, sh) < 0) {
+        if (_gn_cbrt_cmp(mid + mid + 1, mant, sh) < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -835,8 +880,8 @@ fn _f64_cbrt_bisect(mant, sh): i64 {
 
 # Cube root, CORRECTLY ROUNDED for every f64, subnormals included.
 # Odd and sign-exact: cbrt(-x) is cbrt(x) with the sign bit set, cbrt(±0) = ±0,
-# cbrt(±inf) = ±inf, cbrt(NaN) = NaN. Exact on every perfect cube whose root is
-# representable, which correct rounding implies.
+# cbrt(±inf) = ±inf, and a NaN comes back quieted. Exact on every perfect cube whose
+# root is representable, which correct rounding implies.
 #
 # THREE STEPS, and only the last one decides the answer:
 #
@@ -852,7 +897,7 @@ fn _f64_cbrt_bisect(mant, sh): i64 {
 #   ROUND — with Y the significand of y as an integer (y = Y·2^-52), the root
 #     lies above Y's upper midpoint (2Y+1)·2^-53 exactly when
 #     (2Y+1)³ < mant·2^(107+r), where mant is x's 53-bit significand. Both sides
-#     are integers, compared exactly by _f64_cbrt_cmp. Walk Y up while that holds
+#     are integers, compared exactly by _gn_cbrt_cmp. Walk Y up while that holds
 #     and down while the mirror test holds: the root then lies between Y's two
 #     midpoints, which is the definition of round-to-nearest. There is no tie to
 #     break — (2Y±1)³ is odd and the right-hand side is even.
@@ -860,21 +905,24 @@ fn _f64_cbrt_bisect(mant, sh): i64 {
 # The approximation therefore decides how FAST this is, never what it returns:
 # by its bound the walk moves at most one step, and in practice about 8% of
 # inputs take that step. The walk is still capped, and hands over to
-# _f64_cbrt_bisect past the cap, so that no approximation — however broken a
+# _gn_cbrt_bisect past the cap, so that no approximation — however broken a
 # later edit might make it — can turn the walk into an unbounded loop.
 fn ganita_f64_cbrt(x): i64 {
     var sign = x & 0x8000000000000000;
     var ax = x & 0x7FFFFFFFFFFFFFFF;
-    # ±0, ±inf and NaN come back as they went in, sign bit included.
+    # ±0 and ±inf come back as they went in, sign bit included; a NaN quieted.
     if (ax == 0) { return x; }
-    if (ax >= 0x7FF0000000000000) { return x; }
+    if (ax >= 0x7FF0000000000000) {
+        if (ax > 0x7FF0000000000000) { return x | _GN_QUIET; }
+        return x;
+    }
 
     # SPLIT. e is the unbiased exponent, in [-1074, 1023] once a subnormal has
     # been scaled up by 2^54. Adding 1077 = 3·359 makes the dividend positive, so
     # the integer / and % below are floor division with no sign cases.
     var e = ((ax >> 52) & 0x7FF) - 1023;
     if (((ax >> 52) & 0x7FF) == 0) {
-        ax = f64_mul(ax, _F64_2P54);
+        ax = f64_mul(ax, _GN_2P54);
         e = ((ax >> 52) & 0x7FF) - 1023 - 54;
     }
     var q = e + 1077;
@@ -885,9 +933,9 @@ fn ganita_f64_cbrt(x): i64 {
 
     # APPROXIMATE. f = x's significand in [1, 2); m = f·2^r.
     var f = 0x3FF0000000000000 | frac;
-    var y = f64_add(_F64_CBRT_SEED_A, f64_mul(_F64_CBRT_SEED_B, f));
-    if (r == 1) { y = f64_mul(y, _F64_CBRT2); }
-    if (r == 2) { y = f64_mul(y, _F64_CBRT4); }
+    var y = f64_add(_GN_CBRT_SEED_A, f64_mul(_GN_CBRT_SEED_B, f));
+    if (r == 1) { y = f64_mul(y, _GN_CBRT2); }
+    if (r == 2) { y = f64_mul(y, _GN_CBRT4); }
     # Halley: y <- y - y·(y³ - m) / (2y³ + m). 0.9% -> 5e-7 -> below rounding.
     var it = 0;
     while (it < 2) {
@@ -907,15 +955,15 @@ fn ganita_f64_cbrt(x): i64 {
     var mant = 0x0010000000000000 | frac;
     var sh = 107 + r;
     var steps = 0;
-    while ((steps < 4) && (_f64_cbrt_cmp(yi + yi + 1, mant, sh) < 0)) {
+    while ((steps < 4) && (_gn_cbrt_cmp(yi + yi + 1, mant, sh) < 0)) {
         yi = yi + 1;
         steps = steps + 1;
     }
-    while ((steps < 4) && (_f64_cbrt_cmp(yi + yi - 1, mant, sh) > 0)) {
+    while ((steps < 4) && (_gn_cbrt_cmp(yi + yi - 1, mant, sh) > 0)) {
         yi = yi - 1;
         steps = steps + 1;
     }
-    if (steps >= 4) { yi = _f64_cbrt_bisect(mant, sh); }
+    if (steps >= 4) { yi = _gn_cbrt_bisect(mant, sh); }
 
     # cbrt(m) in [1, 2) rounds to at most 2.0, which is the one significand that
     # needs the next exponent. 1023 + k is in [665, 1364]: always a normal double.
@@ -990,10 +1038,10 @@ fn _gn_k_tan(x, y, iy): i64 {
         # iy - 2·(x - (w² / (w + iy) - r)): 1 - 2w/(1 + w) = tan(π/4 - t) for iy = 1,
         # -1 - 2w/(1 - w) = -1/tan(π/4 - t) for iy = -1. tan is odd: the sign
         # folded off above goes back on.
-        var fy = F64_ONE;
+        var fy = _GN_ONE;
         if (iy < 0) { fy = 0xBFF0000000000000; }
         var q = f64_sub(f64_div(f64_mul(w, w), f64_add(w, fy)), r);
-        var res = f64_sub(fy, f64_mul(F64_TWO, f64_sub(x, q)));
+        var res = f64_sub(fy, f64_mul(_GN_TWO, f64_sub(x, q)));
         if (neg == 1) { return res ^ 0x8000000000000000; }
         return res;
     }
@@ -1008,7 +1056,7 @@ fn _gn_k_tan(x, y, iy): i64 {
     var vt = f64_sub(r, f64_sub(zh, x));
     var a = f64_div(0xBFF0000000000000, w);
     var t = a & 0xFFFFFFFF00000000;
-    var e = f64_add(F64_ONE, f64_mul(t, zh));
+    var e = f64_add(_GN_ONE, f64_mul(t, zh));
     return f64_add(t, f64_mul(a, f64_add(e, f64_mul(t, vt))));
 }
 
@@ -1023,7 +1071,7 @@ fn _gn_k_tan(x, y, iy): i64 {
 # 10 million doubles aimed at the fold. A search, not a proof, so that is a floor:
 # the true worst may be higher. Odd and sign-exact: tan(-x) is tan(x) with the sign
 # bit flipped, tan(±0) = ±0 and a tiny x returns x, subnormals included.
-# tan(±inf) and tan(NaN) are NaN. Needs stdlib math >= cyrius 6.6.9 for
+# tan(±inf) is _GN_QNAN, and a NaN comes back quieted. Needs stdlib math >= cyrius 6.6.9 for
 # `_f64_rem_pio2`; on an older stdlib a call to it is a compile-time error naming
 # that symbol (ADR 0003).
 fn ganita_f64_tan(x): i64 {
@@ -1034,9 +1082,13 @@ fn ganita_f64_tan(x): i64 {
         if (ix < 0x3E400000) { return x; }
         return _gn_k_tan(x, 0, 1);
     }
-    # INFINITY: tan(±inf) has no value. inf - inf is NaN, and NaN - NaN keeps the
-    # NaN, so this answers both before the reduction sees them.
-    if (ix >= 0x7FF00000) { return f64_sub(x, x); }
+    # INFINITY: tan(±inf) has no value, and a NaN keeps its own; both are answered
+    # before the reduction sees them. Through 1.3.0 this was inf - inf, the target's
+    # default NaN (0xFFF8000000000000 on x86_64).
+    if (ix >= 0x7FF00000) {
+        if ((x & 0x000FFFFFFFFFFFFF) != 0) { return x | _GN_QUIET; }
+        return _GN_QNAN;
+    }
     # x = n·(π/2) + (y0 + y1), |y0 + y1| <= ~π/4. tan has period π, so only n's
     # parity matters: even n is tan(y), odd n is -1/tan(y).
     var y: i64[2];
@@ -1069,8 +1121,9 @@ fn ganita_f64_tan(x): i64 {
 # This hardens that fix and makes it available to every consumer.
 #
 # Domain notes:
-#   asin / acos: |x| ≤ 1. Outside the domain sqrt yields NaN and
-#     the atan chain propagates it — consistent with C's libm.
+#   asin / acos: |x| ≤ 1. Outside the domain each returns _GN_QNAN, from an
+#     explicit guard (1.3.1; through 1.3.0 asin let sqrt of a negative make the
+#     target's default NaN and the atan chain carry it).
 #   atan:  any x; atan(±∞) = ±π/2 exactly, which atan2 relies on.
 #   atan2: every (y, x), zeros and infinities of either sign included.
 #     (±0, ±0) is ±0 or ±π by the two signs, as in C libm — the C99
@@ -1082,14 +1135,17 @@ fn ganita_f64_tan(x): i64 {
 # 1,024 ulp in the result at 1 − 2^-27. From 1/2 up, 1 − |x| is exact
 # (Sterbenz), so the product carries only relative roundings (of 1 + |x| and of
 # the multiply) and nothing cancels: the same reason acos's half-angle form is
-# accurate.
+# accurate. asin(±0) = ±0; |x| > 1 (±inf included) is _GN_QNAN; a NaN comes back
+# quieted.
 fn ganita_f64_asin(x): i64 {
-    var a = f64_abs(x);
+    var a = x & 0x7FFFFFFFFFFFFFFF;
+    if (a > 0x7FF0000000000000) { return x | _GN_QUIET; }
+    if (a > _GN_ONE) { return _GN_QNAN; }
     var one_minus_xx = 0;
-    if (f64_lt(a, F64_HALF) == 1) {
-        one_minus_xx = f64_sub(F64_ONE, f64_mul(x, x));
+    if (f64_lt(a, _GN_HALF) == 1) {
+        one_minus_xx = f64_sub(_GN_ONE, f64_mul(x, x));
     } else {
-        one_minus_xx = f64_mul(f64_sub(F64_ONE, a), f64_add(F64_ONE, a));
+        one_minus_xx = f64_mul(f64_sub(_GN_ONE, a), f64_add(_GN_ONE, a));
     }
     var denom = f64_sqrt(one_minus_xx);
     return f64_atan(f64_div(x, denom));
@@ -1107,26 +1163,27 @@ fn ganita_f64_asin(x): i64 {
 # x = 1−δ the subtraction 1−x is exact, and the small quantity stays small
 # instead of being recovered by differencing two large ones. Near x = −1 the
 # roles swap and (1+x) is the exact one, so the branches are split at 0.
+# |x| > 1 (±inf included) is _GN_QNAN; a NaN comes back quieted.
 fn ganita_f64_acos(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
     # Outside [-1, 1] there is no real angle. NaN is the correct answer and the
     # formula below would produce it anyway through sqrt of a negative.
-    if (f64_gt(f64_abs(x), F64_ONE) == 1) { return f64_div(f64_from(0), f64_from(0)); }
+    if (f64_gt(f64_abs(x), _GN_ONE) == 1) { return _GN_QNAN; }
     if (f64_ge(x, f64_from(0)) == 1) {
         # 2·atan(√((1−x)/(1+x))) — accurate as x → 1, where acos → 0.
-        var num = f64_sub(F64_ONE, x);
-        var den = f64_add(F64_ONE, x);
-        return f64_mul(F64_TWO, f64_atan(f64_sqrt(f64_div(num, den))));
+        var num = f64_sub(_GN_ONE, x);
+        var den = f64_add(_GN_ONE, x);
+        return f64_mul(_GN_TWO, f64_atan(f64_sqrt(f64_div(num, den))));
     }
     # π − 2·atan(√((1+x)/(1−x))) — accurate as x → −1, where acos → π.
-    var num2 = f64_add(F64_ONE, x);
-    var den2 = f64_sub(F64_ONE, x);
-    return f64_sub(F64_PI, f64_mul(F64_TWO, f64_atan(f64_sqrt(f64_div(num2, den2)))));
+    var num2 = f64_add(_GN_ONE, x);
+    var den2 = f64_sub(_GN_ONE, x);
+    return f64_sub(_GN_PI, f64_mul(_GN_TWO, f64_atan(f64_sqrt(f64_div(num2, den2)))));
 }
 
 # 3π/4 — the double nearest it, 0.21 ulp below the exact value. C99 gives
-# atan2(±∞, −∞) = ±3π/4; π/4 for the (±∞, +∞) rows is the stdlib's F64_PI_4.
-var _F64_3PI_4 = 0x4002D97C7F3321D2;
+# atan2(±∞, −∞) = ±3π/4; π/4 for the (±∞, +∞) rows is _GN_PI_4 (stdlib F64_PI_4).
+const _GN_3PI_4 = 0x4002D97C7F3321D2;
 
 # Two-argument arctangent: the angle of the point (x, y), in [−π, π]. It answers
 # the whole C99 Annex F table (F.10.1.4), signs of zero included:
@@ -1137,7 +1194,7 @@ var _F64_3PI_4 = 0x4002D97C7F3321D2;
 #   atan2(±∞, x)        = ±π/2      for finite x
 #   atan2(±y, +∞)       = ±0        for finite y > 0
 #   atan2(±y, −∞)       = ±π        for finite y > 0
-#   atan2(NaN, x), atan2(y, NaN) = NaN (the NaN operand is returned, y first)
+#   atan2(NaN, x), atan2(y, NaN) = NaN (the NaN operand, quieted, y first)
 # Every other input is atan(y/x) corrected per quadrant:
 #   x > 0            : atan(y/x)                   (Q1 / Q4)
 #   x < 0, y > 0     : atan(y/x) + π               (Q2)
@@ -1151,44 +1208,45 @@ fn ganita_f64_atan2(y, x): i64 {
     # ⚡ Every special case is read off the magnitude bits ay and ax (sign cleared):
     # a NaN's magnitude is above +∞'s pattern, a zero's is 0, an infinity's equals
     # +∞'s pattern. Bit 63 is clear in both, so the signed compare orders them as
-    # magnitudes. Inline rather than through _f64_is_nan_pat / _f64_is_inf: every
+    # magnitudes. Inline rather than through _gn_is_nan_pat / _gn_is_inf: every
     # finite call pays for these tests before it reaches the quotient, and as
     # helper calls they cost about three times as much (measured at 1.2.11; the
     # figures are in the comment above the 1.2.11 atan2 rows in tests/ganita.bcyr).
     var ay = y & 0x7FFFFFFFFFFFFFFF;
     var ax = x & 0x7FFFFFFFFFFFFFFF;
-    # NaN in, NaN out — the NaN operand itself, as ganita_f64_hypot and the NaN
-    # guards of the one-argument functions here return x, so a payload survives.
+    # NaN in, NaN out — the NaN operand itself, quieted (1.3.1: a signaling NaN came
+    # back signaling), as ganita_f64_hypot and the NaN guards of the one-argument
+    # functions here return it, so a payload survives.
     # FIRST, because the zero tests below look at one argument only: a NaN y at
     # x = ±0 would take the x = ±0 branch and come back as the plausible finite
     # angle ±π/2 (through 1.2.10 it was always −π/2), and a NaN x at y = ±0 would
     # get the y = ±0 branch's ±0 or ±π.
-    if (ay > 0x7FF0000000000000) { return y; }
-    if (ax > 0x7FF0000000000000) { return x; }
+    if (ay > 0x7FF0000000000000) { return y | _GN_QUIET; }
+    if (ax > 0x7FF0000000000000) { return x | _GN_QUIET; }
     var ysign = y & 0x8000000000000000;
     var xneg = (x >> 63) & 1;
     # y = ±0: the answer is ±0 or ±π, keeping y's sign; x's sign bit picks
     # which, so x = −0 counts as negative and x = +0 as positive.
     if (ay == 0) {
-        if (xneg == 1) { return F64_PI | ysign; }
+        if (xneg == 1) { return _GN_PI | ysign; }
         return y;
     }
     # x = ±0 with y ≠ 0: straight up or down, ±π/2 by the sign of y.
-    if (ax == 0) { return F64_PI_2 | ysign; }
+    if (ax == 0) { return _GN_PI_2 | ysign; }
     # INFINITY: with both arguments infinite, y/x is ∞/∞ — the IEEE invalid
     # operation — and its NaN survives the quadrant correction below. Answered
     # from the sign bits instead. With only one argument infinite the general
     # path is exact and needs no guard: y/x is ±0 or ±∞, atan(±∞) is exactly
     # ±π/2, and π − π/2 is exact because the two constants share a significand.
     if ((ay == 0x7FF0000000000000) && (ax == 0x7FF0000000000000)) {
-        if (xneg == 1) { return _F64_3PI_4 | ysign; }
-        return F64_PI_4 | ysign;
+        if (xneg == 1) { return _GN_3PI_4 | ysign; }
+        return _GN_PI_4 | ysign;
     }
     var q = f64_atan(f64_div(y, x));
     if (xneg == 0) { return q; }
     # x < 0: move atan's [−π/2, π/2] result into Q2 or Q3 by the sign of y.
-    if (ysign != 0) { return f64_sub(q, F64_PI); }
-    return f64_add(q, F64_PI);
+    if (ysign != 0) { return f64_sub(q, _GN_PI); }
+    return f64_add(q, _GN_PI);
 }
 
 # ================================================================
@@ -1209,10 +1267,14 @@ fn ganita_f64_atan2(y, x): i64 {
 # for asinh is 1.61 ulp and for atanh about 1.7 (1.70 at x ≈ 0.44). No bound is
 # proven.
 #
-# Domains:
+# Domains (a NaN argument comes back quieted from each):
 #   asinh: all real x.
-#   acosh: x ≥ 1.       NaN below 1 and for NaN; +inf at +inf.
-#   atanh: |x| < 1.     ±inf at ±1, where it diverges; NaN outside.
+#   acosh: x ≥ 1.       _GN_QNAN below 1; +inf at +inf.
+#   atanh: |x| < 1.     ±inf at ±1, where it diverges; _GN_QNAN outside.
+
+# 1e-8, the double nearest it: asinh's x-itself cutoff. Through 1.3.0 every call
+# divided 1 by 1e8 to get it (the same bits).
+const _GN_ASINH_TINY = 0x3E45798EE2308C3A;
 
 # asinh(x) = ln(x + √(x² + 1)), computed on |x| and re-signed.
 #
@@ -1234,56 +1296,77 @@ fn ganita_f64_atan2(y, x): i64 {
 #                      CANCELLATION: the direct form's argument is 1 + small,
 #                      rounded before ln sees it — about eps/|x| relative, 1.3e8
 #                      ulp just above 1e-8 and still over 2 ulp near 1/2.
-#   |x| > 2^26      -> ln(|x|) + ln 2, since sqrt(x^2+1) -> |x| to well within
-#                      an ulp there and x*x would otherwise overflow.
+#   |x| > 2^26      -> ln(2|x|), since sqrt(x^2+1) -> |x| to well within an ulp
+#                      there and x*x would otherwise overflow. 2|x| is exact below
+#                      2^1023, so that is ln's one rounding, plus the dropped
+#                      1/(4x²), at most 1/64 ulp just above 2^26 (worst measured
+#                      0.5003 ulp, 18 results 1.3.0 rounded correctly are now
+#                      misrounded, far more the other way); from 2^1023, where
+#                      2|x| would overflow, ln(|x|) + ln 2. Through 1.3.0 it was
+#                      ln(|x|) + ln 2 throughout: two roundings, up to ~0.98 ulp,
+#                      and asinh stepped DOWN an ulp from 2^26 to the next double.
 #   otherwise       -> the direct form: from 2 up its argument is over 4, and
 #                      nothing cancels.
 fn ganita_f64_asinh(x): i64 {
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
     var a = f64_abs(x);
-    var r = f64_from(0);
-    if (f64_lt(a, f64_div(f64_from(1), f64_from(100000000))) == 1) {
+    var r = 0;
+    if (f64_lt(a, _GN_ASINH_TINY) == 1) {
         r = a;
-    } elif (f64_lt(a, F64_TWO) == 1) {
+    } elif (f64_lt(a, _GN_TWO) == 1) {
         var t = f64_mul(a, a);
-        r = _gn_log1p(f64_add(a, f64_div(t, f64_add(F64_ONE, f64_sqrt(f64_add(F64_ONE, t))))));
+        r = _gn_log1p(f64_add(a, f64_div(t, f64_add(_GN_ONE, f64_sqrt(f64_add(_GN_ONE, t))))));
     } else {
-        if (f64_gt(a, f64_from(67108864)) == 1) {
-            r = f64_add(f64_ln(a), f64_ln(f64_from(2)));
+        if (f64_gt(a, _GN_SQ_BIG) == 1) {
+            if (a < 0x7FE0000000000000) {
+                r = f64_ln(f64_add(a, a));
+            } else {
+                r = f64_add(f64_ln(a), _GN_LN2);
+            }
         } else {
-            r = f64_ln(f64_add(a, f64_sqrt(f64_add(f64_mul(a, a), F64_ONE))));
+            r = f64_ln(f64_add(a, f64_sqrt(f64_add(f64_mul(a, a), _GN_ONE))));
         }
     }
     if (((x >> 63) & 1) == 1) { return f64_neg(r); }
     return r;
 }
 
-# acosh(x) = ln(x + √(x² − 1)) from x = 2 up, defined for x ≥ 1. NaN below 1,
-# +inf at +inf, acosh(1) = +0.
+# acosh(x) = ln(x + √(x² − 1)) from x = 2 up, defined for x ≥ 1. _GN_QNAN below 1,
+# +inf at +inf, acosh(1) = +0; a NaN comes back quieted.
 #
 # OVERFLOW: x*x reaches +inf above ~1.34e154, so the whole expression came back
 # +inf for arguments whose answer is around 355 and perfectly finite. Above
-# 2^26, √(x²−1) equals x to within an ulp, so acosh(x) = ln(x) + ln 2 exactly —
-# and that form never squares anything.
+# 2^26, √(x²−1) equals x to within an ulp, so acosh(x) = ln(2x) — and that form
+# never squares anything. 2x is exact below 2^1023, so it is ln's one rounding,
+# plus the dropped −1/(4x²): at most 1/64 ulp just above 2^26, so the worst is
+# about 0.514 ulp there (0.5134 measured; 203 results 1.3.0 rounded correctly are
+# now one ulp off, against far more the other way); from 2^1023 it is ln(x) + ln 2.
+# Through 1.3.0 ln(x) + ln 2 throughout: two roundings, up to ~0.98 ulp, and a
+# step DOWN of an ulp across 2^26 (1.3.1).
 #
 # CANCELLATION below 2: x·x − 1 differences two numbers near 1, and ln(x + small)
 # rounds x + small first — 2.5e7 ulp at 1 + 2^-52. fdlibm e_acosh.c: with
 # t = x − 1, exact there (Sterbenz), acosh(x) = log1p(t + √(2t + t²)).
 fn ganita_f64_acosh(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
-    if (f64_lt(x, F64_ONE) == 1) { return f64_div(f64_from(0), f64_from(0)); }
-    if (_f64_is_inf(x) == 1) { return x; }
-    if (f64_gt(x, _F64_SQ_BIG) == 1) { return f64_add(f64_ln(x), F64_LN2); }
-    if (f64_lt(x, F64_TWO) == 1) {
-        var t = f64_sub(x, F64_ONE);
-        return _gn_log1p(f64_add(t, f64_sqrt(f64_add(f64_mul(F64_TWO, t), f64_mul(t, t)))));
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
+    if (f64_lt(x, _GN_ONE) == 1) { return _GN_QNAN; }
+    if (_gn_is_inf(x) == 1) { return x; }
+    if (f64_gt(x, _GN_SQ_BIG) == 1) {
+        if (x < 0x7FE0000000000000) { return f64_ln(f64_add(x, x)); }
+        return f64_add(f64_ln(x), _GN_LN2);
     }
-    var x2_minus_1 = f64_sub(f64_mul(x, x), F64_ONE);
+    if (f64_lt(x, _GN_TWO) == 1) {
+        var t = f64_sub(x, _GN_ONE);
+        return _gn_log1p(f64_add(t, f64_sqrt(f64_add(f64_mul(_GN_TWO, t), f64_mul(t, t)))));
+    }
+    var x2_minus_1 = f64_sub(f64_mul(x, x), _GN_ONE);
     return f64_ln(f64_add(x, f64_sqrt(x2_minus_1)));
 }
 
 # atanh(x) = ½ · ln((1 + x) / (1 − x)) = ½ · log1p(2x / (1 − x)), defined for
 # |x| < 1, computed on |x| and re-signed. Returns ±inf at ±1 (correct — the
-# function diverges there: log1p(+inf)) and NaN outside.
+# function diverges there: log1p(+inf)) and _GN_QNAN outside; a NaN comes back
+# quieted.
 #
 # CANCELLATION: for tiny x the quotient rounds to exactly 1.0 and ln(1) is 0, so
 # everything below ~1e-17 came back as a hard zero. atanh(x) = x + x^3/3 + ...,
@@ -1293,43 +1376,147 @@ fn ganita_f64_acosh(x): i64 {
 # rest goes through log1p, in fdlibm e_atanh.c's two forms: below 1/2
 # log1p(2|x| + 2|x|·|x|/(1 − |x|)), from 1/2 up log1p(2|x|/(1 − |x|)).
 fn ganita_f64_atanh(x): i64 {
-    if (_f64_is_nan_pat(x) == 1) { return x; }
+    if (_gn_is_nan_pat(x) == 1) { return x | _GN_QUIET; }
     var a = f64_abs(x);
-    if (f64_lt(a, _F64_TINY) == 1) { return x; }
-    if (f64_gt(a, F64_ONE) == 1) { return f64_div(f64_from(0), f64_from(0)); }
+    if (f64_lt(a, _GN_TINY) == 1) { return x; }
+    if (f64_gt(a, _GN_ONE) == 1) { return _GN_QNAN; }
     var t = 0;
-    if (f64_lt(a, F64_HALF) == 1) {
+    if (f64_lt(a, _GN_HALF) == 1) {
         var a2 = f64_add(a, a);
-        t = _gn_log1p(f64_add(a2, f64_div(f64_mul(a2, a), f64_sub(F64_ONE, a))));
+        t = _gn_log1p(f64_add(a2, f64_div(f64_mul(a2, a), f64_sub(_GN_ONE, a))));
     } else {
-        t = _gn_log1p(f64_div(f64_add(a, a), f64_sub(F64_ONE, a)));
+        t = _gn_log1p(f64_div(f64_add(a, a), f64_sub(_GN_ONE, a)));
     }
-    t = f64_mul(F64_HALF, t);
+    t = f64_mul(_GN_HALF, t);
     if (((x >> 63) & 1) == 1) { return f64_neg(t); }
     return t;
 }
 
-# Hypotenuse: sqrt(x^2 + y^2). No overflow protection (use for normal ranges).
+# Adds the double b to the expansion at e — n doubles, non-overlapping, least
+# significant first — exactly and in place, and returns its new length n + 1:
+# Shewchuk's Grow-Expansion, a chain of Knuth's two-sum (s + err = q + x with err
+# exact, for any finite q and x whose sum does not overflow). The value of an
+# expansion is the exact sum of its components, and its sign is the sign of its
+# last non-zero one. Private to _gn_hypot_top.
+fn _gn_grow(e, n, b): i64 {
+    var q = b;
+    var i = 0;
+    while (i < n) {
+        var x = load64(e + i * 8);
+        var s = f64_add(q, x);
+        var bv = f64_sub(s, q);
+        store64(e + i * 8, f64_add(f64_sub(q, f64_sub(s, bv)), f64_sub(x, bv)));
+        q = s;
+        i = i + 1;
+    }
+    store64(e + n * 8, q);
+    return n + 1;
+}
+
+# hypot's rare path (1.3.1), for legs mx >= my >= 0, finite, whose scaled form
+# mx·sqrt((ax/mx)² + (ay/mx)²) came out +inf — which needs mx > 2^1023.49. That
+# form is up to ~1.9 ulp off, so within ~1.4 ulp below DBL_MAX its rounding could
+# carry a finite answer past the overflow threshold M = DBL_MAX + 1/2 ulp, and
+# through 1.3.0 it came back +inf: hypot(0x7FA1FC2E756694D4, 0x7FEFFAF1BF665EB8),
+# DBL_MAX - 0.88 ulp, for one. Both legs are taken down by 2^-600, exactly (a my
+# that rounds there is a negligible leg), then:
+#   a² = p1 + e1 and b² = p2 + e2 EXACTLY (Veltkamp's split into 26-bit halves,
+#     Dekker's product), so S = a² + b² = s + lo to about 2^-104 relative;
+#   r = sqrt(s), corrected once by the residual S - r² (r² is split exactly too):
+#     h within 1/2 + 2^-50 ulp of sqrt(S), i.e. correctly rounded unless sqrt(S)
+#     lies within 2^-50 ulp of a midpoint; below DBL_MAX it scales back exactly.
+# From DBL_MAX up the overflow is decided EXACTLY instead: +inf when S >= M²
+# (IEEE's tie at M rounds to +inf too), DBL_MAX when S < M², from the sign of
+# S - M² over an exact expansion of its seven terms (scaled, M² = 2^848 - 2^795 +
+# 2^740). So this returns +inf exactly when the correctly rounded hypotenuse is
+# +inf. Plain f64 add/sub/mul/div/sqrt: the same bits on every target.
+fn _gn_hypot_top(mx, my): i64 {
+    var a = f64_mul(mx, 0x1A70000000000000);           # 2^-600
+    var b = f64_mul(my, 0x1A70000000000000);
+    # a = ah + al: c = a·(2^27 + 1), ah = c - (c - a); then a² - p1 = e1 exactly as
+    # ((ah² - p1) + 2·ah·al) + al². The same for b.
+    var c = f64_mul(a, 0x41A0000002000000);
+    var ah = f64_sub(c, f64_sub(c, a));
+    var al = f64_sub(a, ah);
+    var p1 = f64_mul(a, a);
+    var e1 = f64_add(f64_add(f64_sub(f64_mul(ah, ah), p1), f64_mul(f64_add(ah, ah), al)), f64_mul(al, al));
+    c = f64_mul(b, 0x41A0000002000000);
+    var bh = f64_sub(c, f64_sub(c, b));
+    var bl = f64_sub(b, bh);
+    var p2 = f64_mul(b, b);
+    var e2 = f64_add(f64_add(f64_sub(f64_mul(bh, bh), p2), f64_mul(f64_add(bh, bh), bl)), f64_mul(bl, bl));
+    # p1 >= p2, so s + t = p1 + p2 exactly (fast two-sum); lo gathers the tails.
+    var s = f64_add(p1, p2);
+    var t = f64_sub(p2, f64_sub(s, p1));
+    var lo = f64_add(t, f64_add(e1, e2));
+    # r² = q + f exactly; S - r² = ((s - q) - f) + lo, where s - q is exact
+    # (Sterbenz: q is within 2 ulp of s); then h = r + (S - r²)/(2r).
+    var r = f64_sqrt(s);
+    c = f64_mul(r, 0x41A0000002000000);
+    var rh = f64_sub(c, f64_sub(c, r));
+    var rl = f64_sub(r, rh);
+    var q = f64_mul(r, r);
+    var f = f64_add(f64_add(f64_sub(f64_mul(rh, rh), q), f64_mul(f64_add(rh, rh), rl)), f64_mul(rl, rl));
+    var d = f64_add(f64_sub(f64_sub(s, q), f), lo);
+    var h = f64_add(r, f64_div(d, f64_add(r, r)));
+    if (h < 0x5A6FFFFFFFFFFFFF) { return f64_mul(h, 0x6570000000000000); }   # < DBL_MAX·2^-600: ·2^600
+    var ex[64];
+    var n = _gn_grow(&ex, 0, p1);
+    n = _gn_grow(&ex, n, p2);
+    n = _gn_grow(&ex, n, e1);
+    n = _gn_grow(&ex, n, e2);
+    n = _gn_grow(&ex, n, 0xF4F0000000000000);            # - 2^848
+    n = _gn_grow(&ex, n, 0x71A0000000000000);            # + 2^795
+    n = _gn_grow(&ex, n, 0xEE30000000000000);            # - 2^740
+    while (n > 0) {
+        n = n - 1;
+        var v = load64(&ex + n * 8);
+        if ((v & 0x7FFFFFFFFFFFFFFF) != 0) {
+            if ((v >> 63) == 1) { return 0x7FEFFFFFFFFFFFFF; }   # S < M²: DBL_MAX
+            return 0x7FF0000000000000;
+        }
+    }
+    return 0x7FF0000000000000;                           # S = M² exactly: the tie, +inf
+}
+
+# Hypotenuse sqrt(x² + y²), with the larger leg scaled out first, so it neither
+# overflows nor underflows where the answer is representable. hypot(±inf, y) = +inf
+# for every y, NaN included (C11 F.10.4.3); otherwise a NaN argument comes back
+# quieted, x's first. NOT correctly rounded: the two divisions add two roundings to
+# those of the squares, the sum and the sqrt, and the result is up to about 1.9 ulp
+# off (ganita_f64_hypot_cr is correctly rounded). +inf means the answer overflows:
+# from 1.3.1 a +inf from the scaled form is recomputed exactly (_gn_hypot_top), and
+# through 1.3.0 that came back +inf for some finite answers within ~1.4 ulp of
+# DBL_MAX. (Through 1.3.0 this comment said "no overflow protection": stale since
+# 1.2.4 added the scaling.)
 fn ganita_f64_hypot(x, y): i64 {
-    var ax = f64_abs(x);
-    var ay = f64_abs(y);
+    # ⚡ Classified on the magnitude bits, inline (1.3.1): the same tests in the same
+    # order as the helper calls they replace, as in ganita_f64_atan2.
+    var ax = x & 0x7FFFFFFFFFFFFFFF;
+    var ay = y & 0x7FFFFFFFFFFFFFFF;
     # hypot(±inf, anything) = +inf, NaN INCLUDED — that is the C rule, and it
     # outranks NaN propagation: the magnitude is infinite whatever the other leg
     # is, so there is nothing indeterminate to report. The infinity test must
     # therefore come FIRST.
-    if (_f64_is_inf(ax) == 1 || _f64_is_inf(ay) == 1) { return f64_div(F64_ONE, f64_from(0)); }
-    if (_f64_is_nan_pat(x) == 1) { return x; }
-    if (_f64_is_nan_pat(y) == 1) { return y; }
+    if ((ax == 0x7FF0000000000000) || (ay == 0x7FF0000000000000)) { return 0x7FF0000000000000; }
+    if (ax > 0x7FF0000000000000) { return x | _GN_QUIET; }
+    if (ay > 0x7FF0000000000000) { return y | _GN_QUIET; }
     # Scale by the larger leg. The direct form squares first, so it overflowed to
     # +inf above ~1.3e154 and underflowed to 0 below ~1.5e-162 — for hypotenuses
     # that are perfectly representable. Not overflowing is the ENTIRE reason this
     # function exists rather than callers writing sqrt(x*x + y*y) themselves.
     var mx = ax;
-    if (f64_gt(ay, mx) == 1) { mx = ay; }
-    if (mx & 0x7FFFFFFFFFFFFFFF == 0) { return f64_from(0); }
+    var mn = ay;
+    if (ay > ax) {
+        mx = ay;
+        mn = ax;
+    }
+    if (mx == 0) { return 0; }
     var rx = f64_div(ax, mx);
     var ry = f64_div(ay, mx);
-    return f64_mul(mx, f64_sqrt(f64_add(f64_mul(rx, rx), f64_mul(ry, ry))));
+    var h = f64_mul(mx, f64_sqrt(f64_add(f64_mul(rx, rx), f64_mul(ry, ry))));
+    if (h == 0x7FF0000000000000) { return _gn_hypot_top(mx, mn); }
+    return h;
 }
 
 # fmod(x, y) (1.3.0): C's fmod, Rust's `%` on f64. The remainder of TRUNCATED division,
@@ -1352,8 +1539,19 @@ fn ganita_f64_hypot(x, y): i64 {
 #
 # A port of hisab 3.4.1's f64_fmod (same author, same license), itself fdlibm's e_fmod
 # shape: integer bit operations only, so no toolchain, stdlib or target changes a bit.
-# Both magnitudes are unpacked to m·2^(e-1075), m shift-subtracted by y's once per
-# binade of exponent gap (at most 2097), the remainder renormalised. ~20 ns a call.
+# Both magnitudes are unpacked to m·2^(e-1075) and x's is reduced modulo y's across
+# their exponent gap n (at most 2097), the remainder renormalised. COST grows with n.
+# Thread CPU time on x86_64 (Zen 3; 1.3.1 and the 1.3.0 body interleaved, best of 25;
+# the core's other SMT thread idle): ~15 ns at n = 0 and ~20 ns on pravash's sampler
+# ranges (x in [-200, 200), y in [4, 64)), then ~2.1 ns a binade to n = 10 (~37 ns).
+# Past that each ten binades take one integer remainder (2-3 ns) and the last one to
+# ten a step each: n = 11 ~18 ns, n = 100 ~56 ns, and the worst case,
+# fmod(DBL_MAX, 2^-1074) at n = 2097, ~0.67 µs. Through 1.3.0 every binade took a
+# step: n = 100 ~220 ns, the worst ~4.4 µs (6.6x). A busy SMT sibling about doubles a
+# step and barely slows a remainder: the worst case is then ~9.1 µs against ~0.79 µs
+# (12x). Gaps up to 10 pay one compare more than in 1.3.0: under 10% (pravash's
+# ranges 18 -> 20 ns). A subnormal y, or a remainder far below y, adds up to ~50 ns:
+# one bit at a time.
 fn ganita_f64_fmod(x, y): i64 {
     var hy = y & 0x7FFFFFFFFFFFFFFF;
     var sx = x & 0x8000000000000000;
@@ -1387,10 +1585,20 @@ fn ganita_f64_fmod(x, y): i64 {
     } else {
         my = my | 0x0010000000000000;
     }
-    # One step per binade of the gap: subtract my where it fits, then double. `>>` is
-    # the logical shift, so 0 - (t >> 63) is all ones exactly when t is negative.
+    # The remainder is (mx·2^n) mod my for the gap n. ⚡ A wide gap goes ten binades a
+    # step (1.3.1), as an exact integer remainder: mx < 2^53 always (a significand, then
+    # a remainder below my), so mx << 10 stays below 2^63 and `%` — signed and
+    # truncating — sees two positive i64s. Ten is the most it can take: eleven can wrap
+    # negative, and the renormalisation below would then never end. The last n <= 10
+    # binades take the 1.3.0 step, one per binade: subtract my where it fits, then
+    # double. `>>` is the logical shift, so 0 - (t >> 63) is all ones exactly when t is
+    # negative. Both compute the same residue, so the result is the 1.3.0 one bit for bit.
     var n = ex - ey;
     var t = 0;
+    while (n > 10) {
+        mx = (mx << 10) % my;
+        n = n - 10;
+    }
     while (n > 0) {
         t = mx - my;
         mx = (t + (my & (0 - (t >> 63)))) << 1;

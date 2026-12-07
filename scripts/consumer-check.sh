@@ -75,9 +75,12 @@ BODY
 
     ok=1
     problems=""
+    # `cyrius build` prints its "compile <src> -> <out> [x86_64] " prefix without a newline, so the FIRST
+    # diagnostic shares that line: a `^warning:` grep missed a build whose only warning it was (an
+    # undefined leaf function, say). Match the word anywhere after a line start or a blank (1.3.1).
     if out=$(cyrius build --no-deps "$src" "$OUT/${name}.bin" 2>&1); then
-        if echo "$out" | grep -q '^warning:'; then
-            ok=0; problems=$(echo "$out" | grep '^warning:')
+        if echo "$out" | grep -Eq '(^|[[:space:]])warning:'; then
+            ok=0; problems=$(echo "$out" | grep -E '(^|[[:space:]])warning:')
         fi
     else
         ok=0; problems=$(echo "$out" | tail -20)

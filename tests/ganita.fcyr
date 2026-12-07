@@ -1,18 +1,2453 @@
-# ganita fuzz harness
+# ganita fuzz harness (1.3.1, roadmap G-1): seeded, deterministic, contract-checking.
+#
+# WHAT IT DRAWS. Each iteration runs one family of calls, round-robin: the LU family (lu, det, lu_solve, inv,
+# inv_into), Cholesky (cholesky, cholesky_solve), qr, least_squares, gaussian_elim, eigen_sym, the SVD family
+# (svd, rank, condition, pseudo_inv), the matrix carriers, fmod, the f64 functions and their correctly rounded
+# twins, the _cr tier on its own, the f32 tier, and the integer functions. Every call gets VALID-SHAPE
+# arguments with adversarial VALUES: n cycles through 1..8, each matrix takes a binary exponent from the
+# moderate band, the top of the range (2^1000..2^1023), the bottom (2^-1074..2^-900) or anywhere, mixed with
+# ±0, subnormals, near-DBL_MAX and near-DBL_MIN outliers, small integers, NaN (quiet and signaling, any
+# payload) and ±inf, in structured kinds (symmetric, SPD, singular, near-singular, graded, triangular, zero).
+# Undocumented out-param use (wrong shapes, overlap the docs do not allow, null pointers) is not drawn: the
+# suite pins those refusals. The documented in-place forms (lu_solve and cholesky_solve with out_x == b,
+# inv_into with out == m) are.
+#
+# WHAT IT CHECKS. Contracts and bounds, never a result's exact bits, so an accuracy fix does not turn it red:
+#   - every status is in the function's ADR 0001 vocabulary;
+#   - ADR 0004: a NaN or infinite input is refused in the function's failure shape with nothing written
+#     (out-params are filled with a canary first and compared after), and the carriers propagate it;
+#   - on success, where the largest |entry| lies in [2^-60, 2^60]: backward-error bounds for lu, lu_solve,
+#     the inverse, cholesky, cholesky_solve, qr, least_squares, gaussian_elim, eigen_sym and svd;
+#     orthogonality; the pivot vector is a permutation whose parity is lu's sign; det against the pivots;
+#   - the documented bit-identities: in place == out of place (lu_solve, cholesky_solve, inv_into), inv ==
+#     inv_into, inv_into's verdict == lu's (bar 1.3.1's refusal of an inverse that overflows after a
+#     working-scale move, checked through lu_solve), rank == the count of svd's sigma above a finite tol;
+#   - fmod against an exact integer reference; pow, hypot, tan, asin, acos, atan2, tanh and tanh_fast against
+#     their _cr twins within their bounds; sinh, cosh, asinh, acosh, atanh against identities on the _cr tier;
+#     the _cr tier's symmetries, its monotonicity and its binary32 forms against the narrowed binary64 ones;
+#     the f32 arithmetic, comparators, rounding and lerp against the same operations in f64, narrowed after
+#     each one (exact: 53 >= 2·24 + 2); cbrt on perfect cubes; binomial and fibonacci exactly.
+# A NaN result is checked as a NaN, never by its bits: the fresh-NaN and quieting conventions may change.
+#
+# TIGHTENED AT 1.3.1, as the 1.3.0 gaps closed: Q's entries are checked at every scale (qr lifts a matrix
+# below 2^-900, F014); pow is held to 1 ulp of pow_cr for every y (F022 closed the |y| > 2^31 band near x = 1)
+# and hypot to 2 ulp everywhere (F023: no +inf just below DBL_MAX; DBL_MAX for a correctly rounded +inf is
+# one step); rank(A, +inf) is -2 (F015); a success from gaussian_elim or least_squares never carries a NaN
+# (their back substitutions are watched, F010/F014). STILL LOOSE, by design: qr's residual and R's
+# sub-diagonal allow 2·sqrt(m)·LINALG_EPS·max|a| and least_squares' bound 4·n·sqrt(m)·LINALG_EPS, since qr
+# skips a reflector whose sub-column is negligible at LINALG_EPS against its own column (F017 made that test
+# column-relative; 1.3.0 judged it against max|a|, so qr([[1e-13, 1], [1e-13, 1]]) gave (Q·R)[1][0] = -1e-13).
+# The residual bounds apply only where every entry's largest magnitude is in [2^-60, 2^60]. gaussian_elim's
+# verdict is lu's, except that from 1.3.1 it may also refuse a system whose solution overflows past about
+# 2^1088, which lu cannot see; that refusal is checked through lu_solve of the same b.
+#
+# HOW TO RUN. CI runs `cyrius fuzz --poison`: alloc() then puts redzones around every block, and each call is
+# followed by poison_sweep(), so a heap write past any block fails at once, naming the call (exit 86). Plain
+# `cyrius fuzz` runs the same calls and checks without redzones. The last line prints a digest of every
+# non-pointer result, so `cyrius fuzz --poison=ab` also catches a read of redzone bytes (the two runs differ).
+# A failure prints its seed, iteration, family and n; set E_SEEDS / E_ITERS below to replay it.
 
-# Fuzz entry point: one iteration over `len` bytes at `data`.
-fn fuzz_main(data, len) {
-    if (len == 0) { return 0; }
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/math.cyr"
+
+include "src/matrix.cyr"
+include "src/linalg.cyr"
+include "src/math_advanced.cyr"
+include "src/math_f32.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
+include "src/_compat.cyr"
+
+# Seeds and iterations per seed. The run asserts a floor on the checks made, so it cannot decay to a no-op.
+var E_SEEDS = 8;
+var E_ITERS = 15000;
+var E_NFAM = 15;
+var E_MIN_CHECKS = 5000000;
+
+var E_RNG = 0;
+var E_SEED = 0;
+var E_IT = 0;
+var E_FAM = 0;
+var E_N = 0;
+var E_BAD = 0;
+var E_CALLS = 0;
+var E_CHECKS = 0;
+var E_DIG = 0xCBF29CE484222325;
+var E_IN = 0;
+# 2^-53, the unit roundoff.
+var E_U = 0x3CA0000000000000;
+# Out-params are filled with this signaling-NaN pattern before a call; no function computes it.
+var E_CANARY = 0x7FF0DEADBEEF5A5A;
+
+# ================================================================
+# Generators
+# ================================================================
+
+# splitmix64: the next 64 random bits.
+fn t_e_rnd(): i64 {
+    E_RNG = E_RNG + 0x9E3779B97F4A7C15;
+    var z = E_RNG;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+# Uniform in [0, k), k > 0.
+fn t_e_below(k): i64 { return (t_e_rnd() >> 1) % k; }
+
+# The binary64 value with sign sg (0 or 1), unbiased exponent e and fraction bits frac: subnormal below
+# 2^-1022, a signed zero below 2^-1074, infinite above 2^1023.
+fn t_e_make(sg, e, frac): i64 {
+    var s = sg << 63;
+    if (e > 1023) { return s | 0x7FF0000000000000; }
+    if (e >= 0 - 1022) { return s | ((e + 1023) << 52) | (frac & 0xFFFFFFFFFFFFF); }
+    if (e < 0 - 1074) { return s; }
+    var m = (frac & 0xFFFFFFFFFFFFF) | 0x10000000000000;
+    return s | (m >> (0 - 1022 - e));
+}
+
+# A matrix's binary exponent: the moderate band mostly, else the top, the bottom, or anywhere.
+fn t_e_regime(): i64 {
+    var k = t_e_below(20);
+    if (k < 13) { return t_e_below(121) - 60; }
+    if (k < 15) { return 1000 + t_e_below(24); }
+    if (k < 17) { return 0 - 1074 + t_e_below(175); }
+    return t_e_below(2098) - 1074;
+}
+
+# A non-finite value: ±inf, or a quiet or signaling NaN with a random sign and payload.
+fn t_e_nonfinite(): i64 {
+    var k = t_e_below(4);
+    if (k == 0) { return 0x7FF0000000000000; }
+    if (k == 1) { return 0xFFF0000000000000; }
+    if (k == 2) { return 0x7FF8000000000000 | (t_e_rnd() & 0x8007FFFFFFFFFFFF); }
+    return 0x7FF0000000000001 | (t_e_rnd() & 0x8003FFFFFFFFFFFF);
+}
+
+# An outlier entry: a signed zero, a subnormal, a value near DBL_MAX or DBL_MIN, or a small integer.
+fn t_e_outlier(): i64 {
+    var k = t_e_below(6);
+    var sg = t_e_below(2) << 63;
+    if (k == 0) { return sg; }
+    if (k == 1) { return sg | (1 + t_e_below(0xFFFFFFFFFFFFF)); }
+    if (k == 2) { return sg | (0x7FEFFFFFFFFFFFFF - t_e_below(1 << 40)); }
+    if (k == 3) { return sg | (0x0010000000000000 + t_e_below(1 << 20)); }
+    return f64_from(t_e_below(9) - 4);
+}
+
+# Any f64: random bits, a non-finite value, an outlier, a value near 1, or one of moderate size.
+fn t_e_any(): i64 {
+    var k = t_e_below(16);
+    if (k == 0) { return t_e_rnd(); }
+    if (k == 1) { return t_e_nonfinite(); }
+    if (k < 4) { return t_e_outlier(); }
+    if (k == 4) { return (t_e_below(2) << 63) | (0x3FF0000000000000 + t_e_below(1 << 21) - (1 << 20)); }
+    return t_e_make(t_e_below(2), t_e_below(81) - 40, t_e_rnd());
+}
+
+# Fill n words at p with entries at exponent e: spread over `spread` binades, with outliers at rate 1/`orate`
+# (0: none) and zeros at rate 1/`zrate` (0: none).
+fn t_e_fillw(p, n, e, spread, orate, zrate): i64 {
+    var i = 0;
+    while (i < n) {
+        var v = t_e_make(t_e_below(2), e - t_e_below(spread), t_e_rnd());
+        if (orate > 0) { if (t_e_below(orate) == 0) { v = t_e_outlier(); } }
+        if (zrate > 0) { if (t_e_below(zrate) == 0) { v = 0; } }
+        store64(p + i * 8, v);
+        i = i + 1;
+    }
     return 0;
 }
 
-# Harness entry point — drives `fuzz_main` with a fixed seed input.
-fn main() {
+# Plant 1 or 2 non-finite entries among n words at p.
+fn t_e_spoil(p, n): i64 {
+    store64(p + t_e_below(n) * 8, t_e_nonfinite());
+    if (t_e_below(2) == 0) { store64(p + t_e_below(n) * 8, t_e_nonfinite()); }
+    return 0;
+}
+
+# An r x c matrix of a random kind at exponent e (kinds that need a square shape fall back to general).
+fn t_e_matk(r, c, e, kind): i64 {
+    var m = ganita_mat_new(r, c);
+    var spread = 1;
+    var sk = t_e_below(4);
+    if (sk == 1) { spread = 4; }
+    if (sk == 2) { spread = 30; }
+    if (sk == 3) { spread = 200; }
+    var orate = 0;
+    if (t_e_below(3) == 0) { orate = 6; }
+    var zrate = 0;
+    if (t_e_below(4) == 0) { zrate = 3; }
+    t_e_fillw(m + 16, r * c, e, spread, orate, zrate);
+    var i = 0;
+    var j = 0;
+    if (kind == 1 && r == c) {
+        # symmetric: mirror the lower triangle
+        i = 0;
+        while (i < r) {
+            j = i + 1;
+            while (j < c) { ganita_mat_set(m, i, j, ganita_mat_get(m, j, i)); j = j + 1; }
+            i = i + 1;
+        }
+    }
+    if (kind == 2 && r > 1) {
+        # singular: a repeated row, or a zero column
+        var a = t_e_below(r);
+        var b = (a + 1 + t_e_below(r - 1)) % r;
+        if (t_e_below(2) == 0) {
+            j = 0;
+            while (j < c) { ganita_mat_set(m, b, j, ganita_mat_get(m, a, j)); j = j + 1; }
+        } else {
+            var z = t_e_below(c);
+            i = 0;
+            while (i < r) { ganita_mat_set(m, i, z, 0); i = i + 1; }
+        }
+    }
+    if (kind == 3 && r > 1) {
+        # near-singular: a repeated row, one entry nudged by 2^-20..2^-50 of itself
+        var a3 = t_e_below(r);
+        var b3 = (a3 + 1 + t_e_below(r - 1)) % r;
+        j = 0;
+        while (j < c) { ganita_mat_set(m, b3, j, ganita_mat_get(m, a3, j)); j = j + 1; }
+        var jj = t_e_below(c);
+        var v = ganita_mat_get(m, b3, jj);
+        var nudge = t_e_make(0, 0 - 20 - t_e_below(31), t_e_rnd());
+        ganita_mat_set(m, b3, jj, f64_mul(v, f64_add(0x3FF0000000000000, nudge)));
+    }
+    if (kind == 4) {
+        # graded: rows and columns times powers of two
+        var g = t_e_below(25) - 12;
+        var h = t_e_below(25) - 12;
+        i = 0;
+        while (i < r) {
+            j = 0;
+            while (j < c) {
+                var sc = t_e_make(0, g * i + h * j, 0);
+                ganita_mat_set(m, i, j, f64_mul(ganita_mat_get(m, i, j), sc));
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    if (kind == 5) {
+        # triangular: zero one side of the diagonal
+        var up = t_e_below(2);
+        i = 0;
+        while (i < r) {
+            j = 0;
+            while (j < c) {
+                if ((up == 1 && j > i) || (up == 0 && j < i)) { ganita_mat_set(m, i, j, 0); }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    if (kind == 6) {
+        # small integers: exact arithmetic, ties and exact singularity
+        i = 0;
+        while (i < r * c) { store64(m + 16 + i * 8, f64_from(t_e_below(9) - 4)); i = i + 1; }
+    }
+    if (kind == 7) {
+        i = 0;
+        while (i < r * c) { store64(m + 16 + i * 8, 0); i = i + 1; }
+    }
+    return m;
+}
+
+# A random r x c matrix: a random kind and exponent, non-finite entries planted 1 time in 8.
+fn t_e_mat(r, c): i64 {
+    var kind = t_e_below(9);
+    if (kind == 8) { kind = 0; }
+    var m = t_e_matk(r, c, t_e_regime(), kind);
+    if (t_e_below(8) == 0) { t_e_spoil(m + 16, r * c); }
+    return m;
+}
+
+# A symmetric positive definite n x n matrix, strictly diagonally dominant, times 2^e.
+fn t_e_spd(n, e): i64 {
+    var b = ganita_mat_new(n, n);
+    t_e_fillw(b + 16, n * n, 0 - 1, 3, 0, 0);
+    var m = ganita_mat_new(n, n);
+    var sc = t_e_make(0, e, 0);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var s = f64_from(0);
+            var k = 0;
+            while (k < n) {
+                s = f64_add(s, f64_mul(ganita_mat_get(b, i, k), ganita_mat_get(b, j, k)));
+                k = k + 1;
+            }
+            if (i == j) { s = f64_add(s, f64_from(n * n)); }
+            ganita_mat_set(m, i, j, f64_mul(s, sc));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+# n words of right-hand side at exponent e, a non-finite entry planted 1 time in 10.
+fn t_e_vec(n, e): i64 {
+    var p = alloc(n * 8);
+    t_e_fillw(p, n, e, 3, 12, 10);
+    if (t_e_below(10) == 0) { t_e_spoil(p, n); }
+    return p;
+}
+
+# ================================================================
+# Checking
+# ================================================================
+
+# Mix a result word into the run's digest.
+fn t_e_mix(v): i64 {
+    E_DIG = (E_DIG ^ v) * 0x100000001B3;
+    return 0;
+}
+
+# Mix n words at p into the digest.
+fn t_e_mixw(p, n): i64 {
+    var i = 0;
+    while (i < n) { t_e_mix(load64(p + i * 8)); i = i + 1; }
+    return 0;
+}
+
+# Write a string to stderr.
+fn t_e_err(s): i64 {
+    syscall(1, 2, s, strlen(s));
+    return 0;
+}
+
+# Write a word to stderr as 16 hex digits.
+fn t_e_errhex(v): i64 {
+    var buf[24];
+    var i = 0;
+    while (i < 16) {
+        var d = (v >> (60 - 4 * i)) & 15;
+        var ch = 48 + d;
+        if (d > 9) { ch = 87 + d; }
+        store8(&buf + i, ch);
+        i = i + 1;
+    }
+    syscall(1, 2, &buf, 16);
+    return 0;
+}
+
+# Dump the current input matrix (E_IN) to stderr, bit patterns row-major.
+fn t_e_dump(): i64 {
+    if (E_IN == 0) { return 0; }
+    var r = ganita_mat_rows(E_IN);
+    var c = ganita_mat_cols(E_IN);
+    t_e_err("  input ");
+    fmt_int_fd(2, r);
+    t_e_err("x");
+    fmt_int_fd(2, c);
+    t_e_err(":");
+    var i = 0;
+    while (i < r * c) {
+        if (i % c == 0) { t_e_err("\n   "); }
+        t_e_err(" 0x");
+        t_e_errhex(load64(E_IN + 16 + i * 8));
+        i = i + 1;
+    }
+    t_e_err("\n");
+    return 0;
+}
+
+# End a FUZZ FAIL line with what replays it: " [seed S, iteration I, family F, n N]".
+fn t_e_where(): i64 {
+    t_e_err(" [seed ");
+    fmt_int_fd(2, E_SEED);
+    t_e_err(", iteration ");
+    fmt_int_fd(2, E_IT);
+    t_e_err(", family ");
+    fmt_int_fd(2, E_FAM);
+    t_e_err(", n ");
+    fmt_int_fd(2, E_N);
+    t_e_err("]\n");
+    return 0;
+}
+
+# Report a failed check with what reproduces it (seed, iteration, family, n), and count it.
+fn t_e_fail(what): i64 {
+    E_BAD = E_BAD + 1;
+    if (E_BAD > 20) { return 0; }
+    t_e_err("FUZZ FAIL ");
+    t_e_err(what);
+    t_e_where();
+    if (E_BAD <= 12) { t_e_dump(); }
+    return 0;
+}
+
+# One check: count it, and report `what` when cond is 0.
+fn t_e_ok(cond, what): i64 {
+    E_CHECKS = E_CHECKS + 1;
+    if (cond == 0) { t_e_fail(what); }
+    return cond;
+}
+
+# After every library call: count it, and under CYRIUS_POISON sweep every live block's redzones. A changed
+# redzone is fatal (exit 86), so its one-line report is always printed, whatever E_BAD stands at.
+fn t_e_after(name): i64 {
+    E_CALLS = E_CALLS + 1;
+    #ifdef CYRIUS_POISON
+    if (poison_sweep() != 0) {
+        t_e_err("FUZZ FAIL heap redzone changed after ");
+        t_e_err(name);
+        t_e_where();
+        t_e_dump();
+        syscall(60, 86);
+    }
+    #endif
+    return 0;
+}
+
+# 1 when the f64 bit pattern is a NaN.
+fn t_e_isnan(x): i64 {
+    if ((x & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) { return 1; }
+    return 0;
+}
+
+# 1 when the f64 bit pattern is finite.
+fn t_e_isfin(x): i64 {
+    if ((x & 0x7FF0000000000000) != 0x7FF0000000000000) { return 1; }
+    return 0;
+}
+
+# 1 when the f32 bit pattern (low 32 bits) is a NaN.
+fn t_e_isnan32(x): i64 {
+    if ((x & 0x7FFFFFFF) > 0x7F800000) { return 1; }
+    return 0;
+}
+
+# 1 when all n words at p are finite.
+fn t_e_allfin(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (t_e_isfin(load64(p + i * 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when none of the n words at p is a NaN (an infinity is allowed).
+fn t_e_nonan(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (t_e_isnan(load64(p + i * 8)) == 1) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when all n words at p are zeros (either sign).
+fn t_e_allzero(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if ((load64(p + i * 8) & 0x7FFFFFFFFFFFFFFF) != 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The largest |v| over n finite words at p (bit patterns of non-negative doubles order as integers).
+fn t_e_maxabs(p, n): i64 {
+    var mx = 0;
+    var i = 0;
+    while (i < n) {
+        var a = load64(p + i * 8) & 0x7FFFFFFFFFFFFFFF;
+        if (a > mx) { mx = a; }
+        i = i + 1;
+    }
+    return mx;
+}
+
+# 1 when the n words at p are finite with the largest magnitude in [2^-60, 2^60], where the bounds are checked.
+fn t_e_moderate(p, n): i64 {
+    if (t_e_allfin(p, n) == 0) { return 0; }
+    var mx = t_e_maxabs(p, n);
+    if (mx < 0x3C30000000000000 || mx > 0x43B0000000000000) { return 0; }
+    return 1;
+}
+
+# Fill n words at p with the canary.
+fn t_e_canary(p, n): i64 {
+    var i = 0;
+    while (i < n) { store64(p + i * 8, E_CANARY); i = i + 1; }
+    return 0;
+}
+
+# 1 when the n words at p still hold the canary.
+fn t_e_untouched(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(p + i * 8) != E_CANARY) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# 1 when n words at p and q are identical bit patterns.
+fn t_e_same(p, q, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load64(p + i * 8) != load64(q + i * 8)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# A fresh copy of n words.
+fn t_e_dupw(p, n): i64 {
+    var q = alloc(n * 8);
+    var i = 0;
+    while (i < n) { store64(q + i * 8, load64(p + i * 8)); i = i + 1; }
+    return q;
+}
+
+# The ordered integer key of an f64: its order is the numeric order (-0 and +0 adjacent at 0).
+fn t_e_key(x): i64 {
+    if (x < 0) { return 0 - (x & 0x7FFFFFFFFFFFFFFF); }
+    return x;
+}
+
+# Distance in ulps between two non-NaN doubles.
+fn t_e_ulps(a, b): i64 {
+    var d = t_e_key(a) - t_e_key(b);
+    if (d < 0) { return 0 - d; }
+    return d;
+}
+
+# Distance in ulps between two non-NaN binary32 patterns.
+fn t_e_ulps32(a, b): i64 {
+    var ka = a & 0x7FFFFFFF;
+    if ((a & 0x80000000) != 0) { ka = 0 - ka; }
+    var kb = b & 0x7FFFFFFF;
+    if ((b & 0x80000000) != 0) { kb = 0 - kb; }
+    var d = ka - kb;
+    if (d < 0) { return 0 - d; }
+    return d;
+}
+
+# 1 when |got - want| <= tol, all f64 (a NaN anywhere fails, an infinite tol passes).
+fn t_e_close(got, want, tol): i64 {
+    if (t_e_isnan(got) == 1 || t_e_isnan(want) == 1) { return 0; }
+    if (f64_le(f64_abs(f64_sub(got, want)), tol) == 1) { return 1; }
+    if (t_e_isnan(tol) == 0 && t_e_isfin(tol) == 0) { return 1; }
+    return 0;
+}
+
+# c·n·u as an f64.
+fn t_e_cu(c): i64 { return f64_mul(f64_from(c), E_U); }
+
+# A small absolute slack for subnormal rounding: n·2^-1060.
+fn t_e_slack(n): i64 { return f64_mul(f64_from(n + 1), 0x00B0000000000000); }
+
+# The underflow slack of a solve: gradual underflow leaves an absolute error of up to 2^-1075 in each factor
+# entry, which reaches the residual multiplied by x, so n·2^-1060·(1 + sum |x_j|).
+fn t_e_xslack(x, n): i64 {
+    var s = f64_from(1);
+    var i = 0;
+    while (i < n) { s = f64_add(s, f64_abs(load64(x + i * 8))); i = i + 1; }
+    return f64_mul(t_e_slack(n), s);
+}
+
+# A typed f64 result as its untyped bit pattern (an untyped parameter keeps the bits).
+fn t_e_b(v): i64 { return v; }
+
+# 1 for a value in the f64 vocabulary of a NaN-aware elementwise result: NaN when want is, else the same bits.
+fn t_e_bits_or_nan(got, want): i64 {
+    if (t_e_isnan(want) == 1) { return t_e_isnan(got); }
+    if (got == want) { return 1; }
+    return 0;
+}
+
+# ================================================================
+# LU family
+# ================================================================
+
+# 0 when piv[0..n) is not a permutation of 0..n-1, else its parity (+1 even, -1 odd).
+fn t_e_perm_sign(piv, n): i64 {
+    var seen = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        var p = load64(piv + i * 8);
+        if (p < 0 || p >= n) { return 0; }
+        if (load64(seen + p * 8) != 0) { return 0; }
+        store64(seen + p * 8, 1);
+        i = i + 1;
+    }
+    var vis = alloc(n * 8);
+    var swaps = 0;
+    i = 0;
+    while (i < n) {
+        if (load64(vis + i * 8) == 0) {
+            var len = 0;
+            var j = i;
+            while (load64(vis + j * 8) == 0) {
+                store64(vis + j * 8, 1);
+                j = load64(piv + j * 8);
+                len = len + 1;
+            }
+            swaps = swaps + len - 1;
+        }
+        i = i + 1;
+    }
+    if (swaps % 2 == 0) { return 1; }
+    return 0 - 1;
+}
+
+# For lu's packed factor and pivots: z = |P^T·L|·|U|·|x| (one entry per row of A), for the solve bounds.
+fn t_e_luabs(lu, piv, x, n): i64 {
+    var w = alloc(n * 8);
+    var k = 0;
+    while (k < n) {
+        var s = f64_from(0);
+        var j = k;
+        while (j < n) {
+            s = f64_add(s, f64_mul(f64_abs(ganita_mat_get(lu, k, j)), f64_abs(load64(x + j * 8))));
+            j = j + 1;
+        }
+        store64(w + k * 8, s);
+        k = k + 1;
+    }
+    var z = alloc(n * 8);
+    k = 0;
+    while (k < n) {
+        var t = load64(w + k * 8);
+        var j2 = 0;
+        while (j2 < k) {
+            t = f64_add(t, f64_mul(f64_abs(ganita_mat_get(lu, k, j2)), load64(w + j2 * 8)));
+            j2 = j2 + 1;
+        }
+        store64(z + load64(piv + k * 8) * 8, t);
+        k = k + 1;
+    }
+    return z;
+}
+
+# The solve bound for A·x = b with A's lu factors: |b - A·x|_i <= 8(n+2)u·(z_i + (|A||x|)_i + |b_i|) + slack.
+fn t_e_check_solve(a, lu, piv, x, b, n, what): i64 {
+    if (t_e_allfin(x, n) == 0) { return 0; }
+    var z = t_e_luabs(lu, piv, x, n);
+    var c = t_e_cu(8 * (n + 2));
+    var xs = t_e_xslack(x, n);
+    var i = 0;
+    while (i < n) {
+        var s = f64_from(0);
+        var ax = f64_from(0);
+        var j = 0;
+        while (j < n) {
+            var aij = ganita_mat_get(a, i, j);
+            var xj = load64(x + j * 8);
+            s = f64_add(s, f64_mul(aij, xj));
+            ax = f64_add(ax, f64_abs(f64_mul(aij, xj)));
+            j = j + 1;
+        }
+        var bi = load64(b + i * 8);
+        var res = f64_abs(f64_sub(bi, s));
+        var tol = f64_add(f64_mul(c, f64_add(f64_add(load64(z + i * 8), ax), f64_abs(bi))), xs);
+        if (t_e_ok(t_e_close(res, 0, tol), what) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# lu's factorisation bound: |P·A - L·U|_ij <= 4(n+1)u·(|L||U|)_ij + slack, and |L_ij| <= 1.
+fn t_e_check_lu(a, lu, piv, n): i64 {
+    var c = t_e_cu(4 * (n + 1));
+    var i = 0;
+    while (i < n) {
+        var pr = load64(piv + i * 8);
+        var j = 0;
+        while (j < n) {
+            var s = f64_from(0);
+            var sa = f64_from(0);
+            var k = 0;
+            while (k <= i && k <= j) {
+                var l = ganita_mat_get(lu, i, k);
+                if (k == i) { l = 0x3FF0000000000000; }
+                var p = f64_mul(l, ganita_mat_get(lu, k, j));
+                s = f64_add(s, p);
+                sa = f64_add(sa, f64_abs(p));
+                k = k + 1;
+            }
+            var want = ganita_mat_get(a, pr, j);
+            var tol = f64_add(f64_mul(c, sa), t_e_slack(n));
+            if (t_e_ok(t_e_close(s, want, tol), "lu: |P·A - L·U| above its bound") == 0) { return 0; }
+            if (j < i) {
+                var lij = f64_abs(ganita_mat_get(lu, i, j));
+                if (t_e_ok(f64_le(lij, 0x3FF0000000000000), "lu: a multiplier above 1 in magnitude") == 0) {
+                    return 0;
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# lu, det, lu_solve (out of place and in place), inv_into (out of place and in place) and inv on one matrix.
+fn t_e_fam_lu(n): i64 {
+    var a = t_e_mat(n, n);
+    E_IN = a;
+    var nn = n * n;
+    var fin = t_e_allfin(a + 16, nn);
+    var md = t_e_moderate(a + 16, nn);
+    var zero = 0;
+    if (fin == 1) { zero = t_e_allzero(a + 16, nn); }
+    var lu = ganita_mat_new(n, n);
+    t_e_canary(lu + 16, nn);
+    var piv = alloc(n * 8);
+    t_e_canary(piv, n);
+    var s = ganita_mat_lu(a, lu, piv);
+    t_e_after("lu");
+    t_e_mix(s);
+    t_e_ok(s == 1 || s == 0 - 1 || s == 0, "lu: status outside {1, -1, 0}");
+    if (fin == 0) {
+        t_e_ok(s == 0, "lu: accepted a NaN or infinite entry");
+        t_e_ok(t_e_untouched(lu + 16, nn) & t_e_untouched(piv, n), "lu: wrote on a non-finite refusal");
+    }
+    if (zero == 1) { t_e_ok(s == 0, "lu: the zero matrix is not singular"); }
+    if (s != 0) {
+        t_e_mixw(lu + 16, nn);
+        t_e_ok(t_e_perm_sign(piv, n) == s, "lu: piv is not a permutation of parity sign");
+        if (md == 1) { t_e_check_lu(a, lu, piv, n); }
+    }
+
+    var d = ganita_mat_det(a);
+    t_e_after("det");
+    t_e_mix(d);
+    if (fin == 0) { t_e_ok(t_e_isnan(d), "det: a non-finite matrix did not give NaN"); }
+    if (md == 1) {
+        t_e_ok(t_e_isnan(d) == 0, "det: NaN for a finite matrix");
+        if (s == 0) { t_e_ok((d & 0x7FFFFFFFFFFFFFFF) == 0, "det: not 0 for a matrix lu calls singular"); }
+        if (s != 0) {
+            var p = f64_from(s);
+            var i = 0;
+            while (i < n) { p = f64_mul(p, ganita_mat_get(lu, i, i)); i = i + 1; }
+            t_e_ok(t_e_close(d, p, f64_mul(t_e_cu(4 * n), f64_abs(p))), "det: not sign·prod(diag U)");
+        }
+    }
+
+    if (s != 0) {
+        var b = t_e_vec(n, (t_e_maxabs(a + 16, nn) >> 52) - 1023);
+        var bfin = t_e_allfin(b, n);
+        var x = alloc(n * 8);
+        t_e_canary(x, n);
+        var st = ganita_mat_lu_solve(lu, piv, b, x);
+        t_e_after("lu_solve");
+        t_e_mix(st);
+        t_e_ok(st == 0 || st == 0 - 2, "lu_solve: status outside {0, -2}");
+        if (bfin == 0) {
+            t_e_ok(st == 0 - 2, "lu_solve: accepted a non-finite b");
+            t_e_ok(t_e_untouched(x, n), "lu_solve: wrote on -2");
+        }
+        if (bfin == 1 && md == 1) { t_e_ok(st == 0, "lu_solve: refused lu's own factors and a finite b"); }
+        if (st == 0) {
+            t_e_mixw(x, n);
+            if (md == 1 && t_e_moderate(b, n) == 1) {
+                t_e_check_solve(a, lu, piv, x, b, n, "lu_solve: |b - A·x| above its bound");
+            }
+        }
+        var b2 = t_e_dupw(b, n);
+        var st2 = ganita_mat_lu_solve(lu, piv, b2, b2);
+        t_e_after("lu_solve in place");
+        t_e_ok(st2 == st, "lu_solve: in place, a different status");
+        if (st == 0) { t_e_ok(t_e_same(b2, x, n), "lu_solve: in place, different bits"); }
+        if (st != 0) { t_e_ok(t_e_same(b2, b, n), "lu_solve: in place, wrote on a refusal"); }
+    }
+
+    var out = ganita_mat_new(n, n);
+    t_e_canary(out + 16, nn);
+    var sb = ganita_mat_inv_scratch_bytes(n);
+    var ri = ganita_mat_inv_into(a, out, alloc(sb));
+    t_e_after("inv_into");
+    t_e_mix(ri);
+    t_e_ok(ri == 0 || ri == 1, "inv_into: status outside {0, 1}");
+    if (fin == 0) { t_e_ok(ri == 0, "inv_into: accepted a non-finite entry"); }
+    if (fin == 1) {
+        var lv = 0;
+        if (s != 0) { lv = 1; }
+        if (ri == 0 && lv == 1) {
+            # 1.3.1: after a move into the working scale, inv_into refuses an inverse with a column that
+            # overflows even in A's own scale, which lu, never solving, cannot see. Allowed only where
+            # lu_solve of some unit vector on lu's own factor overflows too (or refuses that factor).
+            var big = 0;
+            var ek = alloc(n * 8);
+            var xk = alloc(n * 8);
+            var k = 0;
+            while (k < n && big == 0) {
+                var z = 0;
+                while (z < n) {
+                    store64(ek + z * 8, 0);
+                    z = z + 1;
+                }
+                store64(ek + k * 8, 0x3FF0000000000000);
+                var sk = ganita_mat_lu_solve(lu, piv, ek, xk);
+                t_e_after("lu_solve, for inv_into");
+                if (sk != 0) { big = 1; }
+                if (sk == 0) { if (t_e_allfin(xk, n) == 0 || t_e_maxabs(xk, n) >= 0x7E70000000000000) { big = 1; } }
+                k = k + 1;
+            }
+            t_e_ok(big == 1, "inv_into: refused an inverse lu factors and solves in range");
+        } else {
+            t_e_ok(ri == lv, "inv_into: verdict differs from lu's");
+        }
+    }
+    if (ri == 0) { t_e_ok(t_e_untouched(out + 16, nn), "inv_into: wrote on a refusal"); }
+    if (ri == 1) { t_e_mixw(out + 16, nn); }
+    var iv = ganita_mat_inv(a);
+    t_e_after("inv");
+    if (ri == 0) { t_e_ok(iv == 0, "inv: a matrix where inv_into refused"); }
+    if (ri == 1) {
+        if (t_e_ok(iv != 0, "inv: null where inv_into succeeded") == 1) {
+            t_e_ok(ganita_mat_rows(iv) == n && ganita_mat_cols(iv) == n, "inv: not n x n");
+            t_e_ok(t_e_same(iv + 16, out + 16, nn), "inv: bits differ from inv_into's");
+        }
+    }
+    var a2 = ganita_mat_copy(a);
+    var ri2 = ganita_mat_inv_into(a2, a2, alloc(sb));
+    t_e_after("inv_into in place");
+    t_e_ok(ri2 == ri, "inv_into: in place, a different status");
+    if (ri == 1) { t_e_ok(t_e_same(a2 + 16, out + 16, nn), "inv_into: in place, different bits"); }
+    if (ri == 0) { t_e_ok(t_e_same(a2 + 16, a + 16, nn), "inv_into: in place, wrote on a refusal"); }
+    if (ri == 1 && md == 1) {
+        # each column of the inverse solves A·x = e_j
+        var col = alloc(n * 8);
+        var e = alloc(n * 8);
+        var j = 0;
+        while (j < n) {
+            var i2 = 0;
+            while (i2 < n) {
+                store64(col + i2 * 8, ganita_mat_get(out, i2, j));
+                store64(e + i2 * 8, 0);
+                i2 = i2 + 1;
+            }
+            store64(e + j * 8, 0x3FF0000000000000);
+            if (t_e_check_solve(a, lu, piv, col, e, n, "inv_into: |A·X - I| above its bound") == 0) { j = n; }
+            j = j + 1;
+        }
+    }
+    return 0;
+}
+
+# ================================================================
+# Cholesky
+# ================================================================
+
+# cholesky and cholesky_solve: SPD, symmetric and general input; a caller-built factor with a defect.
+fn t_e_fam_chol(n): i64 {
+    var nn = n * n;
+    var kind = t_e_below(6);
+    var a = 0;
+    var strong = 0;
+    if (kind < 3) {
+        var e = t_e_regime();
+        if (e > 1000) { e = 1000; }
+        if (e < 0 - 1000) { e = 0 - 1000; }
+        a = t_e_spd(n, e);
+        strong = 1;
+    } else {
+        var k2 = 1;
+        if (kind == 5) { k2 = t_e_below(8); }
+        a = t_e_matk(n, n, t_e_regime(), k2);
+    }
+    if (t_e_below(8) == 0) { t_e_spoil(a + 16, nn); }
+    E_IN = a;
+    var fin = t_e_allfin(a + 16, nn);
+    var md = t_e_moderate(a + 16, nn);
+    var l = ganita_mat_new(n, n);
+    t_e_canary(l + 16, nn);
+    var c = ganita_mat_cholesky(a, l);
+    t_e_after("cholesky");
+    t_e_mix(c);
+    t_e_ok(c == 0 || c == 1, "cholesky: status outside {0, 1}");
+    if (fin == 0) {
+        t_e_ok(c == 0, "cholesky: accepted a non-finite entry");
+        t_e_ok(t_e_untouched(l + 16, nn), "cholesky: wrote on a non-finite refusal");
+    }
+    if (fin == 1) {
+        if (t_e_allzero(a + 16, nn) == 1) { t_e_ok(c == 0, "cholesky: the zero matrix is not PD"); }
+    }
+    if (strong == 1 && md == 1) { t_e_ok(c == 1, "cholesky: refused a diagonally dominant SPD matrix"); }
+    if (c != 1) { return 0; }
+    t_e_mixw(l + 16, nn);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var v = ganita_mat_get(l, i, j);
+            if (j > i) { t_e_ok((v & 0x7FFFFFFFFFFFFFFF) == 0, "cholesky: L not lower triangular"); }
+            if (j == i) { t_e_ok(f64_gt(v, 0) & t_e_isfin(v), "cholesky: a diagonal of L not finite positive"); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var cb = t_e_cu(4 * (n + 2));
+    if (md == 1) {
+        i = 0;
+        while (i < n) {
+            var j2 = 0;
+            while (j2 <= i) {
+                var s = f64_from(0);
+                var sa = f64_from(0);
+                var k = 0;
+                while (k <= j2) {
+                    var p = f64_mul(ganita_mat_get(l, i, k), ganita_mat_get(l, j2, k));
+                    s = f64_add(s, p);
+                    sa = f64_add(sa, f64_abs(p));
+                    k = k + 1;
+                }
+                var tol = f64_add(f64_mul(cb, sa), t_e_slack(n));
+                var aij0 = ganita_mat_get(a, i, j2);
+                if (t_e_ok(t_e_close(s, aij0, tol), "cholesky: |A - L·L^T| above its bound") == 0) {
+                    j2 = i;
+                    i = n;
+                }
+                j2 = j2 + 1;
+            }
+            i = i + 1;
+        }
+    }
+    # cholesky_solve on L, out of place and in place
+    var b = t_e_vec(n, (t_e_maxabs(a + 16, nn) >> 52) - 1023);
+    var bfin = t_e_allfin(b, n);
+    var x = alloc(n * 8);
+    t_e_canary(x, n);
+    var st = ganita_mat_cholesky_solve(l, b, x);
+    t_e_after("cholesky_solve");
+    t_e_mix(st);
+    t_e_ok(st == 0 || st == 0 - 2, "cholesky_solve: status outside {0, -2}");
+    if (bfin == 0) {
+        t_e_ok(st == 0 - 2, "cholesky_solve: accepted a non-finite b");
+        t_e_ok(t_e_untouched(x, n), "cholesky_solve: wrote on -2");
+    }
+    if (bfin == 1 && t_e_allfin(l + 16, nn) == 1) { t_e_ok(st == 0, "cholesky_solve: refused cholesky's own L"); }
+    if (st == 0 && md == 1 && t_e_moderate(b, n) == 1 && t_e_allfin(x, n) == 1) {
+        # |b - A·x|_i <= 8(n+2)u·((|L||L^T||x|)_i + (|A||x|)_i + |b_i|), A the mirrored lower triangle
+        t_e_mixw(x, n);
+        var w = alloc(n * 8);
+        var k3 = 0;
+        while (k3 < n) {
+            var t = f64_from(0);
+            var j3 = k3;
+            while (j3 < n) {
+                t = f64_add(t, f64_mul(f64_abs(ganita_mat_get(l, j3, k3)), f64_abs(load64(x + j3 * 8))));
+                j3 = j3 + 1;
+            }
+            store64(w + k3 * 8, t);
+            k3 = k3 + 1;
+        }
+        var c8 = t_e_cu(8 * (n + 2));
+        var xs2 = t_e_xslack(x, n);
+        i = 0;
+        while (i < n) {
+            var z = f64_from(0);
+            var sx = f64_from(0);
+            var ax = f64_from(0);
+            var j4 = 0;
+            while (j4 < n) {
+                if (j4 <= i) { z = f64_add(z, f64_mul(f64_abs(ganita_mat_get(l, i, j4)), load64(w + j4 * 8))); }
+                var aij = ganita_mat_get(a, i, j4);
+                if (j4 > i) { aij = ganita_mat_get(a, j4, i); }
+                var pr = f64_mul(aij, load64(x + j4 * 8));
+                sx = f64_add(sx, pr);
+                ax = f64_add(ax, f64_abs(pr));
+                j4 = j4 + 1;
+            }
+            var bi = load64(b + i * 8);
+            var tol2 = f64_add(f64_mul(c8, f64_add(f64_add(z, ax), f64_abs(bi))), xs2);
+            if (t_e_ok(t_e_close(f64_sub(bi, sx), 0, tol2), "cholesky_solve: |b - A·x| above its bound") == 0) {
+                i = n;
+            }
+            i = i + 1;
+        }
+    }
+    var b2 = t_e_dupw(b, n);
+    var st2 = ganita_mat_cholesky_solve(l, b2, b2);
+    t_e_after("cholesky_solve in place");
+    t_e_ok(st2 == st, "cholesky_solve: in place, a different status");
+    if (st == 0) { t_e_ok(t_e_same(b2, x, n), "cholesky_solve: in place, different bits"); }
+    if (st != 0) { t_e_ok(t_e_same(b2, b, n), "cholesky_solve: in place, wrote on a refusal"); }
+    # a caller-built factor with a zero on its diagonal or a non-finite entry: -2, nothing written
+    if (bfin == 1) {
+        var l2 = ganita_mat_copy(l);
+        var dd = t_e_below(n);
+        if (t_e_below(2) == 0) {
+            ganita_mat_set(l2, dd, dd, t_e_below(2) << 63);
+        } else {
+            ganita_mat_set(l2, dd, t_e_below(dd + 1), t_e_nonfinite());
+        }
+        var x2 = alloc(n * 8);
+        t_e_canary(x2, n);
+        var st3 = ganita_mat_cholesky_solve(l2, b, x2);
+        t_e_after("cholesky_solve, defective L");
+        t_e_ok(st3 == 0 - 2, "cholesky_solve: accepted a zero or non-finite entry in L");
+        t_e_ok(t_e_untouched(x2, n), "cholesky_solve: wrote on a defective L");
+    }
+    return 0;
+}
+
+# ================================================================
+# QR and least squares
+# ================================================================
+
+# The 2-norm of column j of the r x c matrix m (scaled, so it cannot overflow).
+fn t_e_colnorm(m, r, j): i64 {
+    var mx = f64_from(0);
+    var i = 0;
+    while (i < r) {
+        var v = f64_abs(ganita_mat_get(m, i, j));
+        if (f64_gt(v, mx) == 1) { mx = v; }
+        i = i + 1;
+    }
+    if ((mx & 0x7FFFFFFFFFFFFFFF) == 0) { return 0; }
+    var s = f64_from(0);
+    i = 0;
+    while (i < r) {
+        var t = f64_div(ganita_mat_get(m, i, j), mx);
+        s = f64_add(s, f64_mul(t, t));
+        i = i + 1;
+    }
+    return f64_mul(mx, f64_sqrt(s));
+}
+
+# qr on an r x c matrix (wide included): Q orthogonal, A = Q·R, R upper triangular up to the skip tolerance.
+fn t_e_fam_qr(n): i64 {
+    var r = 1 + t_e_below(8);
+    var c = n;
+    var a = t_e_mat(r, c);
+    E_IN = a;
+    var rc = r * c;
+    var fin = t_e_allfin(a + 16, rc);
+    var md = t_e_moderate(a + 16, rc);
+    var q = ganita_mat_new(r, r);
+    t_e_canary(q + 16, r * r);
+    var rr = ganita_mat_new(r, c);
+    t_e_canary(rr + 16, rc);
+    var s = ganita_mat_qr(a, q, rr);
+    t_e_after("qr");
+    t_e_mix(s);
+    t_e_ok(s == 0 || s == 0 - 1 || s == 0 - 2, "qr: status outside {0, -1, -2}");
+    if (fin == 0) {
+        t_e_ok(s == 0 - 2, "qr: accepted a non-finite entry");
+        t_e_ok(t_e_untouched(q + 16, r * r) & t_e_untouched(rr + 16, rc), "qr: wrote on -2");
+    }
+    if (fin == 1) { t_e_ok(s == 0, "qr: did not factor a finite matrix"); }
+    if (s != 0) { return 0; }
+    t_e_mixw(q + 16, r * r);
+    t_e_mixw(rr + 16, rc);
+    # Q's entries lie in [-1, 1], at every scale (1.3.1 lifts a matrix below 2^-900 first: F014)
+    var i = 0;
+    while (i < r * r) {
+        var qv = load64(q + 16 + i * 8) & 0x7FFFFFFFFFFFFFFF;
+        if (t_e_ok(qv <= 0x3FF0000001000000, "qr: a Q entry not finite or above 1 in magnitude") == 0) { i = r * r; }
+        i = i + 1;
+    }
+    if (md == 0) { return 0; }
+    var k = r;
+    if (c < k) { k = c; }
+    var cq = t_e_cu(16 * r * (k + 2));
+    # Q^T·Q = I
+    i = 0;
+    while (i < r) {
+        var j = 0;
+        while (j < r) {
+            var s2 = f64_from(0);
+            var t = 0;
+            while (t < r) {
+                s2 = f64_add(s2, f64_mul(ganita_mat_get(q, t, i), ganita_mat_get(q, t, j)));
+                t = t + 1;
+            }
+            var want = 0;
+            if (i == j) { want = 0x3FF0000000000000; }
+            if (t_e_ok(t_e_close(s2, want, cq), "qr: Q^T·Q - I above its bound") == 0) {
+                j = r;
+                i = r;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    # A = Q·R, column by column; R below its diagonal within the skip tolerance
+    var amax = t_e_maxabs(a + 16, rc);
+    var skip = f64_mul(f64_mul(f64_from(2), f64_sqrt(f64_from(r))), f64_mul(LINALG_EPS, amax));
+    var j2 = 0;
+    while (j2 < c) {
+        var cn = t_e_colnorm(a, r, j2);
+        # a skipped reflector leaves its sub-column out of R but not out of Q: up to 2x that sub-column
+        var tol = f64_add(f64_add(f64_mul(cq, cn), skip), t_e_slack(r));
+        var i2 = 0;
+        while (i2 < r) {
+            var s3 = f64_from(0);
+            var t2 = 0;
+            while (t2 < r) {
+                s3 = f64_add(s3, f64_mul(ganita_mat_get(q, i2, t2), ganita_mat_get(rr, t2, j2)));
+                t2 = t2 + 1;
+            }
+            if (t_e_ok(t_e_close(s3, ganita_mat_get(a, i2, j2), tol), "qr: |A - Q·R| above its bound") == 0) {
+                i2 = r;
+                j2 = c;
+            }
+            if (i2 > j2 && i2 < r) {
+                var sub = f64_abs(ganita_mat_get(rr, i2, j2));
+                t_e_ok(f64_le(sub, tol), "qr: R not upper triangular to the skip tolerance");
+            }
+            i2 = i2 + 1;
+        }
+        j2 = j2 + 1;
+    }
+    return 0;
+}
+
+# least_squares on an r x c matrix, r >= c: refusals, and a backward-error bound on the normal equations.
+fn t_e_fam_lsq(n): i64 {
+    var c = n;
+    var r = c + t_e_below(5);
+    var a = t_e_mat(r, c);
+    E_IN = a;
+    var rc = r * c;
+    var amax = t_e_maxabs(a + 16, rc);
+    var b = t_e_vec(r, (amax >> 52) - 1023);
+    var fin = t_e_allfin(a + 16, rc) & t_e_allfin(b, r);
+    var x = alloc(c * 8);
+    t_e_canary(x, c);
+    var s = ganita_mat_least_squares(a, b, x);
+    t_e_after("least_squares");
+    t_e_mix(s);
+    t_e_ok(s == 0 || s == 0 - 1 || s == 0 - 2, "least_squares: status outside {0, -1, -2}");
+    if (fin == 0) { t_e_ok(s == 0 - 2, "least_squares: accepted a non-finite entry"); }
+    if (fin == 1) { t_e_ok(s == 0 || s == 0 - 2, "least_squares: status outside {0, -2} for finite input"); }
+    if (s == 0 - 2) { t_e_ok(t_e_untouched(x, c), "least_squares: wrote on -2"); }
+    if (s != 0) { return 0; }
+    t_e_mixw(x, c);
+    # 1.3.1 watches the back substitution: a component past DBL_MAX is a signed infinity, never a NaN, and a
+    # solution beyond about 2^1088 (or a rank-deficient design) is refused with -2
+    if (fin == 1) { t_e_ok(t_e_nonan(x, c), "least_squares: status 0 with a NaN in x"); }
+    if (t_e_moderate(a + 16, rc) == 0 || t_e_moderate(b, r) == 0 || t_e_allfin(x, c) == 0) { return 0; }
+    # g = A^T·(b - A·x), |g| <= (64·r·c·u + 4·c·sqrt(r)·LINALG_EPS)·|A|·(|res| + |A|·|x| + |b|)
+    var res = alloc(r * 8);
+    var i = 0;
+    while (i < r) {
+        var sx = f64_from(0);
+        var j = 0;
+        while (j < c) {
+            sx = f64_add(sx, f64_mul(ganita_mat_get(a, i, j), load64(x + j * 8)));
+            j = j + 1;
+        }
+        store64(res + i * 8, f64_sub(load64(b + i * 8), sx));
+        i = i + 1;
+    }
+    var na = f64_from(0);
+    i = 0;
+    while (i < rc) {
+        var v = load64(a + 16 + i * 8);
+        na = f64_add(na, f64_mul(v, v));
+        i = i + 1;
+    }
+    na = f64_sqrt(na);
+    var nr = f64_sqrt(ganita_mat_dot(res, res, r));
+    var nx = f64_sqrt(ganita_mat_dot(x, x, c));
+    var nb = f64_sqrt(ganita_mat_dot(b, b, r));
+    var fac = f64_add(t_e_cu(64 * r * c), f64_mul(f64_mul(f64_from(4 * c), f64_sqrt(f64_from(r))), LINALG_EPS));
+    var tol = f64_mul(f64_mul(fac, na), f64_add(f64_add(nr, f64_mul(na, nx)), nb));
+    tol = f64_add(tol, f64_mul(t_e_xslack(x, c), f64_add(na, f64_from(1))));
+    var j2 = 0;
+    while (j2 < c) {
+        var g = f64_from(0);
+        var i2 = 0;
+        while (i2 < r) {
+            g = f64_add(g, f64_mul(ganita_mat_get(a, i2, j2), load64(res + i2 * 8)));
+            i2 = i2 + 1;
+        }
+        if (t_e_ok(t_e_close(g, 0, tol), "least_squares: A^T·(b - A·x) above its bound") == 0) { j2 = c; }
+        j2 = j2 + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Gaussian elimination
+# ================================================================
+
+# gaussian_elim on [A | b]: refusals leave aug untouched, the verdict is lu's, and the solution's residual.
+fn t_e_fam_ge(n): i64 {
+    var a = t_e_mat(n, n);
+    E_IN = a;
+    var nn = n * n;
+    var b = t_e_vec(n, (t_e_maxabs(a + 16, nn) >> 52) - 1023);
+    var aug = ganita_mat_new(n, n + 1);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) { ganita_mat_set(aug, i, j, ganita_mat_get(a, i, j)); j = j + 1; }
+        ganita_mat_set(aug, i, n, load64(b + i * 8));
+        i = i + 1;
+    }
+    var snap = ganita_mat_copy(aug);
+    var fin = t_e_allfin(aug + 16, n * (n + 1));
+    var g = ganita_mat_gaussian_elim(aug);
+    t_e_after("gaussian_elim");
+    t_e_mix(g);
+    t_e_ok(g == 0 || g == 1, "gaussian_elim: status outside {0, 1}");
+    if (fin == 0) {
+        t_e_ok(g == 0, "gaussian_elim: accepted a non-finite entry");
+        t_e_ok(t_e_same(aug + 16, snap + 16, n * (n + 1)), "gaussian_elim: wrote on a non-finite refusal");
+        return 0;
+    }
+    if (t_e_allzero(a + 16, nn) == 1) { t_e_ok(g == 0, "gaussian_elim: the zero matrix is not singular"); }
+    var md = t_e_moderate(a + 16, nn);
+    if (md == 1) {
+        var lu = ganita_mat_new(n, n);
+        var piv = alloc(n * 8);
+        var s = ganita_mat_lu(a, lu, piv);
+        t_e_after("lu, for gaussian_elim");
+        var lv = 0;
+        if (s != 0) { lv = 1; }
+        if (g == 0 && lv == 1) {
+            # 1.3.1: gaussian_elim also refuses a system whose SOLUTION lies past about 2^1088 (its back
+            # substitution watches for overflow), which lu, never solving, cannot see. Allowed only where
+            # lu's own solve of the same b overflows too: a component non-finite or at least 2^1000.
+            var xl = alloc(n * 8);
+            var sl = ganita_mat_lu_solve(lu, piv, b, xl);
+            t_e_after("lu_solve, for gaussian_elim");
+            var big = 0;
+            if (sl == 0) { if (t_e_allfin(xl, n) == 0 || t_e_maxabs(xl, n) >= 0x7E70000000000000) { big = 1; } }
+            t_e_ok(big == 1, "gaussian_elim: refused a system lu factors and solves in range");
+        } else {
+            t_e_ok(g == lv, "gaussian_elim: verdict differs from lu's");
+        }
+    }
+    if (g != 1) { return 0; }
+    var x = alloc(n * 8);
+    i = 0;
+    while (i < n) { store64(x + i * 8, ganita_mat_get(aug, i, n)); i = i + 1; }
+    t_e_mixw(x, n);
+    # 1.3.1: a component past DBL_MAX is a signed infinity, never a NaN (the back substitution is watched)
+    t_e_ok(t_e_nonan(x, n), "gaussian_elim: status 1 with a NaN in x");
+    if (md == 0 || t_e_moderate(b, n) == 0 || t_e_allfin(x, n) == 0) { return 0; }
+    # |b - A·x|_inf <= 4n(1 + 2n²·2^(n-1))u·|A|_inf·|x|_inf + 4(n+2)u·(|A||x| + |b|): partial pivoting's growth
+    var na = ganita_mat_max_norm(a);
+    var nx = t_e_maxabs(x, n);
+    var growth = f64_mul(f64_from(4 * n), f64_add(f64_from(1), f64_from(2 * n * n * (1 << (n - 1)))));
+    var tol0 = f64_mul(f64_mul(f64_mul(growth, E_U), na), nx);
+    var c4 = t_e_cu(4 * (n + 2));
+    var xs = t_e_xslack(x, n);
+    i = 0;
+    while (i < n) {
+        var sx = f64_from(0);
+        var ax = f64_from(0);
+        var j2 = 0;
+        while (j2 < n) {
+            var p = f64_mul(ganita_mat_get(a, i, j2), load64(x + j2 * 8));
+            sx = f64_add(sx, p);
+            ax = f64_add(ax, f64_abs(p));
+            j2 = j2 + 1;
+        }
+        var bi = load64(b + i * 8);
+        var tol = f64_add(f64_add(tol0, f64_mul(c4, f64_add(ax, f64_abs(bi)))), xs);
+        if (t_e_ok(t_e_close(f64_sub(bi, sx), 0, tol), "gaussian_elim: |b - A·x| above its bound") == 0) { i = n; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# eigen_sym
+# ================================================================
+
+# eigen_sym: refusals; on a finite symmetric matrix, V orthogonal and A·V = V·diag(vals).
+fn t_e_fam_eig(n): i64 {
+    var nn = n * n;
+    var kind = 1;
+    var kk = t_e_below(8);
+    if (kk == 0) { kind = 0; }
+    if (kk == 1) { kind = 7; }
+    var a = 0;
+    if (kk == 2) {
+        a = t_e_spd(n, t_e_below(121) - 60);
+    } else {
+        a = t_e_matk(n, n, t_e_regime(), kind);
+        if (kind == 7 && t_e_below(2) == 0) {
+            var d = 0;
+            while (d < n) { ganita_mat_set(a, d, d, f64_from(t_e_below(5) - 2)); d = d + 1; }
+        }
+    }
+    if (t_e_below(8) == 0) { t_e_spoil(a + 16, nn); }
+    E_IN = a;
+    var fin = t_e_allfin(a + 16, nn);
+    var md = t_e_moderate(a + 16, nn);
+    var sym = 0;
+    if (kind != 0) { sym = 1; }
+    var vals = alloc(n * 8);
+    t_e_canary(vals, n);
+    var vecs = ganita_mat_new(n, n);
+    t_e_canary(vecs + 16, nn);
+    var s = ganita_mat_eigen_sym(a, vals, vecs);
+    t_e_after("eigen_sym");
+    t_e_mix(s);
+    t_e_ok(s >= 0 - 3, "eigen_sym: status below -3");
+    if (fin == 0) {
+        t_e_ok(s == 0 - 2, "eigen_sym: accepted a non-finite entry");
+        t_e_ok(t_e_untouched(vals, n) & t_e_untouched(vecs + 16, nn), "eigen_sym: wrote on -2");
+        return 0;
+    }
+    if (sym == 1 && md == 1) { t_e_ok(s >= 0, "eigen_sym: failed on a finite symmetric matrix"); }
+    if (s < 0) { return 0; }
+    t_e_mixw(vals, n);
+    t_e_mixw(vecs + 16, nn);
+    if (t_e_allzero(a + 16, nn) == 1) { t_e_ok(t_e_allzero(vals, n), "eigen_sym: nonzero values for 0"); }
+    if (sym == 0 || md == 0) { return 0; }
+    if (t_e_ok(t_e_allfin(vals, n) & t_e_allfin(vecs + 16, nn), "eigen_sym: non-finite output") == 0) {
+        return 0;
+    }
+    var nf = ganita_mat_frobenius(a);
+    var ce = t_e_cu(32 * n * (n + 1) + 4 * s);
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            var o = f64_from(0);
+            var av = f64_from(0);
+            var t = 0;
+            while (t < n) {
+                o = f64_add(o, f64_mul(ganita_mat_get(vecs, t, i), ganita_mat_get(vecs, t, j)));
+                av = f64_add(av, f64_mul(ganita_mat_get(a, i, t), ganita_mat_get(vecs, t, j)));
+                t = t + 1;
+            }
+            var want = 0;
+            if (i == j) { want = 0x3FF0000000000000; }
+            if (t_e_ok(t_e_close(o, want, ce), "eigen_sym: V^T·V - I above its bound") == 0) {
+                j = n;
+                i = n;
+            }
+            if (i < n) {
+                var lv = f64_mul(ganita_mat_get(vecs, i, j), load64(vals + j * 8));
+                var tol = f64_add(f64_mul(ce, nf), t_e_slack(n));
+                if (t_e_ok(t_e_close(av, lv, tol), "eigen_sym: |A·V - V·diag(vals)| above its bound") == 0) {
+                    j = n;
+                    i = n;
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The SVD family
+# ================================================================
+
+# rank, condition and pseudo_inv on a wide matrix: refused today, accepted once they take wide input.
+fn t_e_wide(r, c): i64 {
+    var a = t_e_mat(r, c);
+    E_IN = a;
+    var rk = ganita_mat_rank(a, 0);
+    t_e_after("rank, wide");
+    t_e_ok(rk == 0 - 2 || (rk >= 0 && rk <= r) || rk == 0 - 1 || rk == 0 - 3, "rank: wide, outside its vocabulary");
+    var cn = ganita_mat_condition(a);
+    t_e_after("condition, wide");
+    var cok = t_e_isnan(cn);
+    if (cn == 0xBFF0000000000000 || f64_ge(cn, 0x3FF0000000000000) == 1) { cok = 1; }
+    t_e_ok(cok, "condition: wide, not NaN, -1 or >= 1");
+    var pi = ganita_mat_pseudo_inv(a);
+    t_e_after("pseudo_inv, wide");
+    if (pi != 0) { t_e_ok(ganita_mat_rows(pi) == c && ganita_mat_cols(pi) == r, "pseudo_inv: wide, not c x r"); }
+    return 0;
+}
+
+# svd, rank, condition and pseudo_inv on an r x c matrix, r >= c.
+fn t_e_fam_svd(n): i64 {
+    var c = n;
+    var r = c + t_e_below(4);
+    if (t_e_below(6) == 0 && c > 1) {
+        t_e_wide(1 + t_e_below(c - 1), c);
+        return 0;
+    }
+    var a = t_e_mat(r, c);
+    E_IN = a;
+    var rc = r * c;
+    var fin = t_e_allfin(a + 16, rc);
+    var md = t_e_moderate(a + 16, rc);
+    var u = ganita_mat_new(r, c);
+    t_e_canary(u + 16, rc);
+    var sg = alloc(c * 8);
+    t_e_canary(sg, c);
+    var vt = ganita_mat_new(c, c);
+    t_e_canary(vt + 16, c * c);
+    var s = ganita_mat_svd(a, u, sg, vt);
+    t_e_after("svd");
+    t_e_mix(s);
+    t_e_ok(s == 0 || s == 0 - 1 || s == 0 - 2 || s == 0 - 3, "svd: status outside {0, -1, -2, -3}");
+    if (fin == 0) {
+        t_e_ok(s == 0 - 2, "svd: accepted a non-finite entry");
+        t_e_ok(t_e_untouched(u + 16, rc) & t_e_untouched(sg, c), "svd: wrote U or sigma on -2");
+        t_e_ok(t_e_untouched(vt + 16, c * c), "svd: wrote V^T on -2");
+    }
+    if (fin == 1) { t_e_ok(s == 0, "svd: did not decompose a finite matrix"); }
+    var tol = 0;
+    var tk = t_e_below(4);
+    if (tk == 1) { tol = t_e_any() & 0x7FFFFFFFFFFFFFFF; }
+    if (tk == 2 && s == 0) { tol = load64(sg + t_e_below(c) * 8); }
+    if (tk == 3) { tol = t_e_any() | 0x8000000000000000; }
+    var rk = ganita_mat_rank(a, tol);
+    t_e_after("rank");
+    t_e_mix(rk);
+    var tol_bad = t_e_isnan(tol);
+    if (f64_lt(tol, 0) == 1) { tol_bad = 1; }
+    if (tol_bad == 1 || fin == 0) { t_e_ok(rk == 0 - 2, "rank: accepted a non-finite entry or a bad tol"); }
+    # tol = +inf: refused with -2 from 1.3.1, as eq and is_symmetric refuse it (1.3.0 counted no sigma above it: 0)
+    var tol_inf = 0;
+    if (tol == 0x7FF0000000000000) { tol_inf = 1; }
+    if (tol_inf == 1 && fin == 1) { t_e_ok(rk == 0 - 2, "rank: +inf tol not refused with -2"); }
+    var cnd = ganita_mat_condition(a);
+    t_e_after("condition");
+    t_e_mix(cnd);
+    if (fin == 0) { t_e_ok(t_e_isnan(cnd), "condition: not NaN for a non-finite entry"); }
+    var pi = ganita_mat_pseudo_inv(a);
+    t_e_after("pseudo_inv");
+    if (fin == 0) { t_e_ok(pi == 0, "pseudo_inv: not null for a non-finite entry"); }
+    if (s != 0) { return 0; }
+    t_e_mixw(sg, c);
+    t_e_mixw(u + 16, rc);
+    t_e_mixw(vt + 16, c * c);
+    # sigma: no NaN, never negative, non-increasing, finite below 2^1020; U and V entries within [-1, 1]
+    var i = 0;
+    while (i < c) {
+        var sv = load64(sg + i * 8);
+        t_e_ok(sv >= 0 && sv <= 0x7FF0000000000000, "svd: a sigma NaN or negative");
+        if (i > 0) { t_e_ok(sv <= load64(sg + (i - 1) * 8), "svd: sigma not non-increasing"); }
+        i = i + 1;
+    }
+    if (t_e_maxabs(a + 16, rc) <= 0x7FB0000000000000) { t_e_ok(t_e_allfin(sg, c), "svd: an infinite sigma"); }
+    i = 0;
+    while (i < rc) {
+        var uv = load64(u + 16 + i * 8) & 0x7FFFFFFFFFFFFFFF;
+        if (t_e_ok(uv <= 0x3FF0000001000000, "svd: a U entry non-finite or above 1") == 0) { i = rc; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < c * c) {
+        var vv = load64(vt + 16 + i * 8) & 0x7FFFFFFFFFFFFFFF;
+        if (t_e_ok(vv <= 0x3FF0000001000000, "svd: a V entry non-finite or above 1") == 0) { i = c * c; }
+        i = i + 1;
+    }
+    # a zero sigma has an all-zero U column
+    var j = 0;
+    while (j < c) {
+        if ((load64(sg + j * 8) & 0x7FFFFFFFFFFFFFFF) == 0) {
+            var zc = 1;
+            i = 0;
+            while (i < r) {
+                if ((ganita_mat_get(u, i, j) & 0x7FFFFFFFFFFFFFFF) != 0) { zc = 0; }
+                i = i + 1;
+            }
+            t_e_ok(zc, "svd: a zero sigma with a nonzero U column");
+        }
+        j = j + 1;
+    }
+    # rank counts sigma above a finite tol, bit for bit (the values-only SVD gives the same sigma)
+    if (tol_bad == 0 && tol_inf == 0) {
+        var cnt = 0;
+        i = 0;
+        while (i < c) {
+            if (f64_gt(load64(sg + i * 8), tol) == 1) { cnt = cnt + 1; }
+            i = i + 1;
+        }
+        t_e_ok(rk == cnt, "rank: not the count of svd's sigma above tol");
+    }
+    # condition: -1.0 or sigma_1 / sigma_n; pseudo_inv: c x r, never NaN
+    var s1 = load64(sg);
+    var sn = load64(sg + (c - 1) * 8);
+    var cok = 0;
+    if (cnd == 0xBFF0000000000000 || f64_ge(cnd, 0x3FF0000000000000) == 1) { cok = 1; }
+    t_e_ok(cok, "condition: not -1 or >= 1 for a finite matrix");
+    if (t_e_ok(pi != 0, "pseudo_inv: null for a finite matrix") == 1) {
+        t_e_ok(ganita_mat_rows(pi) == c && ganita_mat_cols(pi) == r, "pseudo_inv: not c x r");
+        i = 0;
+        while (i < rc) {
+            if (t_e_ok(t_e_isnan(load64(pi + 16 + i * 8)) == 0, "pseudo_inv: a NaN entry") == 0) { i = rc; }
+            i = i + 1;
+        }
+        t_e_mixw(pi + 16, rc);
+    }
+    if (md == 0) { return 0; }
+    var thr = f64_mul(LINALG_EPS, s1);
+    var edge = f64_mul(thr, 0x3D70000000000000);
+    if (f64_gt(f64_abs(f64_sub(sn, thr)), edge) == 1) {
+        if (f64_le(sn, thr) == 1) {
+            t_e_ok(cnd == 0xBFF0000000000000, "condition: not -1 with sigma_n <= LINALG_EPS·sigma_1");
+        } else {
+            var ratio = f64_div(s1, sn);
+            t_e_ok(t_e_close(cnd, ratio, f64_mul(t_e_cu(8), ratio)), "condition: not sigma_1 / sigma_n");
+        }
+    }
+    # V orthogonal; U's columns for nonzero sigma orthonormal; A = U·diag(sigma)·V^T
+    var cs = t_e_cu(64 * (r + c) * (c + 1));
+    i = 0;
+    while (i < c) {
+        j = 0;
+        while (j < c) {
+            var ov = f64_from(0);
+            var ou = f64_from(0);
+            var t = 0;
+            while (t < c) {
+                ov = f64_add(ov, f64_mul(ganita_mat_get(vt, i, t), ganita_mat_get(vt, j, t)));
+                t = t + 1;
+            }
+            t = 0;
+            while (t < r) {
+                ou = f64_add(ou, f64_mul(ganita_mat_get(u, t, i), ganita_mat_get(u, t, j)));
+                t = t + 1;
+            }
+            var want = 0;
+            if (i == j) { want = 0x3FF0000000000000; }
+            t_e_ok(t_e_close(ov, want, cs), "svd: V·V^T - I above its bound");
+            if ((load64(sg + i * 8) & 0x7FFFFFFFFFFFFFFF) != 0 && (load64(sg + j * 8) & 0x7FFFFFFFFFFFFFFF) != 0) {
+                t_e_ok(t_e_close(ou, want, cs), "svd: U's columns not orthonormal");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var rt = f64_add(f64_mul(cs, s1), t_e_slack(r));
+    i = 0;
+    while (i < r) {
+        j = 0;
+        while (j < c) {
+            var acc = f64_from(0);
+            var t3 = 0;
+            while (t3 < c) {
+                acc = f64_add(acc, f64_mul(f64_mul(ganita_mat_get(u, i, t3), load64(sg + t3 * 8)),
+                    ganita_mat_get(vt, t3, j)));
+                t3 = t3 + 1;
+            }
+            if (t_e_ok(t_e_close(acc, ganita_mat_get(a, i, j), rt), "svd: |A - U·S·V^T| above its bound") == 0) {
+                j = c;
+                i = r;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    # pseudo_inv of a well-conditioned matrix: A·X·A = A
+    if (pi != 0 && f64_gt(sn, f64_mul(s1, 0x3F1A36E2EB1C432D)) == 1) {
+        var ax = ganita_mat_mul(a, pi);
+        var axa = ganita_mat_mul(ax, a);
+        var pt = f64_add(f64_mul(f64_mul(t_e_cu(256 * (r + c) * c), f64_div(s1, sn)), s1), t_e_slack(r));
+        i = 0;
+        while (i < rc) {
+            var d2 = load64(axa + 16 + i * 8);
+            if (t_e_ok(t_e_close(d2, load64(a + 16 + i * 8), pt), "pseudo_inv: |A·X·A - A| above its bound") == 0) {
+                i = rc;
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# ================================================================
+# The carriers
+# ================================================================
+
+# add, sub, scale, neg, transpose, copy, mul, row, col, set_row, set_col, submatrix, from, identity, dot,
+# trace, frobenius, max_norm, eq and is_symmetric on matrices that may hold NaN and infinity.
+fn t_e_fam_carry(n): i64 {
+    var r = n;
+    var c = 1 + t_e_below(8);
+    var a = t_e_mat(r, c);
+    var b = t_e_mat(r, c);
+    E_IN = a;
+    var rc = r * c;
+    var sa = ganita_mat_add(a, b);
+    t_e_after("add");
+    var ss = ganita_mat_sub(a, b);
+    t_e_after("sub");
+    var sc = t_e_any();
+    var sk = ganita_mat_scale(a, sc);
+    t_e_after("scale");
+    var sn = ganita_mat_neg(a);
+    t_e_after("neg");
+    var cp = ganita_mat_copy(a);
+    t_e_after("copy");
+    var tr = ganita_mat_transpose(a);
+    t_e_after("transpose");
+    var i = 0;
+    while (i < rc) {
+        var va = load64(a + 16 + i * 8);
+        var vb = load64(b + 16 + i * 8);
+        t_e_ok(t_e_bits_or_nan(load64(sa + 16 + i * 8), f64_add(va, vb)), "add: not IEEE's sum");
+        t_e_ok(t_e_bits_or_nan(load64(ss + 16 + i * 8), f64_sub(va, vb)), "sub: not IEEE's difference");
+        t_e_ok(t_e_bits_or_nan(load64(sk + 16 + i * 8), f64_mul(va, sc)), "scale: not IEEE's product");
+        var ng = va ^ 0x8000000000000000;
+        t_e_ok(t_e_bits_or_nan(load64(sn + 16 + i * 8), ng), "neg: not the sign flipped");
+        t_e_ok(load64(cp + 16 + i * 8) == va, "copy: different bits");
+        t_e_ok(ganita_mat_get(tr, i % c, i / c) == va, "transpose: different bits");
+        i = i + 1;
+    }
+    t_e_ok(ganita_mat_rows(tr) == c && ganita_mat_cols(tr) == r, "transpose: not c x r");
+    # mul: (r x c)·(c x k) against the plain sum, where every product is finite
+    var k = 1 + t_e_below(8);
+    var bm = t_e_mat(c, k);
+    var pm = ganita_mat_mul(a, bm);
+    t_e_after("mul");
+    if (t_e_ok(pm != 0, "mul: null for conforming shapes") == 1) {
+        t_e_ok(ganita_mat_rows(pm) == r && ganita_mat_cols(pm) == k, "mul: not r x k");
+        var cm = t_e_cu(4 * (c + 1));
+        i = 0;
+        while (i < r) {
+            var j = 0;
+            while (j < k) {
+                var s = f64_from(0);
+                var sab = f64_from(0);
+                var t = 0;
+                while (t < c) {
+                    var p = f64_mul(ganita_mat_get(a, i, t), ganita_mat_get(bm, t, j));
+                    s = f64_add(s, p);
+                    sab = f64_add(sab, f64_abs(p));
+                    t = t + 1;
+                }
+                var got = ganita_mat_get(pm, i, j);
+                t_e_mix(got);
+                if (t_e_isfin(sab) == 1) {
+                    t_e_ok(t_e_close(got, s, f64_add(f64_mul(cm, sab), t_e_slack(c))), "mul: entry off its bound");
+                }
+                if (t_e_isnan(s) == 1) { t_e_ok(t_e_isnan(got), "mul: lost a NaN"); }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    # row, col, set_row, set_col, submatrix: in-range copies, out-of-range refusals
+    var ri = t_e_below(r + 2) - 1;
+    var rw = ganita_mat_row(a, ri);
+    t_e_after("row");
+    if (ri < 0 || ri >= r) { t_e_ok(rw == 0, "row: an out-of-range index not refused"); }
+    if (ri >= 0 && ri < r) {
+        if (t_e_ok(rw != 0, "row: null for an in-range index") == 1) {
+            t_e_ok(t_e_same(rw, a + 16 + ri * c * 8, c), "row: different bits");
+        }
+    }
+    var ci = t_e_below(c + 2) - 1;
+    var cl = ganita_mat_col(a, ci);
+    t_e_after("col");
+    if (ci < 0 || ci >= c) { t_e_ok(cl == 0, "col: an out-of-range index not refused"); }
+    if (ci >= 0 && ci < c) {
+        if (t_e_ok(cl != 0, "col: null for an in-range index") == 1) {
+            i = 0;
+            while (i < r) {
+                t_e_ok(load64(cl + i * 8) == ganita_mat_get(a, i, ci), "col: different bits");
+                i = i + 1;
+            }
+        }
+    }
+    var m2 = ganita_mat_copy(a);
+    var data = alloc(8 * c);
+    t_e_fillw(data, c, 0, 4, 3, 4);
+    var sr = ganita_mat_set_row(m2, ri, data);
+    t_e_after("set_row");
+    if (ri < 0 || ri >= r) {
+        t_e_ok(sr == 0 - 2, "set_row: an out-of-range index not -2");
+        t_e_ok(t_e_same(m2 + 16, a + 16, rc), "set_row: wrote on -2");
+    }
+    if (ri >= 0 && ri < r) {
+        t_e_ok(sr == 0, "set_row: refused an in-range index");
+        t_e_ok(t_e_same(m2 + 16 + ri * c * 8, data, c), "set_row: row not replaced");
+    }
+    var m3 = ganita_mat_copy(a);
+    var data2 = alloc(8 * r);
+    t_e_fillw(data2, r, 0, 4, 3, 4);
+    var sc2 = ganita_mat_set_col(m3, ci, data2);
+    t_e_after("set_col");
+    if (ci < 0 || ci >= c) {
+        t_e_ok(sc2 == 0 - 2, "set_col: an out-of-range index not -2");
+        t_e_ok(t_e_same(m3 + 16, a + 16, rc), "set_col: wrote on -2");
+    }
+    if (ci >= 0 && ci < c) {
+        t_e_ok(sc2 == 0, "set_col: refused an in-range index");
+        i = 0;
+        while (i < r) {
+            t_e_ok(ganita_mat_get(m3, i, ci) == load64(data2 + i * 8), "set_col: column not replaced");
+            i = i + 1;
+        }
+    }
+    var r0 = t_e_below(r + 2) - 1;
+    var r1 = t_e_below(r + 2);
+    var c0 = t_e_below(c + 2) - 1;
+    var c1 = t_e_below(c + 2);
+    var sm = ganita_mat_submatrix(a, r0, c0, r1, c1);
+    t_e_after("submatrix");
+    var inside = 0;
+    if (r0 >= 0 && c0 >= 0 && r1 <= r && c1 <= c && r0 < r1 && c0 < c1) { inside = 1; }
+    if (inside == 0) { t_e_ok(sm == 0, "submatrix: a window outside the matrix not refused"); }
+    if (inside == 1) {
+        if (t_e_ok(sm != 0, "submatrix: null for a window inside the matrix") == 1) {
+            t_e_ok(ganita_mat_rows(sm) == r1 - r0 && ganita_mat_cols(sm) == c1 - c0, "submatrix: wrong shape");
+            i = r0;
+            while (i < r1) {
+                var j2 = c0;
+                while (j2 < c1) {
+                    t_e_ok(ganita_mat_get(sm, i - r0, j2 - c0) == ganita_mat_get(a, i, j2), "submatrix: bits");
+                    j2 = j2 + 1;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    var fm = ganita_mat_from(r, c, a + 16);
+    t_e_after("from");
+    t_e_ok(t_e_same(fm + 16, a + 16, rc), "from: different bits");
+    var id = ganita_mat_identity(r);
+    t_e_after("identity");
+    i = 0;
+    while (i < r * r) {
+        var want = 0;
+        if (i % (r + 1) == 0) { want = 0x3FF0000000000000; }
+        t_e_ok(load64(id + 16 + i * 8) == want, "identity: not I");
+        i = i + 1;
+    }
+    # dot, trace, frobenius, max_norm
+    var dt = ganita_mat_dot(a + 16, b + 16, rc);
+    t_e_after("dot");
+    t_e_mix(dt);
+    var ds = f64_from(0);
+    var dsa = f64_from(0);
+    var anynan = 0;
+    var anyinf = 0;
+    i = 0;
+    while (i < rc) {
+        var p2 = f64_mul(load64(a + 16 + i * 8), load64(b + 16 + i * 8));
+        ds = f64_add(ds, p2);
+        dsa = f64_add(dsa, f64_abs(p2));
+        var av = load64(a + 16 + i * 8);
+        if (t_e_isnan(av) == 1) { anynan = 1; }
+        if (t_e_isfin(av) == 0 && t_e_isnan(av) == 0) { anyinf = 1; }
+        i = i + 1;
+    }
+    if (t_e_isnan(ds) == 1) { t_e_ok(t_e_isnan(dt), "dot: lost a NaN"); }
+    if (t_e_isfin(dsa) == 1) {
+        t_e_ok(t_e_close(dt, ds, f64_add(f64_mul(t_e_cu(4 * (rc + 1)), dsa), t_e_slack(rc))), "dot: off its bound");
+    }
+    var tc = ganita_mat_trace(a);
+    t_e_after("trace");
+    if (r != c) { t_e_ok(t_e_isnan(tc), "trace: not NaN for a non-square matrix"); }
+    if (r == c) {
+        var ts = f64_from(0);
+        var tsa = f64_from(0);
+        i = 0;
+        while (i < r) {
+            ts = f64_add(ts, ganita_mat_get(a, i, i));
+            tsa = f64_add(tsa, f64_abs(ganita_mat_get(a, i, i)));
+            i = i + 1;
+        }
+        if (t_e_isnan(ts) == 1) { t_e_ok(t_e_isnan(tc), "trace: lost a NaN"); }
+        if (t_e_isfin(tsa) == 1) {
+            t_e_ok(t_e_close(tc, ts, f64_add(f64_mul(t_e_cu(4 * (r + 1)), tsa), t_e_slack(r))), "trace: off its bound");
+        }
+    }
+    var fr = ganita_mat_frobenius(a);
+    t_e_after("frobenius");
+    t_e_mix(fr);
+    if (anynan == 1) { t_e_ok(t_e_isnan(fr), "frobenius: lost a NaN"); }
+    if (anynan == 0 && anyinf == 1) { t_e_ok(fr == 0x7FF0000000000000, "frobenius: not +inf for an infinity"); }
+    if (anynan == 0 && anyinf == 0) {
+        var mx = t_e_maxabs(a + 16, rc);
+        if (mx >= 0x0100000000000000) {
+            var q = f64_from(0);
+            i = 0;
+            while (i < rc) {
+                var t4 = f64_div(f64_abs(load64(a + 16 + i * 8)), mx);
+                q = f64_add(q, f64_mul(t4, t4));
+                i = i + 1;
+            }
+            var want2 = f64_mul(mx, f64_sqrt(q));
+            if (t_e_isfin(want2) == 1) {
+                t_e_ok(t_e_close(fr, want2, f64_mul(t_e_cu(4 * (rc + 2)), want2)), "frobenius: off its bound");
+            }
+        }
+    }
+    var mn = ganita_mat_max_norm(a);
+    t_e_after("max_norm");
+    t_e_mix(mn);
+    if (anynan == 1) { t_e_ok(t_e_isnan(mn), "max_norm: lost a NaN"); }
+    if (anynan == 0) {
+        var best = f64_from(0);
+        i = 0;
+        while (i < r) {
+            var rs = f64_from(0);
+            var j3 = 0;
+            while (j3 < c) { rs = f64_add(rs, f64_abs(ganita_mat_get(a, i, j3))); j3 = j3 + 1; }
+            if (f64_gt(rs, best) == 1) { best = rs; }
+            i = i + 1;
+        }
+        if (t_e_isfin(best) == 1) {
+            t_e_ok(t_e_close(mn, best, f64_mul(t_e_cu(4 * (c + 1)), best)), "max_norm: off its bound");
+        }
+        if (t_e_isfin(best) == 0) { t_e_ok(mn == 0x7FF0000000000000, "max_norm: not +inf"); }
+    }
+    # eq and is_symmetric
+    var fin = t_e_allfin(a + 16, rc);
+    var e0 = ganita_mat_eq(a, cp, 0);
+    t_e_after("eq");
+    t_e_ok(e0 == fin, "eq: a matrix and its copy, not 1 exactly when finite");
+    if (fin == 1) {
+        var d3 = ganita_mat_copy(a);
+        var at = t_e_below(rc);
+        var nv = t_e_make(t_e_below(2), (t_e_maxabs(a + 16, rc) >> 52) - 1023 - t_e_below(4), t_e_rnd());
+        store64(d3 + 16 + at * 8, nv);
+        var diff = f64_abs(f64_sub(load64(a + 16 + at * 8), nv));
+        if (t_e_isfin(diff) == 1 && (diff & 0x7FFFFFFFFFFFFFFF) != 0) {
+            var e1 = ganita_mat_eq(a, d3, diff);
+            t_e_after("eq at the difference");
+            t_e_ok(e1 == 1, "eq: 0 with tol equal to the only difference");
+            var below = diff - 1;
+            var e2 = ganita_mat_eq(a, d3, below);
+            t_e_after("eq below the difference");
+            t_e_ok(e2 == 0, "eq: 1 with tol below the only difference");
+        }
+        var e3 = ganita_mat_eq(a, cp, t_e_nonfinite());
+        t_e_after("eq, non-finite tol");
+        t_e_ok(e3 == 0, "eq: accepted a NaN or infinite tol");
+        var e4 = ganita_mat_eq(a, cp, 0xBFF0000000000000);
+        t_e_after("eq, negative tol");
+        t_e_ok(e4 == 0, "eq: accepted a negative tol");
+    }
+    var sy = ganita_mat_is_symmetric(a, 0);
+    t_e_after("is_symmetric");
+    if (r != c || fin == 0) { t_e_ok(sy == 0, "is_symmetric: 1 for a non-square or non-finite matrix"); }
+    if (r == c && fin == 1) {
+        var ms = ganita_mat_copy(a);
+        i = 0;
+        while (i < r) {
+            var j5 = i + 1;
+            while (j5 < r) { ganita_mat_set(ms, i, j5, ganita_mat_get(ms, j5, i)); j5 = j5 + 1; }
+            i = i + 1;
+        }
+        var sy2 = ganita_mat_is_symmetric(ms, 0);
+        t_e_after("is_symmetric, mirrored");
+        t_e_ok(sy2 == 1, "is_symmetric: 0 for a mirrored matrix");
+    }
+    return 0;
+}
+
+# ================================================================
+# fmod against an exact integer reference
+# ================================================================
+
+# fmod(x, y) by integer arithmetic: x - trunc(x/y)·y exactly, carrying x's sign; a NaN for the NaN cases.
+fn t_e_fmod_ref(x, y): i64 {
+    var ax = x & 0x7FFFFFFFFFFFFFFF;
+    var ay = y & 0x7FFFFFFFFFFFFFFF;
+    if (ax > 0x7FF0000000000000 || ay > 0x7FF0000000000000) { return 0x7FF8000000000000; }
+    if (ax == 0x7FF0000000000000 || ay == 0) { return 0x7FF8000000000000; }
+    if (ay == 0x7FF0000000000000) { return x; }
+    if (ax < ay) { return x; }
+    var sx = x & 0x8000000000000000;
+    if (ax == ay) { return sx; }
+    var mx = ax & 0xFFFFFFFFFFFFF;
+    var ex = ax >> 52;
+    if (ex == 0) { ex = 1; } else { mx = mx | 0x10000000000000; }
+    var my = ay & 0xFFFFFFFFFFFFF;
+    var ey = ay >> 52;
+    if (ey == 0) { ey = 1; } else { my = my | 0x10000000000000; }
+    var r = mx % my;
+    var d = ex - ey;
+    while (d > 0) {
+        var k = d;
+        if (k > 10) { k = 10; }
+        r = (r << k) % my;
+        d = d - k;
+    }
+    if (r == 0) { return sx; }
+    var e = ey;
+    while (r < 0x10000000000000 && e > 1) {
+        r = r << 1;
+        e = e - 1;
+    }
+    if (r >= 0x10000000000000) { return sx | (e << 52) | (r & 0xFFFFFFFFFFFFF); }
+    return sx | r;
+}
+
+# A divisor/dividend pair for fmod: random, a multiple of y, the same binade, wide gaps, specials.
+fn t_e_fam_fmod(n): i64 {
+    var j = 0;
+    while (j < 16) {
+        var x = t_e_any();
+        var y = t_e_any();
+        var k = t_e_below(6);
+        if (k == 0) { x = f64_mul(y, f64_from(t_e_below(1000) - 500)); }
+        if (k == 1) { x = (y & 0xFFF0000000000000) | (t_e_rnd() & 0xFFFFFFFFFFFFF); }
+        if (k == 2) { y = t_e_make(t_e_below(2), 0 - 1074 + t_e_below(60), t_e_rnd()); }
+        var got = ganita_f64_fmod(x, y);
+        t_e_after("f64_fmod");
+        t_e_mix(got);
+        t_e_ok(t_e_bits_or_nan(got, t_e_fmod_ref(x, y)), "f64_fmod: not the exact remainder");
+        var xf = f32_from(x) & 0xFFFFFFFF;
+        var yf = f32_from(y) & 0xFFFFFFFF;
+        if (t_e_below(4) == 0) { xf = t_e_rnd() & 0xFFFFFFFF; }
+        var gf = ganita_f32_fmod(xf, yf);
+        t_e_after("f32_fmod");
+        var wf = t_e_fmod_ref(f32_to(xf), f32_to(yf));
+        if (t_e_isnan(wf) == 1) { t_e_ok(t_e_isnan32(gf), "f32_fmod: not NaN"); }
+        if (t_e_isnan(wf) == 0) { t_e_ok(gf == (f32_from(wf) & 0xFFFFFFFF), "f32_fmod: not the exact remainder"); }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The f64 functions against their correctly rounded twins
+# ================================================================
+
+# A value in [-1, 1] mostly, else anything.
+fn t_e_unit(): i64 {
+    if (t_e_below(8) == 0) { return t_e_any(); }
+    var k = t_e_below(4);
+    if (k == 0) { return (t_e_below(2) << 63) | (0x3FF0000000000000 - t_e_below(1 << 30)); }
+    return t_e_make(t_e_below(2), 0 - 1 - t_e_below(60), t_e_rnd());
+}
+
+# Check a non-CR result against its CR twin: NaN-ness agrees, and finite results within `ulps`.
+fn t_e_twin(got, cr, ulps, what): i64 {
+    t_e_mix(got);
+    if (t_e_isnan(cr) == 1 || t_e_isnan(got) == 1) { return t_e_ok(t_e_isnan(cr) == t_e_isnan(got), what); }
+    return t_e_ok(t_e_ulps(got, cr) <= ulps, what);
+}
+
+# pow, hypot, tan, asin, acos, atan2, tanh and tanh_fast against pow_cr, hypot_cr, tan_cr, asin_cr, acos_cr,
+# atan2_cr and tanh_cr.
+fn t_e_fam_twins(n): i64 {
+    var j = 0;
+    while (j < 8) {
+        var x = t_e_any();
+        var y = t_e_any();
+        var yk = t_e_below(5);
+        if (yk == 0) { y = f64_from(t_e_below(41) - 20); }
+        if (yk == 1) { y = f64_div(f64_from(t_e_below(41) - 20), f64_from(2)); }
+        if (yk == 2) { x = t_e_make(t_e_below(2), 0 - t_e_below(3), t_e_rnd()); }
+        var p = ganita_f64_pow(x, y);
+        t_e_after("f64_pow");
+        var pc = t_e_b(ganita_f64_pow_cr(x, y));
+        t_e_after("f64_pow_cr");
+        t_e_twin(p, pc, 1, "f64_pow: more than 1 ulp from pow_cr");
+        var h = ganita_f64_hypot(x, y);
+        t_e_after("f64_hypot");
+        var hc = t_e_b(ganita_f64_hypot_cr(x, y));
+        t_e_after("f64_hypot_cr");
+        t_e_twin(h, hc, 2, "f64_hypot: more than 2 ulp from hypot_cr");
+        var tn = ganita_f64_tan(x);
+        t_e_after("f64_tan");
+        var tnc = t_e_b(ganita_f64_tan_cr(x));
+        t_e_after("f64_tan_cr");
+        t_e_twin(tn, tnc, 1, "f64_tan: more than 1 ulp from tan_cr");
+        var u = t_e_unit();
+        var as = ganita_f64_asin(u);
+        t_e_after("f64_asin");
+        var asc = t_e_b(ganita_f64_asin_cr(u));
+        t_e_after("f64_asin_cr");
+        t_e_twin(as, asc, 2, "f64_asin: more than 2 ulp from asin_cr");
+        var ac = ganita_f64_acos(u);
+        t_e_after("f64_acos");
+        var acc = t_e_b(ganita_f64_acos_cr(u));
+        t_e_after("f64_acos_cr");
+        t_e_twin(ac, acc, 2, "f64_acos: more than 2 ulp from acos_cr");
+        var at = ganita_f64_atan2(x, y);
+        t_e_after("f64_atan2");
+        var atc = t_e_b(ganita_f64_atan2_cr(x, y));
+        t_e_after("f64_atan2_cr");
+        t_e_twin(at, atc, 2, "f64_atan2: more than 2 ulp from atan2_cr");
+        var th = ganita_f64_tanh(x);
+        t_e_after("f64_tanh");
+        var thc = t_e_b(ganita_f64_tanh_cr(x));
+        t_e_after("f64_tanh_cr");
+        t_e_twin(th, thc, 2, "f64_tanh: more than 2 ulp from tanh_cr");
+        var tf = ganita_f64_tanh_fast(x);
+        t_e_after("f64_tanh_fast");
+        t_e_twin(tf, thc, 2, "f64_tanh_fast: more than 2 ulp from tanh_cr");
+        var tf32 = ganita_f32_tanh_fast(f32_from(x) & 0xFFFFFFFF);
+        t_e_after("f32_tanh_fast");
+        var tc32 = ganita_f32_tanh_cr(f32_from(x) & 0xFFFFFFFF);
+        t_e_after("f32_tanh_cr");
+        if (t_e_isnan32(tc32) == 1) { t_e_ok(t_e_isnan32(tf32), "f32_tanh_fast: not NaN"); }
+        if (t_e_isnan32(tc32) == 0) { t_e_ok(t_e_ulps32(tf32, tc32) <= 1, "f32_tanh_fast: more than 1 ulp"); }
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The _cr tier on its own
+# ================================================================
+
+# The binary32 CR function vs the narrowed binary64 one: equal, or 1 ulp apart where the binary64 value sits
+# within a few ulps of a binary32 midpoint (double rounding), or in the binary32 subnormal range.
+fn t_e_narrow(f32r, f64r, what): i64 {
+    if (t_e_isnan(f64r) == 1) { return t_e_ok(t_e_isnan32(f32r), what); }
+    var nr = f32_from(f64r) & 0xFFFFFFFF;
+    if (nr == f32r) { return t_e_ok(1, what); }
+    var low = f64r & 0x1FFFFFFF;
+    var near = 0;
+    if (low >= 0x0FFFFFF0 && low <= 0x10000010) { near = 1; }
+    if ((f64r & 0x7FFFFFFFFFFFFFFF) < 0x3810000000000000) { near = 1; }
+    if ((f64r & 0x7FFFFFFFFFFFFFFF) >= 0x47EFFFFFE0000000) { near = 1; }
+    return t_e_ok(near == 1 && t_e_ulps32(nr, f32r) <= 1, what);
+}
+
+# 1 when f(x1) <= f(x2) for x1 <= x2 (`up`), or f(x1) >= f(x2) (`up` 0); NaN results excluded by the caller.
+fn t_e_mono(f1, f2, up): i64 {
+    if (up == 1) { return f64_le(f1, f2); }
+    return f64_ge(f1, f2);
+}
+
+# The _cr tier: odd and even symmetry bit for bit, sincos == (sin, cos), monotonicity on pairs, and every
+# binary32 form against its narrowed binary64 twin.
+fn t_e_fam_cr(n): i64 {
+    var j = 0;
+    while (j < 4) {
+        var x = t_e_any();
+        var nx = x ^ 0x8000000000000000;
+        if (t_e_isnan(x) == 0) {
+            var s1 = t_e_b(ganita_f64_sin_cr(x));
+            var s2 = t_e_b(ganita_f64_sin_cr(nx));
+            t_e_ok(s2 == (s1 ^ 0x8000000000000000) || t_e_isnan(s1) == 1, "sin_cr: not odd");
+            var c1 = t_e_b(ganita_f64_cos_cr(x));
+            var c2 = t_e_b(ganita_f64_cos_cr(nx));
+            t_e_ok(c1 == c2 || t_e_isnan(c1) == 1, "cos_cr: not even");
+            var sst, cct = ganita_f64_sincos_cr(x);
+            var ss = t_e_b(sst);
+            var cc = t_e_b(cct);
+            t_e_ok(t_e_bits_or_nan(ss, s1) & t_e_bits_or_nan(cc, c1), "sincos_cr: not (sin_cr, cos_cr)");
+            var t1 = t_e_b(ganita_f64_tan_cr(x));
+            var t2 = t_e_b(ganita_f64_tan_cr(nx));
+            t_e_ok(t2 == (t1 ^ 0x8000000000000000) || t_e_isnan(t1) == 1, "tan_cr: not odd");
+            var h1 = t_e_b(ganita_f64_tanh_cr(x));
+            var h2 = t_e_b(ganita_f64_tanh_cr(nx));
+            t_e_ok(h2 == (h1 ^ 0x8000000000000000), "tanh_cr: not odd");
+            var u = t_e_unit();
+            var a1 = t_e_b(ganita_f64_asin_cr(u));
+            var a2 = t_e_b(ganita_f64_asin_cr(u ^ 0x8000000000000000));
+            t_e_ok(a2 == (a1 ^ 0x8000000000000000) || t_e_isnan(a1) == 1, "asin_cr: not odd");
+            var y = t_e_any();
+            var q1 = t_e_b(ganita_f64_atan2_cr(x, y));
+            var q2 = t_e_b(ganita_f64_atan2_cr(nx, y));
+            t_e_ok(q2 == (q1 ^ 0x8000000000000000) || t_e_isnan(q1) == 1, "atan2_cr: not odd in y");
+            var y2 = y ^ (t_e_below(2) << 63);
+            var hy1 = t_e_b(ganita_f64_hypot_cr(x, y));
+            var hy2 = t_e_b(ganita_f64_hypot_cr(y2, nx));
+            t_e_ok(t_e_bits_or_nan(hy2, hy1), "hypot_cr: not symmetric");
+            t_e_after("the _cr symmetries");
+            t_e_mix(s1 ^ c1 ^ t1 ^ h1 ^ a1 ^ q1 ^ hy1);
+        }
+        # monotonicity on a pair x1 <= x2 a few ulps apart, or far apart
+        var x1 = t_e_any() & 0x7FFFFFFFFFFFFFFF;
+        if (t_e_below(2) == 0) { x1 = t_e_make(t_e_below(2), t_e_below(30) - 15, t_e_rnd()); }
+        var x2 = x1 + t_e_below(1 << (t_e_below(40) + 1));
+        if (t_e_below(4) == 0) { x2 = t_e_any(); }
+        if (t_e_isnan(x1) == 0 && t_e_isnan(x2) == 0 && t_e_isfin(x2) == 1) {
+            if (f64_gt(x1, x2) == 1) {
+                var sw = x1;
+                x1 = x2;
+                x2 = sw;
+            }
+            var k = 0;
+            while (k < 9) {
+                var f1 = 0;
+                var f2 = 0;
+                var up = 1;
+                if (k == 0) { f1 = t_e_b(ganita_f64_exp_cr(x1)); f2 = t_e_b(ganita_f64_exp_cr(x2)); }
+                if (k == 1) { f1 = t_e_b(ganita_f64_expm1_cr(x1)); f2 = t_e_b(ganita_f64_expm1_cr(x2)); }
+                if (k == 2) { f1 = t_e_b(ganita_f64_ln_cr(x1)); f2 = t_e_b(ganita_f64_ln_cr(x2)); }
+                if (k == 3) { f1 = t_e_b(ganita_f64_log1p_cr(x1)); f2 = t_e_b(ganita_f64_log1p_cr(x2)); }
+                if (k == 4) { f1 = t_e_b(ganita_f64_log2_cr(x1)); f2 = t_e_b(ganita_f64_log2_cr(x2)); }
+                if (k == 5) { f1 = t_e_b(ganita_f64_log10_cr(x1)); f2 = t_e_b(ganita_f64_log10_cr(x2)); }
+                if (k == 6) { f1 = t_e_b(ganita_f64_tanh_cr(x1)); f2 = t_e_b(ganita_f64_tanh_cr(x2)); }
+                if (k == 7) { f1 = t_e_b(ganita_f64_asin_cr(x1)); f2 = t_e_b(ganita_f64_asin_cr(x2)); }
+                if (k == 8) {
+                    f1 = t_e_b(ganita_f64_acos_cr(x1));
+                    f2 = t_e_b(ganita_f64_acos_cr(x2));
+                    up = 0;
+                }
+                if (t_e_isnan(f1) == 0 && t_e_isnan(f2) == 0) {
+                    t_e_ok(t_e_mono(f1, f2, up), "a _cr function is not monotonic");
+                }
+                t_e_mix(f1 ^ f2);
+                k = k + 1;
+            }
+            t_e_after("the _cr monotonicity");
+        }
+        # binary32 forms against the narrowed binary64 ones
+        var xf = t_e_rnd() & 0xFFFFFFFF;
+        if (t_e_below(2) == 0) { xf = f32_from(t_e_unit()) & 0xFFFFFFFF; }
+        var yf = t_e_rnd() & 0xFFFFFFFF;
+        if (t_e_below(2) == 0) { yf = f32_from(f64_from(t_e_below(9) - 4)) & 0xFFFFFFFF; }
+        var xd = f32_to(xf);
+        var yd = f32_to(yf);
+        t_e_narrow(ganita_f32_exp_cr(xf), ganita_f64_exp_cr(xd), "f32_exp_cr: not the narrowed f64_exp_cr");
+        t_e_narrow(ganita_f32_ln_cr(xf), ganita_f64_ln_cr(xd), "f32_ln_cr: not the narrowed f64_ln_cr");
+        t_e_narrow(ganita_f32_log1p_cr(xf), ganita_f64_log1p_cr(xd), "f32_log1p_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_sin_cr(xf), ganita_f64_sin_cr(xd), "f32_sin_cr: not the narrowed f64_sin_cr");
+        t_e_narrow(ganita_f32_cos_cr(xf), ganita_f64_cos_cr(xd), "f32_cos_cr: not the narrowed f64_cos_cr");
+        t_e_narrow(ganita_f32_acos_cr(xf), ganita_f64_acos_cr(xd), "f32_acos_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_asin_cr(xf), ganita_f64_asin_cr(xd), "f32_asin_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_atan2_cr(xf, yf), ganita_f64_atan2_cr(xd, yd), "f32_atan2_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_pow_cr(xf, yf), ganita_f64_pow_cr(xd, yd), "f32_pow_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_hypot_cr(xf, yf), ganita_f64_hypot_cr(xd, yd), "f32_hypot_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_expm1_cr(xf), ganita_f64_expm1_cr(xd), "f32_expm1_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_log2_cr(xf), ganita_f64_log2_cr(xd), "f32_log2_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_log10_cr(xf), ganita_f64_log10_cr(xd), "f32_log10_cr: not the narrowed twin");
+        t_e_narrow(ganita_f32_tan_cr(xf), ganita_f64_tan_cr(xd), "f32_tan_cr: not the narrowed f64_tan_cr");
+        t_e_narrow(ganita_f32_tanh_cr(xf), ganita_f64_tanh_cr(xd), "f32_tanh_cr: not the narrowed twin");
+        var fs, fc = ganita_f32_sincos_cr(xf);
+        t_e_ok(fs == ganita_f32_sin_cr(xf) && fc == ganita_f32_cos_cr(xf), "f32_sincos_cr: not (sin_cr, cos_cr)");
+        t_e_after("the binary32 _cr forms");
+        t_e_mix(fs ^ fc);
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# sinh, cosh, asinh, acosh, atanh and cbrt
+# ================================================================
+
+# The hyperbolic functions against identities on the _cr tier, their symmetries, and cbrt on perfect cubes.
+fn t_e_fam_hyp(n): i64 {
+    var j = 0;
+    while (j < 8) {
+        var x = t_e_any();
+        var nx = x ^ 0x8000000000000000;
+        var sh = ganita_f64_sinh(x);
+        var ch = ganita_f64_cosh(x);
+        var as = ganita_f64_asinh(x);
+        var at = ganita_f64_atanh(x);
+        var cb = ganita_f64_cbrt(x);
+        t_e_after("the hyperbolic functions");
+        t_e_mix(sh ^ ch ^ as ^ at ^ cb);
+        if (t_e_isnan(x) == 1) {
+            t_e_ok(t_e_isnan(sh) & t_e_isnan(ch) & t_e_isnan(as) & t_e_isnan(at) & t_e_isnan(cb), "NaN not kept");
+        }
+        if (t_e_isnan(x) == 0) {
+            t_e_ok(ganita_f64_sinh(nx) == (sh ^ 0x8000000000000000), "sinh: not odd");
+            t_e_ok(ganita_f64_asinh(nx) == (as ^ 0x8000000000000000), "asinh: not odd");
+            t_e_ok(t_e_bits_or_nan(ganita_f64_atanh(nx), at ^ 0x8000000000000000), "atanh: not odd");
+            t_e_ok(ganita_f64_cbrt(nx) == (cb ^ 0x8000000000000000), "cbrt: not odd");
+            t_e_ok(ganita_f64_cosh(nx) == ch, "cosh: not even");
+        }
+        # sinh and cosh from exp_cr where nothing cancels: 1 <= |x| <= 709
+        var ax = x & 0x7FFFFFFFFFFFFFFF;
+        if (ax >= 0x3FF0000000000000 && ax <= 0x408628B76E3A7B61) {
+            var ep = t_e_b(ganita_f64_exp_cr(ax));
+            var em = t_e_b(ganita_f64_exp_cr(ax | 0x8000000000000000));
+            var ws = f64_mul(f64_sub(ep, em), 0x3FE0000000000000);
+            var wc = f64_mul(f64_add(ep, em), 0x3FE0000000000000);
+            t_e_ok(t_e_ulps(sh & 0x7FFFFFFFFFFFFFFF, ws) <= 3, "sinh: more than 3 ulp from (e^x - e^-x)/2");
+            t_e_ok(t_e_ulps(ch, wc) <= 3, "cosh: more than 3 ulp from (e^x + e^-x)/2");
+        }
+        # asinh and acosh from ln_cr: ln(x + sqrt(x² ± 1)) on [2, 2^26), ln(2x) above
+        if (ax >= 0x4000000000000000 && ax < 0x7FE0000000000000) {
+            var wa = 0;
+            var wh = 0;
+            if (ax < 0x4190000000000000) {
+                var x2 = f64_mul(ax, ax);
+                wa = t_e_b(ganita_f64_ln_cr(f64_add(ax, f64_sqrt(f64_add(x2, 0x3FF0000000000000)))));
+                wh = t_e_b(ganita_f64_ln_cr(f64_add(ax, f64_sqrt(f64_sub(x2, 0x3FF0000000000000)))));
+            } else {
+                wa = t_e_b(ganita_f64_ln_cr(f64_add(ax, ax)));
+                wh = wa;
+            }
+            t_e_ok(t_e_ulps(as & 0x7FFFFFFFFFFFFFFF, wa) <= 3, "asinh: more than 3 ulp from ln(x + sqrt(x²+1))");
+            var hc = ganita_f64_acosh(ax);
+            t_e_after("f64_acosh");
+            t_e_ok(t_e_ulps(hc, wh) <= 3, "acosh: more than 3 ulp from ln(x + sqrt(x²-1))");
+        }
+        # atanh from log1p_cr: ½·log1p(2|x|/(1-|x|)) on [2^-20, 0.9]
+        if (ax >= 0x3EB0000000000000 && ax <= 0x3FECCCCCCCCCCCCD) {
+            var q = f64_div(f64_add(ax, ax), f64_sub(0x3FF0000000000000, ax));
+            var wt = f64_mul(ganita_f64_log1p_cr(q), 0x3FE0000000000000);
+            t_e_ok(t_e_ulps(at & 0x7FFFFFFFFFFFFFFF, wt) <= 4, "atanh: more than 4 ulp from log1p(2x/(1-x))/2");
+        }
+        # cbrt: exact on perfect cubes k³·2^(3e)
+        var kk = 1 + t_e_below(200000);
+        var e3 = t_e_below(601) - 300;
+        var cube = f64_mul(f64_from(kk * kk * kk), t_e_make(0, 3 * e3, 0));
+        var root = f64_mul(f64_from(kk), t_e_make(0, e3, 0));
+        t_e_ok(ganita_f64_cbrt(cube) == root, "cbrt: not exact on a perfect cube");
+        t_e_after("f64_cbrt");
+        j = j + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The f32 tier
+# ================================================================
+
+# A binary32 pattern: random bits, a special, a small integer, or a value of moderate size.
+fn t_e_f32(): i64 {
+    var k = t_e_below(8);
+    if (k == 0) { return t_e_rnd() & 0xFFFFFFFF; }
+    if (k == 1) { return f32_from(t_e_any()) & 0xFFFFFFFF; }
+    if (k == 2) { return (t_e_below(2) << 31) | t_e_below(1 << 23); }
+    if (k == 3) { return f32_from(f64_div(f64_from(t_e_below(17) - 8), f64_from(2))) & 0xFFFFFFFF; }
+    if (k == 4) { return 0x7F800000 | (t_e_below(2) << 31) | (t_e_below(2) * (1 + t_e_below(1 << 22))); }
+    return f32_from(t_e_make(t_e_below(2), t_e_below(40) - 20, t_e_rnd())) & 0xFFFFFFFF;
+}
+
+# Narrow an f64 to a binary32 pattern.
+fn t_e_n32(v): i64 { return f32_from(v) & 0xFFFFFFFF; }
+
+# The f32 arithmetic, sqrt and lerp against f64 per operation, narrowed (exact), the comparators against the
+# widened values, min / max / clamp / sign / abs / neg, the rounding functions, and the widened
+# transcendentals within 1 ulp of the binary32 CR tier.
+fn t_e_fam_f32(n): i64 {
+    var j = 0;
+    while (j < 8) {
+        var a = t_e_f32();
+        var b = t_e_f32();
+        var t = t_e_f32();
+        var ad = f32_to(a);
+        var bd = f32_to(b);
+        var td = f32_to(t);
+        var r1 = ganita_f32_add(a, b);
+        var r2 = ganita_f32_sub(a, b);
+        var r3 = ganita_f32_mul(a, b);
+        var r4 = ganita_f32_div(a, b);
+        var r5 = ganita_f32_sqrt(a);
+        var r6 = ganita_f32_lerp(a, b, t);
+        t_e_after("the f32 arithmetic");
+        t_e_mix(r1 ^ r2 ^ r3 ^ r4 ^ r5 ^ r6);
+        var w6 = t_e_n32(f64_add(ad, f32_to(t_e_n32(f64_mul(f32_to(t_e_n32(f64_sub(bd, ad))), td)))));
+        t_e_ok(t_e_bits_or_nan(f32_to(r1), f32_to(t_e_n32(f64_add(ad, bd)))), "f32_add: not the rounded sum");
+        t_e_ok(t_e_bits_or_nan(f32_to(r2), f32_to(t_e_n32(f64_sub(ad, bd)))), "f32_sub: not the rounded difference");
+        t_e_ok(t_e_bits_or_nan(f32_to(r3), f32_to(t_e_n32(f64_mul(ad, bd)))), "f32_mul: not the rounded product");
+        t_e_ok(t_e_bits_or_nan(f32_to(r4), f32_to(t_e_n32(f64_div(ad, bd)))), "f32_div: not the rounded quotient");
+        t_e_ok(t_e_bits_or_nan(f32_to(r5), f32_to(t_e_n32(f64_sqrt(ad)))), "f32_sqrt: not the rounded root");
+        t_e_ok(t_e_bits_or_nan(f32_to(r6), f32_to(w6)), "f32_lerp: not a + (b - a)·t rounded per operation");
+        t_e_ok(ganita_f32_lt(a, b) == f64_lt(ad, bd), "f32_lt: not f64_lt of the widened values");
+        t_e_ok(ganita_f32_le(a, b) == f64_le(ad, bd), "f32_le: not f64_le of the widened values");
+        t_e_ok(ganita_f32_gt(a, b) == f64_gt(ad, bd), "f32_gt: not f64_gt of the widened values");
+        t_e_ok(ganita_f32_ge(a, b) == f64_ge(ad, bd), "f32_ge: not f64_ge of the widened values");
+        var mn = ganita_f32_min(a, b);
+        var mx = ganita_f32_max(a, b);
+        var an = t_e_isnan32(a);
+        var bn = t_e_isnan32(b);
+        if (an == 1 && bn == 0) { t_e_ok(mn == b && mx == b, "f32_min / max: a NaN operand not ignored"); }
+        if (an == 0 && bn == 1) { t_e_ok(mn == a && mx == a, "f32_min / max: a NaN operand not ignored"); }
+        if (an == 1 && bn == 1) { t_e_ok(t_e_isnan32(mn) & t_e_isnan32(mx), "f32_min / max: not NaN for two NaNs"); }
+        if (an == 0 && bn == 0) {
+            t_e_ok((mn == a || mn == b) && (mx == a || mx == b), "f32_min / max: not an operand");
+            t_e_ok(ganita_f32_le(mn, a) & ganita_f32_le(mn, b), "f32_min: above an operand");
+            t_e_ok(ganita_f32_ge(mx, a) & ganita_f32_ge(mx, b), "f32_max: below an operand");
+            if (ganita_f32_le(a, b) == 1) {
+                var cl = ganita_f32_clamp(t, a, b);
+                if (t_e_isnan32(t) == 1) { t_e_ok(t_e_isnan32(cl), "f32_clamp: a NaN x not kept"); }
+                if (t_e_isnan32(t) == 0) {
+                    t_e_ok(ganita_f32_le(a, cl) & ganita_f32_le(cl, b), "f32_clamp: outside [lo, hi]");
+                    if ((ganita_f32_le(a, t) & ganita_f32_le(t, b)) == 1) {
+                        t_e_ok(ganita_f32_le(cl, t) & ganita_f32_ge(cl, t), "f32_clamp: moved x inside");
+                    }
+                }
+            }
+        }
+        var sg = ganita_f32_sign(a);
+        if (an == 1) { t_e_ok(t_e_isnan32(sg), "f32_sign: a NaN not kept"); }
+        if (an == 0) {
+            var ws = 0x3F800000;
+            if ((a & 0x7FFFFFFF) == 0) { ws = 0; }
+            if ((a & 0x7FFFFFFF) != 0 && (a & 0x80000000) != 0) { ws = 0xBF800000; }
+            t_e_ok(sg == ws, "f32_sign: not -1, 0 or 1");
+        }
+        t_e_ok(ganita_f32_abs(a) == (a & 0x7FFFFFFF), "f32_abs: not the sign cleared");
+        t_e_ok(ganita_f32_neg(a) == (a ^ 0x80000000), "f32_neg: not the sign flipped");
+        var fl = ganita_f32_floor(a);
+        var ce = ganita_f32_ceil(a);
+        var tr = ganita_f32_trunc(a);
+        var rn = ganita_f32_round(a);
+        t_e_after("the f32 helpers");
+        t_e_mix(mn ^ mx ^ sg ^ fl ^ ce ^ tr ^ rn);
+        if (an == 0) {
+            t_e_ok(fl == t_e_n32(f64_floor(ad)), "f32_floor: not floor of the widened value");
+            t_e_ok(ce == t_e_n32(f64_ceil(ad)), "f32_ceil: not ceil of the widened value");
+            var wt = f64_floor(f64_abs(ad));
+            if ((a & 0x80000000) != 0) { wt = wt ^ 0x8000000000000000; }
+            t_e_ok(tr == t_e_n32(wt), "f32_trunc: not the widened value truncated");
+            if (t_e_isfin(ad) == 1) {
+                var rd = f32_to(rn);
+                var df = f64_abs(f64_sub(rd, ad));
+                t_e_ok(f64_floor(rd) == rd && f64_le(df, 0x3FE0000000000000), "f32_round: not a nearest integer");
+                if (df == 0x3FE0000000000000) {
+                    t_e_ok(f64_floor(f64_mul(rd, 0x3FE0000000000000)) == f64_mul(rd, 0x3FE0000000000000),
+                      "f32_round: a tie not to even");
+                }
+            }
+        }
+        # the widened transcendentals within 1 ulp of the binary32 CR tier
+        var u = t_e_n32(t_e_unit());
+        var one32 = 0x3F800000;
+        var two32 = 0x40000000;
+        t_e_f32cr(ganita_f32_exp(a), ganita_f32_exp_cr(a), "f32_exp");
+        t_e_f32cr(ganita_f32_ln(a), ganita_f32_ln_cr(a), "f32_ln");
+        t_e_f32cr(ganita_f32_log2(a), ganita_f32_log2_cr(a), "f32_log2");
+        t_e_f32cr(ganita_f32_sin(a), ganita_f32_sin_cr(a), "f32_sin");
+        t_e_f32cr(ganita_f32_cos(a), ganita_f32_cos_cr(a), "f32_cos");
+        t_e_f32cr(ganita_f32_tan(a), ganita_f32_tan_cr(a), "f32_tan");
+        t_e_f32cr(ganita_f32_atan(a), ganita_f32_atan2_cr(a, one32), "f32_atan");
+        t_e_f32cr(ganita_f32_atan2(a, b), ganita_f32_atan2_cr(a, b), "f32_atan2");
+        t_e_f32cr(ganita_f32_pow(a, b), ganita_f32_pow_cr(a, b), "f32_pow");
+        t_e_f32cr(ganita_f32_hypot(a, b), ganita_f32_hypot_cr(a, b), "f32_hypot");
+        t_e_f32cr(ganita_f32_exp2(a), ganita_f32_pow_cr(two32, a), "f32_exp2");
+        t_e_f32cr(ganita_f32_cbrt(a), t_e_n32(ganita_f64_cbrt(ad)), "f32_cbrt");
+        t_e_f32cr(ganita_f32_exp(u), ganita_f32_exp_cr(u), "f32_exp");
+        t_e_after("the f32 transcendentals");
+        j = j + 1;
+    }
+    return 0;
+}
+
+# A widened binary32 function against its CR twin: NaN-ness agrees, else within 1 ulp.
+fn t_e_f32cr(got, cr, what): i64 {
+    t_e_mix(got);
+    if (t_e_isnan32(cr) == 1 || t_e_isnan32(got) == 1) {
+        return t_e_ok(t_e_isnan32(cr) == t_e_isnan32(got), what);
+    }
+    return t_e_ok(t_e_ulps32(got, cr) <= 1, what);
+}
+
+# ================================================================
+# The integer functions
+# ================================================================
+
+# fibonacci(n) exactly (-1 past 92 and below 0), binomial(n, k) against Pascal's triangle (-1 past i64).
+fn t_e_fam_int(n): i64 {
+    var fa = 0;
+    var fb = 1;
+    var i = 0;
+    while (i <= 95) {
+        var want = fa;
+        if (i > 92) { want = 0 - 1; }
+        t_e_ok(ganita_fibonacci(i) == want, "fibonacci: not F(n), or not -1 past 92");
+        var nx = fa + fb;
+        fa = fb;
+        fb = nx;
+        i = i + 1;
+    }
+    t_e_ok(ganita_fibonacci(0 - 1 - t_e_below(1000)) == 0 - 1, "fibonacci: not -1 below 0");
+    t_e_after("fibonacci");
+    # one row of Pascal's triangle per call: C(nn, k) for every k, saturated at -1 once past i64
+    var nn = t_e_below(72);
+    var row = alloc(8 * (nn + 2));
+    store64(row, 1);
+    var r = 1;
+    while (r <= nn) {
+        var k = r;
+        while (k >= 1) {
+            var hi = load64(row + k * 8);
+            var lo = load64(row + (k - 1) * 8);
+            var v = 0 - 1;
+            if (hi >= 0 && lo >= 0 && hi <= 0x7FFFFFFFFFFFFFFF - lo) { v = hi + lo; }
+            if (k == r) { v = lo; }
+            store64(row + k * 8, v);
+            k = k - 1;
+        }
+        r = r + 1;
+    }
+    var k2 = 0;
+    while (k2 <= nn + 1) {
+        var w = 0;
+        if (k2 <= nn) { w = load64(row + k2 * 8); }
+        t_e_ok(ganita_binomial(nn, k2) == w, "binomial: not C(n, k)");
+        k2 = k2 + 1;
+    }
+    t_e_ok(ganita_binomial(0 - 1 - t_e_below(9), t_e_below(9)) == 0 - 1, "binomial: not -1 for n < 0");
+    t_e_ok(ganita_binomial(t_e_below(9), 0 - 1 - t_e_below(9)) == 0 - 1, "binomial: not -1 for k < 0");
+    var big = 100 + t_e_below(1 << 30);
+    t_e_ok(ganita_binomial(big, 1) == big && ganita_binomial(big, big - 1) == big, "binomial: C(n, 1) != n");
+    t_e_ok(ganita_binomial(big, 0) == 1 && ganita_binomial(big, big) == 1, "binomial: C(n, 0) != 1");
+    t_e_after("binomial");
+    t_e_mix(nn);
+    return 0;
+}
+
+# ================================================================
+# Driver
+# ================================================================
+
+# One iteration: the family for this iteration (round-robin), n = 1..8 cycled per family.
+fn t_e_one(): i64 {
+    E_FAM = E_IT % E_NFAM;
+    E_N = 1 + (E_IT / E_NFAM) % 8;
+    E_IN = 0;
+    var f = E_FAM;
+    var n = E_N;
+    if (f == 0) { t_e_fam_lu(n); }
+    if (f == 1) { t_e_fam_chol(n); }
+    if (f == 2) { t_e_fam_qr(n); }
+    if (f == 3) { t_e_fam_lsq(n); }
+    if (f == 4) { t_e_fam_ge(n); }
+    if (f == 5) { t_e_fam_eig(n); }
+    if (f == 6) { t_e_fam_svd(n); }
+    if (f == 7) { t_e_fam_carry(n); }
+    if (f == 8) { t_e_fam_fmod(n); }
+    if (f == 9) { t_e_fam_twins(n); }
+    if (f == 10) { t_e_fam_cr(n); }
+    if (f == 11) { t_e_fam_hyp(n); }
+    if (f == 12) { t_e_fam_f32(n); }
+    if (f == 13) { t_e_fam_int(n); }
+    if (f == 14) { t_e_fam_lu(n); }
+    return 0;
+}
+
+# Run every seed; exit 1 on any failure or when the checks fall below the floor.
+fn main(): i64 {
     alloc_init();
-    fuzz_main("test", 4);
-    println("fuzz: ok");
+    #ifdef CYRIUS_POISON
+    poison_trap_set(0);
+    #endif
+    var sd = 0;
+    while (sd < E_SEEDS) {
+        E_SEED = sd;
+        E_RNG = 0x243F6A8885A308D3 + sd * 0x13198A2E03707344;
+        E_IT = 0;
+        while (E_IT < E_ITERS) {
+            t_e_one();
+            alloc_reset();
+            if (E_BAD > 20) {
+                t_e_err("FUZZ FAIL too many failures; stopping\n");
+                return 1;
+            }
+            E_IT = E_IT + 1;
+        }
+        sd = sd + 1;
+    }
+    print("fuzz: ", 6);
+    fmt_int(E_CALLS);
+    print(" calls, ", 8);
+    fmt_int(E_CHECKS);
+    print(" checks, digest ", 16);
+    fmt_hex0x(E_DIG);
+    print(", ", 2);
+    fmt_int(E_BAD);
+    println(" failures");
+    if (E_BAD > 0) { return 1; }
+    if (E_CHECKS < E_MIN_CHECKS) {
+        t_e_err("FUZZ FAIL the run made fewer checks than its floor\n");
+        return 1;
+    }
     return 0;
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

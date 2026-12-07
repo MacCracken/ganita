@@ -4,27 +4,37 @@ on:
   push:
     tags: ['[0-9]*']
 
+# Read-only by default (1.3.1): the `ci` job below runs the whole gate — the
+# toolchain install, apt, and every compiled test, fuzz and repro binary — and
+# needs no write access. Only the `release` job, which creates the GitHub
+# release, is granted contents: write.
 permissions:
-  contents: write
+  contents: read
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  # Every gate in CI runs before anything is published — build, smoke, tests,
-  # fuzz, bench, lint, format, coverage floor, lib/-vs-pin, and the three
-  # distribution checks.
+  # Every gate in CI runs before anything is published — the verified toolchain
+  # install, build, smoke, tests (plain, poison and bounds-checked), the poison-
+  # mode fuzz harness, bench, lint, format, both coverage floors, lib/-vs-pin,
+  # the four distribution checks, the examples and the archived repros, the
+  # generated-file checks and `cyrius audit`.
   ci:
     name: CI Gate
     uses: ./.github/workflows/ci.yml
 
   release:
-    name: Build & Release
+    name: Publish the bundle
     needs: [ci]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # creating the release and uploading its assets
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # the release action takes the token as an input, not from git
 
       # CI already proved VERSION agrees with the manifest, the CHANGELOG, and
       # every dist header. The one thing it cannot know is the tag — that is
@@ -40,30 +50,32 @@ jobs:
             echo "::error::CHANGELOG.md has no '## [$TAG_VERSION]' entry"; exit 1; }
           echo "releasing $TAG_VERSION"
 
-      - name: Install Cyrius toolchain
-        run: |
-          # pipefail matters here: without it only `sh`'s status counts, so a
-          # failed download pipes empty input to sh, sh exits 0, and the install
-          # silently no-ops until some later step fails for the wrong reason.
-          set -eo pipefail
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          test -n "$CYRIUS_VERSION" || { echo "::error::no [package].cyrius pin found in cyrius.cyml"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
-          echo "CYRIUS_HOME=$HOME/.cyrius" >> "$GITHUB_ENV"
-          echo "CYRIUS_VERSION=$CYRIUS_VERSION" >> "$GITHUB_ENV"
-
-      - name: Build
+      # ganita's product is the bundle consumers fold, dist/ganita.cyr, and the
+      # stdlib leaves it needs, dist/ganita.deps. Through 1.3.0 the release
+      # uploaded build/* instead: the smoke binary of src/main.cyr, which runs
+      # three checks and exits 42. The `ci` job above already proved, on this
+      # commit, that dist/ regenerates from src/ byte for byte, compiles from its
+      # sidecar's leaves and from a raw include, and carries VERSION in its
+      # header, so this job needs no toolchain: it publishes those two files and
+      # their sha256.
+      - name: Release assets — the bundle, its sidecar, SHA256SUMS
         run: |
           set -euo pipefail
-          cyrius deps
-          mkdir -p build
-          cyrius build src/main.cyr "build/${{ github.event.repository.name }}"
+          for f in dist/ganita.cyr dist/ganita.deps; do
+            test -s "$f" || { echo "::error::$f is missing or empty"; exit 1; }
+          done
+          H=$(sed -n 's/^# Version: //p' dist/ganita.cyr | head -1)
+          test "$H" = "${GITHUB_REF_NAME}" || {
+            echo "::error::dist/ganita.cyr says version '$H', the tag is ${GITHUB_REF_NAME}"; exit 1; }
+          mkdir -p release-assets
+          cp dist/ganita.cyr dist/ganita.deps release-assets/
+          (cd release-assets && sha256sum ganita.cyr ganita.deps > SHA256SUMS && cat SHA256SUMS)
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: build/*
+          files: |
+            release-assets/ganita.cyr
+            release-assets/ganita.deps
+            release-assets/SHA256SUMS

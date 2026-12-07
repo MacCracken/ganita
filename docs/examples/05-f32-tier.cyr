@@ -13,6 +13,11 @@
 # instruction: f32_abs was f32_from(f64_abs(f32_to(x))) — three ops for a bit
 # clear. Requested by the ranga image-processing port, whose pixel loops are f32
 # throughout.
+#
+# Every pattern printed below is also CHECKED against the bits worked out by
+# hand (exact rational arithmetic), and main returns 1 if any check fails, so
+# the CI step that runs the examples fails on a wrong answer, not only on a
+# crash.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -28,6 +33,30 @@ include "src/math_f32.cyr"
 # One-byte scratch for hex32, allocated in main. The compiler is single pass, so
 # this must be declared before the function that reads it.
 var HEXBUF = 0;
+
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
+# Count a failed check and name it. Silent when ok is 1.
+fn expect(ok, what): i64 {
+    if (ok == 1) { return 0; }
+    FAILED = FAILED + 1;
+    syscall(1, 1, "  ^ FAIL: ", 10);
+    println(what);
+    return 0;
+}
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
+}
 
 # Print the low 32 bits of `v` as 0xXXXXXXXX. The raw pattern is the thing under
 # discussion in this file, so it is worth seeing directly.
@@ -61,31 +90,46 @@ fn main(): i64 {
 
     # --- TIER 0: arithmetic, in NATIVE single precision --------------------
     # These are real addss / subss / mulss / divss: ONE rounding, in f32, per
-    # operation. They are not widen-compute-narrow.
+    # operation.
     println("Tier 0 — native single-precision arithmetic");
     var third = f32_from(f64_div(f64_from(1), f64_from(3)));
     var seven9 = f32_from(f64_div(f64_from(7), f64_from(9)));
+    var prod = ganita_f32_mul(third, seven9);
     syscall(1, 1, "  1/3 = ", 8); show_f32(third); println("");
     syscall(1, 1, "  7/9 = ", 8); show_f32(seven9); println("");
-    syscall(1, 1, "  1/3 * 7/9 = ", 14); show_f32(ganita_f32_mul(third, seven9)); println("");
+    syscall(1, 1, "  1/3 * 7/9 = ", 14); show_f32(prod); println("");
+    expect(third == 0x3EAAAAAB, "1/3 is 0x3EAAAAAB");
+    expect(seven9 == 0x3F471C72, "7/9 is 0x3F471C72");
+    expect(prod == 0x3E84BDA2, "1/3 * 7/9 is 0x3E84BDA2, the product rounded once to single");
 
-    # ⭐ THE TEST THAT DISCRIMINATES. For a SINGLE +, -, * or /, widen-compute-
-    # narrow is correctly rounded — f64's 53 bits exceed 2*24+2, so double
-    # rounding cannot bite, and a one-op helper would be indistinguishable. It
-    # stops being true the moment you CHAIN: an f64 accumulator keeps precision
-    # f32 does not have. 2^24 + 1 is not representable in single, so the
-    # correctly-rounded f32 answer is 2^24 (ties-to-even) — while the widened
-    # form would give 2^24 + 1.
+    # ⭐ ONE ROUNDING PER CALL. For a SINGLE +, -, * or / on non-NaN operands,
+    # computing in f64 and narrowing gives the same bits as computing in single:
+    # f64's 53 bits exceed 2*24 + 2, so the double rounding cannot bite. No one
+    # call can tell native arithmetic from widen-compute-narrow; native is how the
+    # work is done, not a different answer. What a caller DOES see is that every
+    # call rounds to single. 2^24 + 1 is not a single, so it rounds to 2^24
+    # (ties-to-even), and adding 1 twice leaves 2^24 — while an f64 accumulator,
+    # narrowed once at the end, carries 2^24 + 2.
     println("");
-    println("  2^24 + 1 in single precision (the native-vs-widened discriminator):");
+    println("  2^24 + 1 + 1, rounding to single at every step or only at the end:");
     var big = f32_from(f64_from(16777216));
     var one = f32_from(f64_from(1));
-    syscall(1, 1, "    ganita_f32_add(2^24, 1) = ", 30);
-    fmt_float(f32_to(ganita_f32_add(big, one)), 1);
-    println("   (16777216 — ties-to-even, NOT 16777217)");
-    syscall(1, 1, "    widened f64 would give    ", 30);
-    fmt_float(f64_add(f32_to(big), f32_to(one)), 1);
-    println("   (16777217 — the precision f32 does not have)");
+    var step1 = ganita_f32_add(big, one);
+    var step2 = ganita_f32_add(step1, one);
+    var widened = f32_from(f64_add(f32_to(big), f32_to(one)));
+    var acc = f32_from(f64_add(f64_add(f32_to(big), f32_to(one)), f32_to(one)));
+    syscall(1, 1, "    ganita_f32_add(2^24, 1)          = ", 39);
+    fmt_float(f32_to(step1), 1); println("   (16777216, ties-to-even)");
+    syscall(1, 1, "    the same in f64, then narrowed   = ", 39);
+    fmt_float(f32_to(widened), 1); println("   (16777216 too: one op cannot differ)");
+    syscall(1, 1, "    ganita_f32_add(that, 1)          = ", 39);
+    fmt_float(f32_to(step2), 1); println("   (16777216 again)");
+    syscall(1, 1, "    an f64 accumulator, narrowed     = ", 39);
+    fmt_float(f32_to(acc), 1); println("   (16777218, the precision f32 does not have)");
+    expect(step1 == 0x4B800000, "add(2^24, 1) is 2^24");
+    expect(widened == 0x4B800000, "the widened-then-narrowed add is 2^24 too");
+    expect(step2 == 0x4B800000, "add(add(2^24, 1), 1) is 2^24");
+    expect(acc == 0x4B800001, "the f64 accumulator narrows to 2^24 + 2");
 
     # --- the sign-magnitude trap -------------------------------------------
     # ⚠ IEEE-754 IS SIGN-MAGNITUDE, NOT TWO'S COMPLEMENT. Raw patterns order
@@ -96,11 +140,13 @@ fn main(): i64 {
     # This is precisely the trap, because pixel data is non-negative: a naive
     # unsigned compare passes every plausible test and is wrong the first time a
     # consumer subtracts. ganita_f32_min/max/clamp apply the standard monotone
-    # transform (_f32_key) so one signed compare is correct across the range.
+    # transform (written inline since 1.3.1) so one signed compare is correct
+    # across the range.
     println("");
     println("Sign-magnitude: why min/max are not a bare unsigned compare");
     var n1 = f32_from(f64_from(0 - 1));
     var n2 = f32_from(f64_from(0 - 2));
+    var two = f32_from(f64_from(2));
     syscall(1, 1, "  -1.0 pattern ", 15); hex32(n1);
     syscall(1, 1, "   -2.0 pattern ", 16); hex32(n2); println("");
     syscall(1, 1, "  raw unsigned: -2.0 > -1.0?  ", 30);
@@ -110,50 +156,83 @@ fn main(): i64 {
     show_f32(ganita_f32_min(n1, n2));
     println("   (-2, correct)");
     syscall(1, 1, "  ganita_f32_max(-1, 2)    = ", 29);
-    show_f32(ganita_f32_max(n1, f32_from(f64_from(2))));
+    show_f32(ganita_f32_max(n1, two));
     println("   (2, correct — a negative must not compare high)");
+    expect(n2 > n1, "the raw patterns order -2.0 above -1.0 (the trap itself)");
+    expect(ganita_f32_min(n1, n2) == 0xC0000000, "min(-1, -2) is -2.0");
+    expect(ganita_f32_max(n1, two) == 0x40000000, "max(-1, 2) is 2.0");
 
     # --- shape ops are pure bit work ----------------------------------------
     println("");
     println("Tier 1 — shape (abs/neg/sign are bit operations, no widening)");
-    syscall(1, 1, "  abs(-2.5)   = ", 16); show_f32(ganita_f32_abs(f32_from(f64_div(f64_from(0 - 5), f64_from(2))))); println("");
-    syscall(1, 1, "  neg(2.5)    = ", 16); show_f32(ganita_f32_neg(f32_from(f64_div(f64_from(5), f64_from(2))))); println("");
+    var m25 = f32_from(f64_div(f64_from(0 - 5), f64_from(2)));
+    var p25 = f32_from(f64_div(f64_from(5), f64_from(2)));
+    syscall(1, 1, "  abs(-2.5)   = ", 16); show_f32(ganita_f32_abs(m25)); println("");
+    syscall(1, 1, "  neg(2.5)    = ", 16); show_f32(ganita_f32_neg(p25)); println("");
     # sign returns an f32 PATTERN (-1.0f / 0.0f / +1.0f), not the integer -1/0/1
     # — it lives in the f32 tier, so it speaks the tier's representation.
-    syscall(1, 1, "  sign(-2.5)  = ", 16); show_f32(ganita_f32_sign(f32_from(f64_div(f64_from(0 - 5), f64_from(2)))));
+    syscall(1, 1, "  sign(-2.5)  = ", 16); show_f32(ganita_f32_sign(m25));
     println("   (-1.0f as a pattern, not the integer -1)");
+    expect(ganita_f32_abs(m25) == 0x40200000, "abs(-2.5) is 2.5");
+    expect(ganita_f32_neg(p25) == 0xC0200000, "neg(2.5) is -2.5");
+    expect(ganita_f32_sign(m25) == 0xBF800000, "sign(-2.5) is the pattern of -1.0");
 
     # round is half-to-EVEN, unlike C's roundf, which is half-away-from-zero.
     # A porting hazard worth seeing rather than reading about.
     println("");
     println("  round is half-to-EVEN, NOT half-away-from-zero like C's roundf:");
-    syscall(1, 1, "    round(0.5) = ", 19); fmt_float(f32_to(ganita_f32_round(f32_from(f64_div(f64_from(1), f64_from(2))))), 1);
+    var r05 = ganita_f32_round(f32_from(f64_div(f64_from(1), f64_from(2))));
+    var r15 = ganita_f32_round(f32_from(f64_div(f64_from(3), f64_from(2))));
+    var r25 = ganita_f32_round(p25);
+    syscall(1, 1, "    round(0.5) = ", 17); fmt_float(f32_to(r05), 1);
     println("   (0, not 1)");
-    syscall(1, 1, "    round(1.5) = ", 19); fmt_float(f32_to(ganita_f32_round(f32_from(f64_div(f64_from(3), f64_from(2))))), 1);
+    syscall(1, 1, "    round(1.5) = ", 17); fmt_float(f32_to(r15), 1);
     println("   (2)");
-    syscall(1, 1, "    round(2.5) = ", 19); fmt_float(f32_to(ganita_f32_round(f32_from(f64_div(f64_from(5), f64_from(2))))), 1);
+    syscall(1, 1, "    round(2.5) = ", 17); fmt_float(f32_to(r25), 1);
     println("   (2, not 3 — this is the one that surprises)");
+    expect(r05 == 0, "round(0.5) is +0.0");
+    expect(r15 == 0x40000000, "round(1.5) is 2.0");
+    expect(r25 == 0x40000000, "round(2.5) is 2.0");
 
     # --- sqrt is correctly rounded, not approximated -------------------------
     println("");
-    syscall(1, 1, "sqrt(2) = ", 10); show_f32(ganita_f32_sqrt(f32_from(f64_from(2))));
+    var s2 = ganita_f32_sqrt(two);
+    syscall(1, 1, "sqrt(2) = ", 10); show_f32(s2);
     println("   (0x3FB504F3 — the correctly-rounded single, not an approximation)");
+    expect(s2 == 0x3FB504F3, "sqrt(2) is 0x3FB504F3");
 
     # --- lerp rounds in single, three times ----------------------------------
-    # Through 1.1.x this computed a + (b - a) * t as one f64 expression rounded
-    # once at the end. It now rounds three times, in single, exactly as the same
-    # expression does in Rust or C — so results can differ from 1.1.x by 1 ULP,
-    # and the new ones are the single-precision answers.
+    # lerp(a, b, t) is a + (b - a) * t with each of the three operations rounded
+    # to single: what that expression gives in C compiled without FP
+    # contraction. Through 1.1.x it was computed in f64 and narrowed once at the
+    # end. The two differ on roughly 1 input in 6 (a, b and t uniform in [0, 1)),
+    # usually by an ulp or two, and by far more under cancellation, where b - a
+    # rounds away what the sum needed: lerp(1e8, 1, 1) is +0, because 1 - 1e8
+    # rounds to -1e8 in single, where 1.1.x gave 1.0. So lerp(a, b, 1) is not
+    # guaranteed to be b.
     println("");
-    var a = f32_from(f64_from(1));
-    var b = f32_from(f64_from(2));
-    var t = f32_from(f64_div(f64_from(1), f64_from(7)));
-    var direct = ganita_f32_lerp(a, b, t);
-    var composed = ganita_f32_add(a, ganita_f32_mul(ganita_f32_sub(b, a), t));
-    syscall(1, 1, "lerp(1, 2, 1/7)          = ", 27); show_f32(direct); println("");
-    syscall(1, 1, "add(a, mul(sub(b,a), t)) = ", 27); show_f32(composed); println("");
-    syscall(1, 1, "bit-identical: ", 15); fmt_int(direct == composed);
-    println("   (1 — lerp rounds where the composed form rounds, not once at the end)");
+    var a = f32_from(f64_div(f64_from(0 - 1), f64_from(3)));
+    var t = third;
+    var direct = ganita_f32_lerp(a, one, t);
+    var composed = ganita_f32_add(a, ganita_f32_mul(ganita_f32_sub(one, a), t));
+    var fa = f32_to(a);
+    var old = f32_from(f64_add(fa, f64_mul(f64_sub(f32_to(one), fa), f32_to(t))));
+    syscall(1, 1, "lerp(-1/3, 1, 1/3)          = ", 30); show_f32(direct); println("");
+    syscall(1, 1, "add(a, mul(sub(b, a), t))   = ", 30); show_f32(composed); println("");
+    syscall(1, 1, "in f64, narrowed (1.1.x)    = ", 30); show_f32(old);
+    println("   (2 ulp away)");
+    expect(direct == 0x3DE38E3C, "lerp(-1/3, 1, 1/3) is 0x3DE38E3C, three roundings in single");
+    expect(direct == composed, "lerp rounds where the composed form rounds");
+    expect(old == 0x3DE38E3A, "the 1.1.x form gives 0x3DE38E3A");
+
+    var e8 = f32_from(f64_from(100000000));
+    var at1 = ganita_f32_lerp(e8, one, one);
+    var old1 = f32_from(f64_add(f32_to(e8), f64_mul(f64_sub(f32_to(one), f32_to(e8)), f32_to(one))));
+    syscall(1, 1, "lerp(1e8, 1, 1)             = ", 30); show_f32(at1);
+    println("   (+0: 1 - 1e8 rounds to -1e8)");
+    syscall(1, 1, "in f64, narrowed (1.1.x)    = ", 30); show_f32(old1); println("");
+    expect(at1 == 0, "lerp(1e8, 1, 1) is +0");
+    expect(old1 == 0x3F800000, "the 1.1.x form gives 1.0");
 
     # --- results stay clean 32-bit patterns -----------------------------------
     # The contract that propagates: every return has its high 32 bits clear. A
@@ -163,8 +242,10 @@ fn main(): i64 {
     syscall(1, 1, "high 32 bits of a result are clear: ", 36);
     fmt_int((dirty >> 32) == 0);
     println("   (1 = the representation contract holds)");
+    expect((dirty >> 32) == 0, "add's result has its high 32 bits clear");
+    expect((ganita_f32_neg(p25) >> 32) == 0, "neg's result has its high 32 bits clear");
 
-    return 0;
+    return verdict();
 }
 
 var r = main();

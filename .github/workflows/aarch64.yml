@@ -1,0 +1,70 @@
+name: aarch64 (qemu)
+
+# The test suites cross-built for aarch64 and run under qemu-user (1.3.1).
+#
+# ci.yml gates x86_64 only, and some of ganita's behaviour is target-dependent:
+# f64_atan (behind asin, acos and atan2) is x87 on x86_64 and the stdlib
+# polyfill on aarch64, and a fresh NaN's sign bit differs between the two. The
+# CHANGELOG's "green on aarch64" claims were a manual qemu run until this
+# workflow. It is NOT a merge or release gate: it runs weekly and on demand
+# (Actions → "aarch64 (qemu)" → Run workflow), and release.yml does not wait
+# for it. (At 1.3.1 a local qemu-aarch64 run of the built suites took about
+# 5 s for tests/ganita.tcyr and under 1 s for tests/crmath.tcyr.)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'   # Mondays, 05:23 UTC
+
+# Read-only: the job builds and runs tests, nothing more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  aarch64:
+    name: Test suites on aarch64 (qemu-user)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      WARN_RE: '(^|[[:space:]])warning:'   # see ci.yml: a glued first diagnostic must still match
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # nothing here pushes; keep the token out of .git/config
+
+      # The pin in cyrius.cyml is the version; see the script's header.
+      - name: Install Cyrius toolchain (signature- and checksum-verified)
+        run: bash scripts/install-cyrius.sh
+
+      - name: Resolve dependencies
+        run: cyrius deps
+
+      # `cyrius test --aarch64` on an x86_64 host runs each test binary through
+      # /usr/bin/qemu-aarch64 exactly, which Ubuntu's qemu-user package installs.
+      - name: Install qemu-user
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          test -x /usr/bin/qemu-aarch64 || { echo "::error::no /usr/bin/qemu-aarch64 after installing qemu-user"; exit 1; }
+
+      # Every suite `cyrius test` runs on x86_64 ([build].test and tests/*.tcyr),
+      # cross-built with the pinned toolchain's aarch64 backend. --timeout 0
+      # lifts the 300 s per-test deadline in case a slow runner's emulation
+      # exceeds it; the job's timeout-minutes bounds the run instead.
+      - name: Test suites under qemu-aarch64
+        run: |
+          set -euo pipefail
+          if ! out=$(cyrius test --aarch64 --timeout 0 2>&1); then
+            printf '%s\n' "$out"; echo "::error::tests failed on aarch64"; exit 1; fi
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            echo "::error::aarch64 test build emitted compiler warnings"; exit 1
+          fi

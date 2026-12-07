@@ -68,6 +68,7 @@ fn crb_call64(fid, x, y): i64 {
     if (fid == 11) { var r11 = ganita_f64_tan_cr(x); return r11; }
     if (fid == 12) { var r12 = ganita_f64_hypot_cr(x, y); return r12; }
     if (fid == 13) { var r13 = ganita_f64_asin_cr(x); return r13; }
+    if (fid == 14) { var r14 = ganita_f64_atan_cr(x); return r14; }
     if (fid == 40) { var r40 = ganita_f64_tanh_cr(x); return r40; }
     if (fid == 41) { var r41 = ganita_f64_log1p_cr(x); return r41; }
     var r42 = ganita_f64_log2_cr(x);
@@ -92,6 +93,7 @@ fn crb_call32(fid, x, y): i64 {
     if (fid == 111) { return ganita_f32_tan_cr(x); }
     if (fid == 112) { return ganita_f32_hypot_cr(x, y); }
     if (fid == 113) { return ganita_f32_asin_cr(x); }
+    if (fid == 114) { return ganita_f32_atan_cr(x); }
     if (fid == 140) { return ganita_f32_tanh_cr(x); }
     if (fid == 141) { return ganita_f32_log1p_cr(x); }
     return ganita_f32_log2_cr(x);
@@ -163,6 +165,7 @@ crb_row(10, "ganita_f64_sincos_cr, x in [-10, 10)", "ganita_f32_sincos_cr", -10.
 crb_row(11, "ganita_f64_tan_cr, x in [-10, 10)", "ganita_f32_tan_cr", -10.0, 10.0, 0.0, 1.0);
 crb_row(9, "ganita_f64_acos_cr, x in [-1, 1)", "ganita_f32_acos_cr", -1.0, 1.0, 0.0, 1.0);
 crb_row(13, "ganita_f64_asin_cr, x in [-1, 1)", "ganita_f32_asin_cr", -1.0, 1.0, 0.0, 1.0);
+crb_row(14, "ganita_f64_atan_cr, x in [-10, 10)", "ganita_f32_atan_cr", -10.0, 10.0, 0.0, 1.0);
 crb_row(8, "ganita_f64_atan2_cr, y, x in [-10, 10)", "ganita_f32_atan2_cr", -10.0, 10.0, -10.0, 10.0);
 crb_row(12, "ganita_f64_hypot_cr, x, y in [-10, 10)", "ganita_f32_hypot_cr", -10.0, 10.0, -10.0, 10.0);
 crb_row(5, "ganita_f64_pow_cr, x in [0.01, 100), y in [-10, 10)", "ganita_f32_pow_cr", 0.01, 100.0, -10.0, 10.0);

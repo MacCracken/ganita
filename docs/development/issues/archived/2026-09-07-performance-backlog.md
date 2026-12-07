@@ -1,5 +1,13 @@
 # Performance backlog, and the `GANITA_MAT_MAX_ELEMS` raise
 
+> **Note (1.3.1, 2026-12-07).** Item 1 named two loops, the multiply's and eigen_sym's
+> rotations. 1.2.4 rewrote the multiply's and confined the pointer form to it on purpose, so the
+> 1.2.4 status below records item 1 as done with the multiply alone, and the rotation loops
+> stayed on `get`/`set`. 1.3.1 hoisted them, with the other factor and solve loops (lu and its
+> solve, cholesky and its solve, gaussian_elim, qr and least_squares) and the whole-matrix
+> walks, bit for bit ([ADR 0008](../../../adr/0008-hot-loops-walk-pointers.md)): eigen_sym 2.5×
+> at n = 20 and 2.9–3.5× at n = 40, lu 4.6–5.0× at 40×40. The decisions below are unchanged.
+>
 > ✅ **RESOLVED in ganita 1.2.6** (2026-09-16). The three items 1.2.4 left open are
 > closed, and the two it expected to need a public API change needed none: no
 > public signature changed.

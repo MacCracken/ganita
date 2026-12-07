@@ -6,10 +6,10 @@
 # (~240 ns per start/stop pair on x86_64 Linux). See lib/bench.cyr header for
 # the full overhead-vs-batching guidance.
 #
-# Carries its own includes so the f32 tier is in scope (auto-prepend is skipped
-# once a file has includes), mirroring tests/ganita.tcyr's list. Order follows
+# Carries its own includes so the f32 tier is in scope (cyrius build still prepends
+# [deps].stdlib; a --no-deps build proves the list), mirroring tests/ganita.tcyr's list. Order follows
 # [lib].modules: the compiler is single-pass, linalg calls into matrix, and the
-# f32 pow/atan2/hypot/cbrt forward to math_advanced's ganita_f64_* fns.
+# f32 pow/atan2 (and the transcendental twins) forward to math_advanced's ganita_f64_* fns.
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
@@ -121,6 +121,25 @@ fn bench_eigen(n, reps, handle): i64 {
     return 0;
 }
 
+# Time `reps` calls of one whole-matrix walk on a symmetric n x n matrix: kind 0 mat_copy,
+# 1 mat_transpose, 2 mat_submatrix (the full window), 3 mat_is_symmetric (tol 0, true).
+fn bench_carrier(kind, n, reps, handle): i64 {
+    var a = bench_sym_matrix(n);
+    if (a == 0) { return 0 - 1; }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < reps) {
+        if (kind == 0) { ganita_mat_copy(a); }
+        if (kind == 1) { ganita_mat_transpose(a); }
+        if (kind == 2) { ganita_mat_submatrix(a, 0, 0, n, n); }
+        if (kind == 3) { ganita_mat_is_symmetric(a, 0); }
+        i = i + 1;
+    }
+    bench_batch_stop(handle, reps);
+    bench_report(handle);
+    return 0;
+}
+
 # Time `reps` multiplications of two n x n matrices.
 fn bench_matmul(n, reps, handle): i64 {
     var a = bench_sym_matrix(n);
@@ -195,6 +214,39 @@ fn bench_inv(n, reps, handle): i64 {
     return 0;
 }
 
+# Time `reps` determinants of an n x n matrix: det (allocates 16 + 8n(n+1) bytes a call) with
+# use_into = 0, det_into on one held scratch with use_into = 1 (1.3.1).
+fn bench_det(n, use_into, reps, handle): i64 {
+    var a = bench_sym_matrix(n);
+    var scr = alloc(ganita_mat_inv_scratch_bytes(n));
+    if (a == 0 || scr == 0) { return 0 - 1; }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < reps) {
+        if (use_into == 1) { ganita_mat_det_into(a, scr); } else { ganita_mat_det(a); }
+        i = i + 1;
+    }
+    bench_batch_stop(handle, reps);
+    bench_report(handle);
+    return 0;
+}
+
+# Time `reps` values-only SVDs of an n x n matrix (ganita_mat_singular_values, 1.3.1).
+fn bench_singular_values(n, reps, handle): i64 {
+    var a = bench_sym_matrix(n);
+    var s = alloc(n * 8);
+    if (a == 0 || s == 0) { return 0 - 1; }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < reps) {
+        ganita_mat_singular_values(a, s);
+        i = i + 1;
+    }
+    bench_batch_stop(handle, reps);
+    bench_report(handle);
+    return 0;
+}
+
 # Time `reps` inv_into calls of an n x n matrix into one held result and scratch (1.3.0).
 fn bench_inv_into(n, reps, handle): i64 {
     var a = bench_sym_matrix(n);
@@ -253,6 +305,74 @@ fn bench_solve(kind, n, reps, handle): i64 {
     return 0;
 }
 
+# Build a rows x cols matrix from the same deterministic LCG as bench_sym_matrix (its own
+# seed), with no symmetry.
+fn bench_rect_matrix(rows, cols): i64 {
+    BSEED = 54321;
+    var m = ganita_mat_new(rows, cols);
+    if (m == 0) { return 0; }
+    var i = 0;
+    while (i < rows * cols) {
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        store64(m + 16 + i * 8, f64_div(f64_from(BSEED % 2000 - 1000), f64_from(97)));
+        i = i + 1;
+    }
+    return m;
+}
+
+# Time `reps` factorisations into held out-params (1.3.1): kind 0 lu of an n x n matrix,
+# 1 cholesky of A^T·A + n·I (SPD), 2 qr of a rows x n matrix, 3 gaussian_elim of an
+# n x (n+1) [A | b] restored from a held copy before each call (the restore, n(n+1) words,
+# is timed with it), 4 least_squares of a rows x n design. Kinds 0, 1 and 3 take rows = n.
+fn bench_factor(kind, rows, n, reps, handle): i64 {
+    var a = bench_sym_matrix(n);
+    var w = ganita_mat_new(rows, rows);
+    var r = ganita_mat_new(rows, n);
+    var b = alloc(rows * 8);
+    var x = alloc(rows * 8);
+    if (a == 0 || w == 0 || r == 0 || b == 0 || x == 0) { return 0 - 1; }
+    if (kind == 1) {
+        a = ganita_mat_mul(ganita_mat_transpose(a), a);
+        var k = 0;
+        while (k < n) {
+            ganita_mat_set(a, k, k, f64_add(ganita_mat_get(a, k, k), f64_from(n)));
+            k = k + 1;
+        }
+    }
+    if (kind == 2 || kind == 4) { a = bench_rect_matrix(rows, n); }
+    var held = a;
+    if (kind == 3) {
+        held = bench_rect_matrix(n, n + 1);
+        a = ganita_mat_copy(held);
+    }
+    var k2 = 0;
+    while (k2 < rows) {
+        store64(b + k2 * 8, f64_from(k2 % 7 - 3));
+        k2 = k2 + 1;
+    }
+    var words_end = 16 + n * (n + 1) * 8;
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < reps) {
+        if (kind == 0) { ganita_mat_lu(a, w, x); }
+        if (kind == 1) { ganita_mat_cholesky(a, w); }
+        if (kind == 2) { ganita_mat_qr(a, w, r); }
+        if (kind == 3) {
+            var e = 16;
+            while (e < words_end) {
+                store64(a + e, load64(held + e));
+                e = e + 8;
+            }
+            ganita_mat_gaussian_elim(a);
+        }
+        if (kind == 4) { ganita_mat_least_squares(a, b, x); }
+        i = i + 1;
+    }
+    bench_batch_stop(handle, reps);
+    bench_report(handle);
+    return 0;
+}
+
 # Time fmod over 1,024 pairs, x in [-200, 200) and y in [4, 64): pravash's periodic-sampler
 # ranges, where it measured its stand-in (the same algorithm) at 20 ns. kind 0 f64, 1 f32.
 fn bench_fmod(kind, handle): i64 {
@@ -279,6 +399,61 @@ fn bench_fmod(kind, handle): i64 {
         var j = (i & 1023) * 8;
         if (kind == 0) { ganita_f64_fmod(load64(xs + j), load64(ys + j)); }
         if (kind == 1) { ganita_f32_fmod(load64(xs + j), load64(ys + j)); }
+        i = i + 1;
+    }
+    bench_batch_stop(handle, 1000000);
+    bench_report(handle);
+    return 0;
+}
+
+# Time 1,000,000 calls of one f64 function over 1,024 arguments (1.3.1). fid: 1 fmod, 2 asinh,
+# 3 cosh, 4 hypot, 5 pow. kind picks the arguments: 0 fmod(DBL_MAX, 2^-1074), its widest gap
+# (2097 binades); 1 fmod of random finite bit patterns; 2 x = e^u, u uniform in [lo, hi) (log-
+# uniform), and y likewise; 3 x uniform in [lo, hi); 4 pow's x in [0.1, 10), y in [-5, 5).
+fn bench_spread(fid, kind, lo, hi, handle): i64 {
+    var xs = alloc(1024 * 8);
+    var ys = alloc(1024 * 8);
+    BSEED = 4242;
+    var k = 0;
+    while (k < 1024) {
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        var u = f64_div(f64_from(BSEED), f64_from(2147483648));
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        var v = f64_div(f64_from(BSEED), f64_from(2147483648));
+        var x = 0x7FEFFFFFFFFFFFFF;
+        var y = 1;
+        if (kind == 1) {
+            # Integer draws only: a builtin's result is never an operand of * here (it would be a
+            # float multiply). Clearing bit 52 keeps the exponent below 0x7FF.
+            var r1 = BSEED;
+            BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+            var r2 = BSEED;
+            BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+            x = (((r1 << 33) ^ (r2 << 11) ^ BSEED) & 0x7FEFFFFFFFFFFFFF) | ((k & 1) << 63);
+            y = ((r2 << 33) ^ (BSEED << 13) ^ r1) & 0x7FEFFFFFFFFFFFFF;
+        }
+        if (kind == 2) {
+            x = f64_exp(f64_add(lo, f64_mul(f64_sub(hi, lo), u)));
+            y = f64_exp(f64_add(lo, f64_mul(f64_sub(hi, lo), v)));
+        }
+        if (kind == 3) { x = f64_add(lo, f64_mul(f64_sub(hi, lo), u)); }
+        if (kind == 4) {
+            x = f64_add(0x3FB999999999999A, f64_mul(0x4023333333333333, u));
+            y = f64_sub(f64_mul(f64_from(10), v), f64_from(5));
+        }
+        store64(xs + k * 8, x);
+        store64(ys + k * 8, y);
+        k = k + 1;
+    }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < 1000000) {
+        var j = (i & 1023) * 8;
+        if (fid == 1) { ganita_f64_fmod(load64(xs + j), load64(ys + j)); }
+        if (fid == 2) { ganita_f64_asinh(load64(xs + j)); }
+        if (fid == 3) { ganita_f64_cosh(load64(xs + j)); }
+        if (fid == 4) { ganita_f64_hypot(load64(xs + j), load64(ys + j)); }
+        if (fid == 5) { ganita_f64_pow(load64(xs + j), load64(ys + j)); }
         i = i + 1;
     }
     bench_batch_stop(handle, 1000000);
@@ -385,7 +560,7 @@ fn bench_hyp(fid, x, handle): i64 {
         if (fid == 4) { ganita_f64_asinh(x); }
         if (fid == 5) { ganita_f64_acosh(x); }
         if (fid == 6) { ganita_f64_asin(x); }
-        if (fid == 7) { ganita_f64_tanh_fast(x); }
+        if (fid == 7) { var tf = ganita_f64_tanh_fast(x); }
         i = i + 1;
     }
     bench_batch_stop(handle, 1000000);
@@ -433,10 +608,162 @@ fn bench_tan(mode, handle): i64 {
     return 0;
 }
 
+# The 1.3.0 (cbrt: 1.2.6) forms of the f32 functions 1.3.1 rewrote, kept here ONLY as baselines.
+# hypot narrowed ganita_f64_hypot; cbrt narrowed the correctly rounded ganita_f64_cbrt.
+fn bench_f32_hypot_130(x, y): i64 { return f32_from(ganita_f64_hypot(f32_to(x), f32_to(y))); }
+# The 1.2.6 cube root, for finite non-zero x (the only inputs the bench gives it).
+fn bench_f32_cbrt_126(x): i64 { return f32_from(ganita_f64_cbrt(f32_to(x))); }
+# trunc made three calls for a negative.
+fn bench_f32_trunc_130(x): i64 {
+    if (x & 0x80000000 != 0) { return ganita_f32_neg(ganita_f32_floor(ganita_f32_abs(x))); }
+    return ganita_f32_floor(x);
+}
+# The private monotone key min/max/clamp called through 1.3.0.
+fn bench_f32_key_130(b): i64 {
+    var lo = b & 0xFFFFFFFF;
+    if (lo & 0x80000000 != 0) { return (~lo) & 0xFFFFFFFF; }
+    return lo | 0x80000000;
+}
+# The private NaN test they called.
+fn bench_f32_is_nan_130(x): i64 {
+    var lo = x & 0xFFFFFFFF;
+    if ((lo & 0x7F800000) != 0x7F800000) { return 0; }
+    if ((lo & 0x007FFFFF) == 0) { return 0; }
+    return 1;
+}
+# min through the helpers.
+fn bench_f32_min_130(a, b): i64 {
+    if (bench_f32_is_nan_130(a) == 1) { return b & 0xFFFFFFFF; }
+    if (bench_f32_is_nan_130(b) == 1) { return a & 0xFFFFFFFF; }
+    if (bench_f32_key_130(a) <= bench_f32_key_130(b)) { return a & 0xFFFFFFFF; }
+    return b & 0xFFFFFFFF;
+}
+# max through the helpers.
+fn bench_f32_max_130(a, b): i64 {
+    if (bench_f32_is_nan_130(a) == 1) { return b & 0xFFFFFFFF; }
+    if (bench_f32_is_nan_130(b) == 1) { return a & 0xFFFFFFFF; }
+    if (bench_f32_key_130(a) >= bench_f32_key_130(b)) { return a & 0xFFFFFFFF; }
+    return b & 0xFFFFFFFF;
+}
+# clamp as the composition of the two.
+fn bench_f32_clamp_130(x, lo, hi): i64 {
+    if (bench_f32_is_nan_130(x) == 1) { return x & 0xFFFFFFFF; }
+    return bench_f32_min_130(bench_f32_max_130(x, lo), hi);
+}
+
+# Where bench_f32 drops hypot_cr's result (#must_use).
+var BF32_SINK = 0;
+
+# Time one of the 1.3.1 f32 rows or its baseline over 4096 inputs, 256 rounds. kind: 0 hypot, 1 its
+# 1.3.0 form, 2 hypot_cr (legs in [-10, 10)); 3 cbrt, 4 its 1.2.6 form (mixed sign, |x| in [2^-27, 2^29));
+# 5 trunc, 6 its 1.3.0 form (negative, |x| below 2^16); 7 clamp to [0, 1], 8 its 1.3.0 form, 9 min,
+# 10 min's 1.3.0 form (pixel-like data in [-0.5, 1.5)).
+fn bench_f32(kind, handle): i64 {
+    var xs = alloc(4096 * 8);
+    var ys = alloc(4096 * 8);
+    if (xs == 0 || ys == 0) { return 0 - 1; }
+    BSEED = 4242;
+    var i = 0;
+    while (i < 4096) {
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        var u = BSEED;
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        var v = BSEED;
+        var x = f32_from(f64_sub(f64_div(f64_from(u % 2000000), f64_from(100000)), f64_from(10)));
+        var y = f32_from(f64_sub(f64_div(f64_from(v % 2000000), f64_from(100000)), f64_from(10)));
+        if ((kind == 3) || (kind == 4)) { x = ((u & 1) << 31) | ((100 + (v % 56)) << 23) | (u & 0x7FFFFF); }
+        if ((kind == 5) || (kind == 6)) { x = f32_from(f64_neg(f64_div(f64_from(u % 6553600), f64_from(100)))); }
+        if (kind >= 7) {
+            x = f32_from(f64_sub(f64_div(f64_from(u % 2000000), f64_from(1000000)), F64_HALF));
+            y = f32_from(f64_sub(f64_div(f64_from(v % 2000000), f64_from(1000000)), F64_HALF));
+        }
+        store64(xs + i * 8, x);
+        store64(ys + i * 8, y);
+        i = i + 1;
+    }
+    var one = 0x3F800000;
+    bench_batch_start(handle);
+    var round = 0;
+    while (round < 256) {
+        i = 0;
+        if (kind == 0) {
+            while (i < 4096) {
+                ganita_f32_hypot(load64(xs + i * 8), load64(ys + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 1) {
+            while (i < 4096) {
+                bench_f32_hypot_130(load64(xs + i * 8), load64(ys + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 2) {
+            while (i < 4096) {
+                BF32_SINK = BF32_SINK ^ ganita_f32_hypot_cr(load64(xs + i * 8), load64(ys + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 3) {
+            while (i < 4096) {
+                ganita_f32_cbrt(load64(xs + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 4) {
+            while (i < 4096) {
+                bench_f32_cbrt_126(load64(xs + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 5) {
+            while (i < 4096) {
+                ganita_f32_trunc(load64(xs + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 6) {
+            while (i < 4096) {
+                bench_f32_trunc_130(load64(xs + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 7) {
+            while (i < 4096) {
+                ganita_f32_clamp(load64(xs + i * 8), 0, one);
+                i = i + 1;
+            }
+        }
+        if (kind == 8) {
+            while (i < 4096) {
+                bench_f32_clamp_130(load64(xs + i * 8), 0, one);
+                i = i + 1;
+            }
+        }
+        if (kind == 9) {
+            while (i < 4096) {
+                ganita_f32_min(load64(xs + i * 8), load64(ys + i * 8));
+                i = i + 1;
+            }
+        }
+        if (kind == 10) {
+            while (i < 4096) {
+                bench_f32_min_130(load64(xs + i * 8), load64(ys + i * 8));
+                i = i + 1;
+            }
+        }
+        round = round + 1;
+    }
+    bench_batch_stop(handle, 256 * 4096);
+    bench_report(handle);
+    return 0;
+}
+
 # Bench entry point — harness floor, f32 native vs widened for mul and lerp,
 # least-squares scaling, the Jacobi eigensolver, matmul and rank, the 1.2.6
 # inverse and cube root, then the 1.2.11 binomial, atan2, hyperbolic family and
-# tangent.
+# tangent, the 1.2.12 SVD, the 1.3.0 solvers and fmod, and the 1.3.1 f32 hypot,
+# cbrt, trunc, clamp and min against the forms they replaced.
 fn main(): i64 {
     alloc_init();
     var b = bench_new("noop");
@@ -555,7 +882,7 @@ fn main(): i64 {
     # tests first. These two rows time that toll on finite non-zero pairs, where the two
     # bodies return identical bits (checked over 1,000,000 random pairs on x86_64 and
     # aarch64). Measured 57 ns against 53 ns on this host: a toll of 4 ns, about 7%.
-    # Written as _f64_is_nan_pat / _f64_is_inf calls the same tests cost 12 ns, three
+    # Written as _gn_is_nan_pat / _gn_is_inf calls the same tests cost 12 ns, three
     # times as much (a scratch harness timing the three bodies side by side), which is
     # why ganita_f64_atan2 does them inline on the magnitude bits.
     bench_atan2(0, bench_new("f64_atan2 (C99 table)"));
@@ -615,8 +942,9 @@ fn main(): i64 {
     bench_svd(10, 1, 200, bench_new("mat_svd 10x10, row 3 zero (1.2.11: -1)"));
     # --- 1.3.0: the solvers take no scratch; inv_into; fmod ---
     # lu_solve and cholesky_solve keep y in out_x (bit-identical; the alloc they made per
-    # call is gone), and inv_into is mat_inv into held memory. fmod is exact integer work,
-    # one shift-subtract per binade of exponent gap.
+    # call is gone), and inv_into is mat_inv into held memory. fmod is exact integer work: from
+    # 1.3.1 ten binades of exponent gap per integer remainder, then one shift-subtract per binade
+    # for the last ten (the rows below the next banner time the wide gaps).
     bench_solve(0, 40, 2000, bench_new("lu_solve n=40 (held factors)"));
     bench_solve(1, 40, 2000, bench_new("lu_solve n=40 in place (out_x == b)"));
     bench_solve(2, 40, 2000, bench_new("cholesky_solve n=40 (held factor)"));
@@ -624,6 +952,85 @@ fn main(): i64 {
     bench_inv(3, 100000, bench_new("mat_inv 3x3 (allocates)"));
     bench_fmod(0, bench_new("f64_fmod (x in [-200,200), y in [4,64))"));
     bench_fmod(1, bench_new("f32_fmod (same ranges)"));
+    # --- 1.3.1: whole-matrix walks by pointer (bit-identical) ---
+    # copy and neg no longer zero-fill a matrix they overwrite; copy, transpose, submatrix,
+    # max_norm and is_symmetric walk pointers against an end taken once from the header
+    # instead of calling get/set per element. Measured against 1.3.0 at 100x100, best of
+    # 10 interleaved runs on one core: copy 2.9x, transpose 5.7x, submatrix 6.5x,
+    # is_symmetric 3.4x (max_norm 4.1x, neg 2.5x, mat_new 1.7x, add 1.4x).
+    bench_carrier(0, 100, 100, bench_new("mat_copy 100x100"));
+    bench_carrier(1, 100, 100, bench_new("mat_transpose 100x100"));
+    bench_carrier(2, 100, 100, bench_new("mat_submatrix 100x100 (full window)"));
+    bench_carrier(3, 100, 100, bench_new("mat_is_symmetric 100x100"));
+    # --- 1.3.1: det_into on held scratch; the values-only SVD ---
+    # det_into is det's code after its one allocation (same bits); singular_values is the
+    # values-only path rank and condition already took, now public.
+    bench_det(3, 0, 100000, bench_new("mat_det 3x3 (allocates)"));
+    bench_det(3, 1, 100000, bench_new("mat_det_into 3x3 (held scratch)"));
+    bench_singular_values(20, 20, bench_new("mat_singular_values 20x20"));
+    # --- 1.3.1: the factor and solve loops walk row pointers (bit-identical) ---
+    # lu (and through it det, inv, inv_into), lu_solve, cholesky, cholesky_solve,
+    # gaussian_elim, qr, least_squares and eigen_sym hoist a row base once per row instead of
+    # calling get/set per element; the eigen_sym rows above, the lu_solve / cholesky_solve rows
+    # and inv_into / det 3x3 measure the same change. Against the get/set form, best of 5
+    # interleaved runs on one core, two runs: lu 3x3 1.7-1.9x, 40x40 4.6-5.0x; det(_into)
+    # 3x3 1.6-1.7x, 40x40 4.5-5.0x; inv_into 3x3 1.6-1.7x, 40x40 3.0-3.4x; inv 60x60 3.4x;
+    # cholesky 40x40 3.2-3.4x; gaussian_elim 40x41 5.0-5.2x; qr 40x40 3.4x; least_squares
+    # 1000x3 1.8-1.9x, 400x40 3.3-3.5x; lu_solve n=40 1.9-2.0x and cholesky_solve 2.0-2.2x; eigen_sym
+    # n=20 2.5x, n=40 2.9-3.5x, n=80 2.9-3.0x. Rows of untouched code read 0.97x to 1.06x.
+    bench_factor(0, 3, 3, 100000, bench_new("mat_lu 3x3 (held out)"));
+    bench_factor(0, 40, 40, 100, bench_new("mat_lu 40x40 (held out)"));
+    bench_det(40, 1, 100, bench_new("mat_det_into 40x40 (held scratch)"));
+    bench_inv_into(40, 50, bench_new("mat_inv_into 40x40 (held out + scratch)"));
+    bench_factor(1, 40, 40, 300, bench_new("mat_cholesky 40x40 (held out)"));
+    bench_factor(3, 40, 40, 30, bench_new("mat_gaussian_elim 40x41 (restored each call)"));
+    bench_factor(2, 40, 40, 30, bench_new("mat_qr 40x40 (held Q and R)"));
+    bench_factor(4, 400, 40, 5, bench_new("least_squares m=400 n=40"));
+
+    # --- 1.3.1: speedups, bit-identical to 1.3.0 except where the asinh row says ---
+    # fmod takes ten binades of exponent gap per exact integer remainder where 1.3.0 stepped one
+    # per binade, so its widest gap costs ~43x a gap-0 call, not ~290x. Thread CPU time against
+    # the 1.3.0 body on x86_64 (Zen 3), interleaved, best of 25, as in the cost note above
+    # ganita_f64_fmod: fmod(DBL_MAX, 2^-1074) 4.4 us -> 0.67 us with the core's other SMT thread
+    # idle, 9.1 us -> 0.79 us with it busy; random finite bit patterns 0.77 us -> 0.13 us (busy:
+    # 1.56 us -> 0.15 us); gap 11 2.1x and gap 20 1.5x faster. Gaps up to 10 run the 1.3.0 loop
+    # after one more compare, up to 8% slower (pravash's ranges 18 -> 20 ns).
+    bench_spread(1, 0, 0, 0, bench_new("f64_fmod(DBL_MAX, 2^-1074) (2097-binade gap)"));
+    bench_spread(1, 1, 0, 0, bench_new("f64_fmod (random finite bit patterns)"));
+    # asinh above 2^26 is one ln(2|x|) where 1.3.0 took ln|x| + ln 2 with ln 2 recomputed (two
+    # f64_ln calls, and 1/1e8 divided out per call): 1.33-1.35x (99 -> 74 ns). That arm's bits
+    # moved too, to about 0.5 ulp (the accuracy fix). cosh from 22 up is e^|x|/2 straight from
+    # the one exp, bit-identical: 1.17-1.20x on [22, 500), 1.32x on [500, 709) (95 -> 71 ns), where
+    # 1.3.0 also took 1/e^|x| or a second exp only for the sum to round it away.
+    bench_spread(2, 2, 0x40326BB1BBB55516, 0x4085963447F87FB5, bench_new("f64_asinh, x = e^[ln 1e8, ln 1e300)"));
+    bench_spread(3, 3, 0x407F400000000000, 0x4086280000000000, bench_new("f64_cosh, x in [500, 709)"));
+    # hypot and pow classify their arguments on the magnitude bits inline, as atan2 has since
+    # 1.2.11, where 1.3.0 made helper calls: hypot 1.49x (68 -> 46 ns), pow 1.17-1.19x (342 ->
+    # 292 ns), the same bits on these arguments (1.3.1 moves only NaN bits, pow's near-1 band and
+    # hypot's spurious +inf just below DBL_MAX).
+    bench_spread(4, 2, 0xC02BB9D3BEB8C86B, 0x402BB9D3BEB8C86B, bench_new("f64_hypot, legs in [2^-20, 2^20)"));
+    bench_spread(5, 4, 0, 0, bench_new("f64_pow, x in [0.1, 10), y in [-5, 5)"));
+
+    # --- 1.3.1: the f32 tier rounds hypot and cbrt itself, and orders inline ---
+    # hypot squares binary32 legs exactly, takes one sqrt and settles a binary32 midpoint exactly, where
+    # 1.3.0 narrowed ganita_f64_hypot (two divisions, and it misrounded near midpoints): correctly
+    # rounded now, the same bits as hypot_cr. cbrt decides its own estimate's binary32 rounding where 1.2.6
+    # narrowed ganita_f64_cbrt (exact 165-bit comparisons): the same bits on all 2^32 patterns. trunc is
+    # one f64_trunc; clamp and min test NaN and build the key inline instead of calling helpers (the same
+    # bits, signalling NaNs aside). These rows on this host, pinned, three runs, ns/call (1.3.1 vs
+    # baseline, the inputs as labelled): hypot 14-16 vs 40 (hypot_cr 200-208), cbrt 59-61 vs 131-136,
+    # trunc 3.2-3.7 vs 14.0-14.3 (negative inputs), clamp to [0, 1] 10.1-10.4 vs 43-48, min 8.1-9.2 vs 20.0-20.7.
+    bench_f32(0, bench_new("f32_hypot (exact binary32 method)"));
+    bench_f32(1, bench_new("f32_hypot 1.3.0 form (narrowed f64_hypot)"));
+    bench_f32(2, bench_new("f32_hypot_cr (same legs)"));
+    bench_f32(3, bench_new("f32_cbrt (own binary32 rounding)"));
+    bench_f32(4, bench_new("f32_cbrt 1.2.6 form (narrowed f64_cbrt)"));
+    bench_f32(5, bench_new("f32_trunc (negative inputs)"));
+    bench_f32(6, bench_new("f32_trunc 1.3.0 form (neg floor abs)"));
+    bench_f32(7, bench_new("f32_clamp to [0, 1] (pixel data)"));
+    bench_f32(8, bench_new("f32_clamp 1.3.0 form (helper calls)"));
+    bench_f32(9, bench_new("f32_min (pixel data)"));
+    bench_f32(10, bench_new("f32_min 1.3.0 form (helper calls)"));
     return 0;
 }
 

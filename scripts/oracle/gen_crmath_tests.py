@@ -12,18 +12,29 @@ exponent range, or 24 with binary32's, subnormalized), computed here, never type
   arguments next to fl(k·π/2) where sin and cos take their accurate path;
 - the 48 rows of the filing's repro (docs/development/issues/repros/2026-11-09-correctly-rounded-exp-sin-cos-hypot.cyr),
   whose expected bits are checked against MPFR here;
+- last, DISPATCH: arguments at which the fast path's rounding test fails (found by seeded searches, 1.3.1), so the
+  public name takes its accurate path; the tests assert that each one does, and that its result is MPFR's. They reach
+  every fallback site of each public function, and where a site rounds between two candidates, each candidate is
+  wrong at one of them, so no shortcut past the accurate path passes;
 - binary32: every midpoint argument of scripts/oracle/f32_midpoints.tsv (all 2^32 inputs of the one-argument
   functions), jantu 2.0.1's powf midpoints, the atan2f tiny-quotient case atan2f(3·2^-149, 2) = 0x00000001 (sharira's,
-  in the filing), and exact binary32 ties of hypotf.
+  in the filing), exact binary32 ties of hypotf, and the binary32 arguments whose RN64(tanh x) comes nearest a
+  binary32 midpoint (the binary32 tanh is ganita_f64_tanh_fast narrowed, 1.3.1).
 Every binary64 row also runs the accurate path alone (`_gcr_cr_<f>_acc`; hypot: impetus's slow path on the scaled
 operands) and the fast path wherever its test passes; every function is also called by name with typed arguments
-(the typed calling convention) beside the untyped bit-pattern rows. Stdlib only, besides libmpfr.
+(the typed calling convention) beside the untyped bit-pattern rows. ganita_f64_tanh_fast, which is not correctly
+rounded, gets rows of its own: its bits from its documented formula evaluated here in binary64 (the exp from MPFR),
+each checked to be within the error bound its doc comment states (read from src/crmath_api.cyr) of tanh computed in
+80-digit decimal; a wrong bound in the doc stops the generator. hypot's NaN pairs are pinned bit for bit (1.3.1: the
+targets differ there). `--check` compares all but the header's MPFR version, so it runs on any machine with MPFR 4.x
+(CI's included). Stdlib only, besides libmpfr.
 """
 import importlib.util
 import math
 import random
 import re
 import sys
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -54,18 +65,19 @@ F64 = [
     (11, "tan", 1, "_gcr_cr_tan_acc", "_gcr_cr_tan_fast"),
     (9, "acos", 1, "_gcr_cr_acos_acc", "_gcr_cr_acos_fast"),
     (13, "asin", 1, "_gcr_cr_asin_acc", "_gcr_cr_asin_fast"),
+    (14, "atan", 1, "_gcr_cr_atan2_acc", "_gcr_cr_atan2_fast"),
     (8, "atan2", 2, "_gcr_cr_atan2_acc", "_gcr_cr_atan2_fast"),
     (12, "hypot", 2, "crt_hypot_slow", None),
     (5, "pow", 2, "_gcr_cr_pow_acc", "_gcr_cr_pow_fast"),
     (40, "tanh", 1, "_gcr_cr_tanh_acc", "_gcr_cr_tanh_fast"),
 ]
 REF64 = {"exp": M.exp, "expm1": M.expm1, "ln": M.log, "log1p": M.log1p, "log2": M.log2, "log10": M.log10,
-         "sin": M.sin, "cos": M.cos, "tan": M.tan, "acos": M.acos, "asin": M.asin, "atan2": M.atan2,
+         "sin": M.sin, "cos": M.cos, "tan": M.tan, "acos": M.acos, "asin": M.asin, "atan": M.atan, "atan2": M.atan2,
          "hypot": M.hypot,
          "pow": M.pow, "tanh": M.tanh}
 REF32 = {"exp": M.expf, "expm1": M.expm1f, "ln": M.logf, "log1p": M.log1pf, "log2": M.log2f, "log10": M.log10f,
-         "sin": M.sinf, "cos": M.cosf, "tan": M.tanf, "acos": M.acosf, "asin": M.asinf, "atan2": M.atan2f,
-         "hypot": M.hypotf,
+         "sin": M.sinf, "cos": M.cosf, "tan": M.tanf, "acos": M.acosf, "asin": M.asinf, "atan": M.atanf,
+         "atan2": M.atan2f, "hypot": M.hypotf,
          "pow": M.powf, "tanh": M.tanhf}
 
 SPECIALS = [0.0, -0.0, INF, -INF, NAN, fb(1), -fb(1), fb(0x000FFFFFFFFFFFFF), fb(0x0010000000000000),
@@ -90,6 +102,42 @@ HARD = {
             ("0x1.470574d68e0afp+1", "0x1.02e0706205c0ep+1"), ("0x1.f80b060553772p-1", "0x1.99cp+13"),
             ("0x1.524ebae943097p+1", "0x1.ep-2")],
 }
+# Arguments at which the fast path's rounding test fails, so the public name returns the accurate path's result. Found
+# by seeded searches (the 1.3.1 audit repair): uniform arguments over [-700, 700] for exp, [-1, 1] for expm1, acos and
+# asin, |x - 1| < 2^-9 for ln, log2 and log10, |x| < 2^-8 for log1p, [-10, 10] for sin, cos, sincos, tan, atan, atan2
+# and hypot, [-20, 20] for tanh, x in [0.5, 2) with y in [-10, 10) for pow; then, for the public functions' other
+# fallback sites, exp beyond -708, expm1 below 2^-6, ln and log10 at subnormals, sin and cos from 2^20 (Payne-Hanek),
+# atan2 at subnormals and pow at a negative x. Chosen so that every fallback site is reached and, where the site
+# rounds between two candidates inline (u and v, one ulp apart), one row's result is u and another's v: returning
+# either candidate, or the failed fast value, in place of the accurate path fails a row (checked by mutating each
+# site of src/crmath.cyr and asin's in src/crmath_api.cyr). crt_rows64 asserts that each row fails the test (hypot:
+# that impetus's phase 1 leaves it to the slow path), and its result is MPFR's.
+DISPATCH = {
+    "exp": [0xC0705860D9AED362, 0xC05FF94124F01458, 0x4059B6BA4C833F80, 0xC08632617B0130AB],
+    "expm1": [0xBFD76917731CD220, 0xBFE0D7CE207472F8, 0xBF784214FC853100, 0xBF814C3F73D98B00],
+    "ln": [0x3FEFFB95B7976D1D, 0x3FEFEBC2042F6F9C, 0x3FEFFBC87EDDBDC0, 0x00043E5DA48CE884],
+    "log1p": [0xBF4D190C3FBA8800, 0xBF51EAA5492C8A64, 0xBF51CE9F52EAE68C],
+    "log2": [0x3FEFF9FF787BF229, 0x3FEFFB491598FA29, 0x3FEFFB4969BAF3F4],
+    "log10": [0x3FEFF83AB22AD8A5, 0x3FEFF9CACCC3DD76, 0x3FEFF97723FCB25C, 0x0003A46A1E4ECFB7],
+    "sin": [0x400CDBE90F9F9728, 0x3FDA1A3CD42D17A0, 0xC02139DAD0E306D3, 0x7A56A0A40590E9D2, 0xF011903F0A890F37],
+    "cos": [0xC021CC5A0FB9D83C, 0xC0056EBD8AD16C32, 0x4023822CB702E32A, 0xCB956E3854650C11, 0x55602990922E9B05],
+    "sincos": [0x4023D6C139F5650A, 0x3FBFBEA82F072A80, 0xBFDDB051DB679820],
+    "tan": [0xC01B6977AE986C82, 0x401A10C6231F84D0, 0x4020145832BAB9B8],
+    "acos": [0x3FCCF714A4D41B58, 0x3FB892BE75DC1030, 0xBFD5C5E9A6BBFB80],
+    "asin": [0xBFC43C1BECBFED28, 0x3FEB6D6A04FCA614, 0xBFCD78815B3E0B68],
+    "atan": [0x40231E50BAE2BC5A, 0xBFF403DA3B101970, 0x3FF81138CD42E7C0],
+    "atan2": [(0xC00C2B337EC82C12, 0x4012D82E3714796A), (0xC0083E90BD769CAC, 0x40065915B9BA0118),
+              (0xBFD0302F4F5521C0, 0x402131632B26CB20), (0x800C97CFA2567EA5, 0x000EA8573EB06B05)],
+    "hypot": [(0xC005465EF7DE2F94, 0x3FC3FFD662B3FF00), (0x4017051CC7153B84, 0xBFF6EDF04641C110),
+              (0x4020ED3B722ECCEC, 0x401204D2F2EBBE78)],
+    "pow": [(0x3FF0B47BB3D1BC0B, 0xC00B0E06BD68E740), (0x3FE002CF4274F148, 0xC021CF3203936037),
+            (0x3FF183F50151196E, 0x401B76692BA3FE90), (0xBFFBE7E98BF23BEC, 0x401C000000000000)],
+    "tanh": [0xBFF0BF4C48F32280, 0xBFE4F8E4BF157D20, 0x3FB85FB2AFAE7000],
+}
+# The binary32 arguments whose RN64(tanh x) comes nearest a binary32 midpoint: the nearest in each sixteenth of
+# [2^-27, 10) by an exhaustive scan (1.3.1), 5, 9, 13, 14, 18 and 25 binary64 ulps (none is nearer than 5): where
+# ganita_f32_tanh_cr, ganita_f64_tanh_fast narrowed, would misround first.
+TANH32_NEAR = [0x3AC37DE2, 0x3EEE0566, 0x3CD41B91, 0x40ACB4D0, 0x3D7C3055, 0x3FF8BC7E]
 PI = math.pi
 
 
@@ -178,7 +226,15 @@ def args64(name, rng):
         return sp + [hx(h) for h in HARD["asin"]] + [ulps(hx(h), d) for h in HARD["asin"][:3] for d in (-1, 1)] + \
             [rng.uniform(-1.0, 1.0) for _ in range(20)] + [1.0 - 2.0 ** -rng.uniform(1, 53) for _ in range(6)] + \
             [ulps(1.0, -1), ulps(-1.0, -1), e26, ulps(e26, -1), -e26, ulps(-e26, -1), 0.7071067811865476,
-             0.7071067811865475, -0.7071067811865476, 0.5, ulps(0.5, -1), 1.0000000000000002]
+             0.7071067811865475, -0.7071067811865476, 0.5, ulps(0.5, -1), 1.0000000000000002] + \
+            [s * v for v in (1.5 * e26, 1.75 * e26, ulps(2 * e26, -1), 2 * e26) for s in (1.0, -1.0)]
+    if name == "atan":
+        hard = [hx(h) for h in HARD["atan2"]]
+        return sp + hard + [-h for h in hard] + [ulps(h, d) for h in hard for d in (-1, 1)] + \
+            [rng.uniform(-10.0, 10.0) for _ in range(16)] + [sg(rng) * bu(rng, -1074, 1023) for _ in range(16)] + \
+            [s * v for v in (2.0 ** -26, 1.5 * 2.0 ** -26, 2.0 ** -25, ulps(2.0 ** -59, -1), 2.0 ** -59, 2.0 ** 59,
+                             ulps(2.0 ** 60, -1), 2.0 ** 60, ulps(1.0, -1), ulps(1.0, 1), 2.0 ** 53, 1e300)
+             for s in (1.0, -1.0)]
     if name == "tanh":
         one = 19.061547465398494
         return sp + [one, ulps(one, 1), -one, 2.0 ** -7, -(2.0 ** -7), 0.5493061443340549, 20.0, 50.0] + \
@@ -238,8 +294,11 @@ SPECIALS32 = [0.0, -0.0, INF, -INF, NAN, fb32(1), -fb32(1), fb32(0x00800000), fb
 def args32(name, rng):
     sp = list(SPECIALS32)
     lo, hi = {"exp": (-104, 89), "expm1": (-20, 89), "tanh": (-12, 12), "sin": (-20, 20), "cos": (-20, 20),
-              "sincos": (-20, 20), "tan": (-20, 20), "acos": (-1, 1), "asin": (-1, 1)}.get(name, (0, 1000))
+              "sincos": (-20, 20), "tan": (-20, 20), "acos": (-1, 1), "asin": (-1, 1),
+              "atan": (-20, 20)}.get(name, (0, 1000))
     xs = sp + [f32(rng.uniform(lo, hi)) for _ in range(12)]
+    if name == "tanh":
+        xs += [s * fb32(b) for b in TANH32_NEAR for s in (1.0, -1.0)] + [9.0, f32(9.010913), 10.0, -10.0]
     if name in ("ln", "log2", "log10", "log1p"):
         xs += [bu32(rng, -149, 127) for _ in range(12)] + [f32(10.0 ** k) for k in range(0, 11)] + \
             [2.0 ** k for k in (-149, -126, 127)]
@@ -346,20 +405,30 @@ def generate():
             for f, x, y, w in rep:
                 if f == name:
                     words += [x, w]
+            for xb in DISPATCH[name]:
+                x = fb(xb)
+                if name == "sincos":
+                    words += [xb, bits(M.sin(x)), bits(M.cos(x))]
+                else:
+                    words += [xb, bits(REF64[name](x))]
         else:
             for x, y in args64_2(name, rng):
                 words += [bits(x), bits(y), bits(REF64[name](x, y))]
             for f, x, y, w in rep:
                 if f == name:
                     words += [x, y, w]
+            for xb, yb in DISPATCH[name]:
+                words += [xb, yb, bits(REF64[name](fb(xb), fb(yb)))]
         stride = 3 if (ar == 2 or name == "sincos") else 2
         n = len(words) // stride
+        nd = len(DISPATCH[name])
         counts[name] = n
         tname = f"CRT_F64_{name.upper()}"
         lay = "x, sin, cos" if name == "sincos" else "x, y, want" if ar == 2 else "x, want"
-        tables.append(f"# {name}: {n} rows of ({lay}), the filing's repro rows last.")
+        tables.append(f"# {name}: {n} rows of ({lay}), then the filing's repro rows, and last {nd} rows at which the "
+                      "fast path's test fails.")
         tables.append(table(tname, words))
-        calls.append(f"crt_rows64({fid}, &{tname}, {n});")
+        calls.append(f"crt_rows64({fid}, &{tname}, {n}, {nd});")
     for fid, name, ar, acc, fast in F64:
         rng = random.Random(rng_seed[name] + 500)
         words = []
@@ -391,6 +460,11 @@ def generate():
         tables.append(f"# {name}, binary32: {n} rows of ({lay}), the midpoint arguments last.")
         tables.append(table(tname, words))
         calls.append(f"crt_rows32({fid + 100}, &{tname}, {n});")
+    trows = tanh_fast_rows()
+    tables.append(f"# ganita_f64_tanh_fast: {len(trows)} rows of (x, its bits), the formula's (see tanh_fast_rows).")
+    tables.append(table("CRT_TANH_FAST", [w for r in trows for w in r]))
+    calls.append(f"crt_tanh_fast(&CRT_TANH_FAST, {len(trows)});")
+    counts["tanh_fast"] = len(trows)
     srows = side_rows(mids)
     words = [w for r in srows for w in r]
     tables.append(f"# The binary32 tie-breaks: {len(srows)} rows of (id, a, b, y, side), MPFR's sign of f(a, b) − y "
@@ -399,6 +473,76 @@ def generate():
     calls.append(f"crt_sides(&CRT_SIDES, {len(srows)});")
     counts["tie-breaks"] = len(srows)
     return tables, calls, counts
+
+
+# Cephes' tanh rational (Moshier, Cephes Math Library 2.x, tanh.c), as published: P0, P1, P2, Q0, Q1, Q2.
+CEPHES_TANH = (-9.64399179425052238628e-1, -9.92877231001918586564e1, -1.61468768441708447952e3,
+               1.12811678491632931402e2, 2.23548839060100448583e3, 4.84406305325125486048e3)
+# ganita_f64_tanh_fast's worst arguments in each band, against MPFR (the 1.3.1 audit, F040): 1.3448 ulp on
+# [0.625, 2), 0.9142 and 0.8942 below 0.625, 0.5618 and 0.5615 above 2, and the 1.3.0 doc's own worst.
+TANH_FAST_WORST = [0x3FE4000000193037, 0x3FE4000000847DA7, 0x3FE16DCF3DF40FFD, 0x3FE193E9FAACB636,
+                   0x3FE15AD0137DAE91, 0x40009592C61714A6, 0x40009759D571CA45, 0x4000A15360018D21]
+
+
+def tanh_fast(x):
+    """ganita_f64_tanh_fast by its doc comment's formula, in binary64 (Python's float operations round once each, to
+    nearest even, as f64_add, f64_mul and f64_div do), e^(2|x|) from MPFR: the rational below 0.625,
+    1 - 2/(e^(2|x|) + 1) to 20, 1 above; odd; a NaN is itself."""
+    if x != x:
+        return x
+    a = abs(x)
+    if a > 20.0:
+        r = 1.0
+    elif a < 0.625:
+        p0, p1, p2, q0, q1, q2 = CEPHES_TANH
+        z = a * a
+        p = (p0 * z + p1) * z + p2
+        q = ((z + q0) * z + q1) * z + q2
+        r = a + a * ((z * p) / q)
+    else:
+        r = 1.0 - 2.0 / (M.exp(a + a) + 1.0)
+    return -r if math.copysign(1.0, x) < 0 else r
+
+
+def tanh_fast_bounds():
+    """The three error bounds (ulps below 0.625, on [0.625, 2), above) in ganita_f64_tanh_fast's doc comment."""
+    text = " ".join(ln.lstrip("#").strip() for ln in (ROOT / "src/crmath_api.cyr").read_text().split("\n")
+                    if ln.startswith("#"))
+    m = re.search(r"at most ([0-9.]+) ulp below 0\.625, ([0-9.]+) ulp on \[0\.625, 2\) and ([0-9.]+) ulp above", text)
+    assert m, "src/crmath_api.cyr: ganita_f64_tanh_fast's ACCURACY sentence not found"
+    return tuple(float(v) for v in m.groups())
+
+
+def tanh_ulps(x, y):
+    """|y - tanh x| in ulps of tanh x, x >= 2^-30, with tanh x = (e^2x - 1)/(e^2x + 1) in 80-digit decimal."""
+    with localcontext() as c:
+        c.prec = 80
+        e = (2 * Decimal(abs(x))).exp()
+        t = (e - 1) / (e + 1)
+        ulp = Decimal(2) ** (math.frexp(float(t))[1] - 53)
+        return float(abs(Decimal(abs(y)) - t) / ulp)
+
+
+def tanh_fast_rows():
+    """(x, ganita_f64_tanh_fast(x)) rows, x ≥ +0 (the tests run -x as well): each band's worst arguments
+    (TANH_FAST_WORST), both sides of the 0.625 cut and of 2, the exp form up to 20 (5 to 18.5 give 1 - k ulp, not 1)
+    and the saturation past it, the specials. Each row's error is checked here against the doc comment's bound for
+    its band: a bound the code exceeds stops this."""
+    xs = [fb(w) for w in TANH_FAST_WORST] + [0.5, ulps(0.625, -1), 0.625, fb(0x3FE55D66EA514FED), 1.5,
+                                            ulps(2.0, -1), 2.0, 3.5, 5.0, 10.0, 15.0, 17.0, 18.5, 19.0,
+                                            19.061547465398494, 20.0, ulps(20.0, 1), 25.0, 2.0 ** -30, 0.75, 2.5]
+    xs += [0.0, fb(1), INF, NAN]                 # crt_tanh_fast runs -x too
+    bound = tanh_fast_bounds()
+    rows = []
+    for x in xs:
+        y = tanh_fast(x)
+        a = abs(x)
+        if 2.0 ** -30 <= a < INF:
+            b = bound[0] if a < 0.625 else bound[1] if a < 2.0 else bound[2]
+            e = tanh_ulps(x, y)
+            assert e <= b, f"tanh_fast({x!r} = 0x{bits(x):016x}) is {e:.4f} ulp off; its doc comment says {b}"
+        rows.append((bits(x), bits(y)))
+    return rows
 
 
 def f32_mid(b):
@@ -417,7 +561,7 @@ def side_rows(mids):
     functions (their side functions at x and y = RN64(f(x))), jantu's powf pairs (on magnitudes), and the atan2f,
     powf and hypotf rows of the binary32 tables whose binary64 result is a midpoint. side is MPFR's sign of f − y."""
     ids = {"ln": (3, "log"), "log1p": (41, "log1p"), "sin": (6, "sin"), "cos": (7, "cos"), "acos": (9, "acos"),
-           "asin": (13, "asin"), "log10": (4, "log10"), "tan": (11, "tan")}
+           "asin": (13, "asin"), "atan": (14, "atan"), "log10": (4, "log10"), "tan": (11, "tan")}
     rows = []
     for f, (fid, mname) in ids.items():
         for xb, yb, _ in mids.get(f, []):
@@ -452,13 +596,18 @@ HEAD = r"""# crmath.tcyr — ganita's correctly rounded tier (src/crmath_api.cyr
 # runs a binary32 table, whose last rows are every binary32 midpoint argument of scripts/oracle/f32_midpoints.tsv
 # (all 2^32 inputs of the one-argument functions) and jantu's powf midpoints. crt_typed calls every function again
 # with typed f64 / f32 arguments. The binary64 tables end with the 48 rows of the filing's repro
-# (docs/development/issues/repros/2026-11-09-correctly-rounded-exp-sin-cos-hypot.cyr). Its own includes: the
-# stdlib leaves and the three crmath files, nothing else of ganita's.
+# (docs/development/issues/repros/2026-11-09-correctly-rounded-exp-sin-cos-hypot.cyr), then rows at which the fast
+# path's rounding test fails, each asserted to take the accurate path through the public name. crt_tanh_fast pins
+# ganita_f64_tanh_fast's own bits (its formula's, evaluated by the generator, each within the error bound its doc
+# comment states); crt_hypot_nans pins hypot's NaN pairs bit for bit, where the targets differ. Its own includes, so
+# it builds with `cyrius build --no-deps` too: the stdlib leaves it calls (io for print) and the three crmath files,
+# nothing else of ganita's.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
 include "lib/fmt.cyr"
+include "lib/io.cyr"
 include "lib/vec.cyr"
 include "lib/assert.cyr"
 include "src/crmath_data.cyr"
@@ -521,6 +670,7 @@ fn crt_name(fid): i64 {
     if (b == 11) { return "tan"; }
     if (b == 12) { return "hypot"; }
     if (b == 13) { return "asin"; }
+    if (b == 14) { return "atan"; }
     if (b == 40) { return "tanh"; }
     if (b == 41) { return "log1p"; }
     return "log2";
@@ -583,6 +733,7 @@ fn crt_call64(fid, x, y): (i64, i64) {
     if (fid == 11) { var r11 = ganita_f64_tan_cr(x); return (r11, 0); }
     if (fid == 12) { var r12 = ganita_f64_hypot_cr(x, y); return (r12, 0); }
     if (fid == 13) { var r13 = ganita_f64_asin_cr(x); return (r13, 0); }
+    if (fid == 14) { var r14 = ganita_f64_atan_cr(x); return (r14, 0); }
     if (fid == 40) { var r40 = ganita_f64_tanh_cr(x); return (r40, 0); }
     if (fid == 41) { var r41 = ganita_f64_log1p_cr(x); return (r41, 0); }
     var r42 = ganita_f64_log2_cr(x);
@@ -607,6 +758,11 @@ fn crt_acc64(fid, x, y): (i64, i64) {
     if (fid == 11) { var a11 = _gcr_cr_tan_acc(x); return (a11, 0); }
     if (fid == 12) { var a12 = crt_hypot_slow(x, y); return (a12, 0); }
     if (fid == 13) { var a13 = _gcr_cr_asin_acc(x); return (a13, 0); }
+    if (fid == 14) {
+        var one = 0x3FF0000000000000;
+        var a14 = _gcr_cr_atan2_acc(x, one);
+        return (a14, 0);
+    }
     if (fid == 40) { var a40 = _gcr_cr_tanh_acc(x); return (a40, 0); }
     if (fid == 41) { var a41 = _gcr_cr_log1p_acc(x); return (a41, 0); }
     var a42 = _gcr_cr_log2_acc(x);
@@ -671,6 +827,11 @@ fn crt_fast64(fid, x, y): (i64, i64, i64) {
         var f13, o13 = _gcr_cr_asin_fast(x);
         return (o13, f13, 0);
     }
+    if (fid == 14) {
+        var one = 0x3FF0000000000000;
+        var f14, o14 = _gcr_cr_atan2_fast(x, one);
+        return (o14, f14, 0);
+    }
     if (fid == 40) {
         var f40, o40 = _gcr_cr_tanh_fast(x);
         return (o40, f40, 0);
@@ -684,8 +845,9 @@ fn crt_fast64(fid, x, y): (i64, i64, i64) {
 }
 
 # Runs the n rows of binary64 function fid's table tab ((x, want), or (x, y, want) for pow, atan2 and hypot, or
-# (x, sin, cos)): the public function, its accurate path alone, and its fast path where its rounding test passes.
-fn crt_rows64(fid, tab, n): i64 {
+# (x, sin, cos)): the public function, its accurate path alone, and its fast path where its rounding test passes. Its
+# last nd rows must fail the fast path's test, so the public function's result there is its accurate path's.
+fn crt_rows64(fid, tab, n, nd): i64 {
     var two = 0;
     if (fid == 5 || fid == 8 || fid == 12) { two = 1; }
     var stride = 16;
@@ -709,6 +871,7 @@ fn crt_rows64(fid, tab, n): i64 {
         crt_check(crt_same64(a, w), name, x, a, w);
         var ok, f, f2 = crt_fast64(fid, x, y);
         if (ok == 1) { crt_check(crt_same64(f, w), name, x, f, w); }
+        if (i >= n - nd) { crt_check(ok == 0, name, x, ok, 0); }
         if (fid == 10) {
             crt_check(crt_same64(g2, w2), name, x, g2, w2);
             crt_check(crt_same64(a2, w2), name, x, a2, w2);
@@ -738,12 +901,14 @@ fn crt_call32(fid, x, y): (i64, i64) {
     if (fid == 111) { return (ganita_f32_tan_cr(x), 0); }
     if (fid == 112) { return (ganita_f32_hypot_cr(x, y), 0); }
     if (fid == 113) { return (ganita_f32_asin_cr(x), 0); }
+    if (fid == 114) { return (ganita_f32_atan_cr(x), 0); }
     if (fid == 140) { return (ganita_f32_tanh_cr(x), 0); }
     if (fid == 141) { return (ganita_f32_log1p_cr(x), 0); }
     return (ganita_f32_log2_cr(x), 0);
 }
 
-# Runs the n rows of binary32 function fid's table tab (binary32 bit patterns, as crt_rows64's layout).
+# Runs the n rows of binary32 function fid's table tab (binary32 bit patterns, as crt_rows64's layout). tanh's rows
+# run through ganita_f32_tanh_fast too, which is correctly rounded at every binary32 argument as well.
 fn crt_rows32(fid, tab, n): i64 {
     var two = 0;
     if (fid == 105 || fid == 108 || fid == 112) { two = 1; }
@@ -762,6 +927,10 @@ fn crt_rows32(fid, tab, n): i64 {
         }
         var g, g2 = crt_call32(fid, x, y);
         crt_check(crt_same32(g, w), name, x, g, w);
+        if (fid == 140) {
+            var tf = ganita_f32_tanh_fast(x);
+            crt_check(crt_same32(tf, w), "tanh_fast, binary32", x, tf, w);
+        }
         if (fid == 110) {
             var w2 = load64(at + 16);
             crt_check(crt_same32(g2, w2), name, x, g2, w2);
@@ -780,6 +949,10 @@ fn crt_side(fid, a, b, y): i64 {
     if (fid == 7) { return _gcr_sc_side(a & 0x7FFFFFFFFFFFFFFF, 1, y); }
     if (fid == 9) { return _gcr_acos_side(a, y); }
     if (fid == 13) { return _gcr_asin_side(a, y); }
+    if (fid == 14) {
+        var one = 0x3FF0000000000000;
+        return _gcr_atan2_side(a, one, y);
+    }
     if (fid == 4) { return _gcr_log10_side(a, y); }
     if (fid == 11) { return _gcr_tan_side(a, y); }
     if (fid == 5) { return _gcr_pow_side(a, b, y); }
@@ -799,10 +972,55 @@ fn crt_sides(tab, n): i64 {
     }
     return 0;
 }
+
+# Runs the n rows (x, bits) of ganita_f64_tanh_fast's table tab: its bits exactly, and -x gives -bits (odd).
+fn crt_tanh_fast(tab, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var x = load64(tab + 16 * i);
+        var w = load64(tab + 16 * i + 8);
+        var g = ganita_f64_tanh_fast(x);
+        crt_check(g == w, "tanh_fast", x, g, w);
+        var gn = ganita_f64_tanh_fast(x ^ 0x8000000000000000);
+        crt_check(gn == (w ^ 0x8000000000000000), "tanh_fast, odd", x, gn, w ^ 0x8000000000000000);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# hypot's NaN arguments, bit for bit (1.3.1): two NaNs give x's NaN, quieted (sign and payload kept); one NaN gives
+# that NaN, quieted, unless the other argument is infinite (+inf). impetus's x + y leaves a NaN pair to the target
+# (x86_64 returns the first NaN, aarch64 a signalling one), so these rows tell the targets apart where crt_same64,
+# blind to which NaN, would not. Expected bits: that rule (src/crmath_api.cyr), by hand.
+fn crt_hypot_nans(): i64 {
+    var qa = 0x7FF8000000000AAA;
+    var qb = 0xFFF8000000000123;
+    var sa = 0x7FF0000000000BBB;
+    var sb = 0xFFF4000000000DDD;
+    var one = 0x3FF0000000000000;
+    var inf = 0x7FF0000000000000;
+    var ninf = 0xFFF0000000000000;
+    assert_eq(ganita_f64_hypot_cr(qa, sa), 0x7FF8000000000AAA, "hypot NaN: (qNaN, sNaN)");
+    assert_eq(ganita_f64_hypot_cr(qa, sb), 0x7FF8000000000AAA, "hypot NaN: (qNaN, -sNaN)");
+    assert_eq(ganita_f64_hypot_cr(qb, sa), 0xFFF8000000000123, "hypot NaN: (-qNaN, sNaN)");
+    assert_eq(ganita_f64_hypot_cr(sa, qa), 0x7FF8000000000BBB, "hypot NaN: (sNaN, qNaN)");
+    assert_eq(ganita_f64_hypot_cr(sb, sa), 0xFFFC000000000DDD, "hypot NaN: (-sNaN, sNaN)");
+    assert_eq(ganita_f64_hypot_cr(qb, qa), 0xFFF8000000000123, "hypot NaN: (-qNaN, qNaN)");
+    assert_eq(ganita_f64_hypot_cr(one, sa), 0x7FF8000000000BBB, "hypot NaN: (1, sNaN)");
+    assert_eq(ganita_f64_hypot_cr(sb, one), 0xFFFC000000000DDD, "hypot NaN: (-sNaN, 1)");
+    assert_eq(ganita_f64_hypot_cr(inf, sa), 0x7FF0000000000000, "hypot NaN: (inf, sNaN)");
+    assert_eq(ganita_f64_hypot_cr(sb, ninf), 0x7FF0000000000000, "hypot NaN: (-sNaN, -inf)");
+    var qf = 0x7FC00AAA;
+    var sf = 0x7F800BBB;
+    assert_eq(ganita_f32_hypot_cr(qf, sf), 0x7FC00AAA, "hypotf NaN: (qNaN, sNaN)");
+    assert_eq(ganita_f32_hypot_cr(sf, qf), 0x7FC00BBB, "hypotf NaN: (sNaN, qNaN)");
+    return 0;
+}
 """
 
 TAIL = r"""
 crt_typed();
+crt_hypot_nans();
 
 var crt_status = assert_summary();
 syscall(SYS_EXIT, crt_status);
@@ -818,7 +1036,7 @@ def typed_section():
              "# (exact here), its binary32 result as bits: the typed calling convention, against MPFR.",
              "fn crt_typed(): i64 {"]
     a1 = {"exp": 0.75, "expm1": -0.375, "ln": 2.5, "log1p": 0.625, "log2": 3.25, "log10": 0.875, "sin": 1.25,
-          "cos": 1.25, "tan": 1.125, "acos": 0.75, "asin": 0.625, "tanh": 0.4375}
+          "cos": 1.25, "tan": 1.125, "acos": 0.75, "asin": 0.625, "atan": 2.75, "tanh": 0.4375}
     for name, x in a1.items():
         w = bits(2 * REF64[name](x))
         lines += [f"    var t_{name}: f64 = {lit(x)};",
@@ -857,7 +1075,17 @@ def typed_section():
     lines += ["    var f_sc: f32 = 1.25;",
               "    var s3, c3 = ganita_f32_sincos_cr(f_sc);",
               f"    assert_eq(s3, 0x{f32_bits(M.sinf(1.25)):08X}, \"typed sincos (sin), binary32\");",
-              f"    assert_eq(c3, 0x{f32_bits(M.cosf(1.25)):08X}, \"typed sincos (cos), binary32\");",
+              f"    assert_eq(c3, 0x{f32_bits(M.cosf(1.25)):08X}, \"typed sincos (cos), binary32\");"]
+    # A typed f64 given to a binary32 function is narrowed (round to nearest, ties to even, as f32_from rounds):
+    # 1 + 2^-24 is a tie (to 1, ln 1 = 0), one ulp above it rounds up. A typed f32 given to a binary64 function
+    # must be widened with f32_to first (it is not converted on the way in).
+    tie, up = fb(0x3FF0000010000000), fb(0x3FF0000010000001)
+    lines += [f"    assert_eq(ganita_f32_ln_cr(crt_f(0x{bits(tie):016X})), 0x{f32_bits(M.logf(f32(tie))):08X}, "
+              "\"typed f64 narrowed: a tie\");",
+              f"    assert_eq(ganita_f32_ln_cr(crt_f(0x{bits(up):016X})), 0x{f32_bits(M.logf(f32(up))):08X}, "
+              "\"typed f64 narrowed: up\");",
+              "    var t_w: f32 = 0.75;",
+              f"    assert_eq(ganita_f64_exp_cr(f32_to(t_w)), 0x{bits(M.exp(0.75)):016X}, \"typed f32, widened\");",
               "    return 0;", "}"]
     return "\n".join(lines)
 
@@ -868,12 +1096,19 @@ def main():
         "\n\n" + "\n".join(calls) + "\n" + TAIL
     for no, ln in enumerate(text.split("\n"), 1):
         assert len(ln) <= 120, f"tests/crmath.tcyr:{no} is {len(ln)} columns"
+    # Mind the size: `cyrius test` warns (and the gate fails) past 128 KiB (131,072 bytes) of static data in one test
+    # binary: the globals, these tables (about 73 KB) and the stdlib's, not the string literals. At 1.3.1 that is
+    # 130,768 bytes (the .bss of `cyrius build tests/crmath.tcyr`), so about 300 bytes, 18 rows, remain.
     if CHECK:
-        if not OUT.exists() or OUT.read_text() != text:
+        # The header names the MPFR that wrote the file, which need not be this machine's (CI's runner has its own):
+        # compare without it. The rows do not depend on it, since MPFR rounds correctly in every 4.x.
+        old = OUT.read_text() if OUT.exists() else ""
+        ver = re.compile(r"^(# GENERATED by scripts/oracle/gen_crmath_tests\.py) \(MPFR [^)\n]*\)", re.M)
+        if ver.sub(r"\1", old, count=1) != ver.sub(r"\1", text, count=1):
             print("gen_crmath_tests: tests/crmath.tcyr stale (regenerate: python3 -I -B "
                   "scripts/oracle/gen_crmath_tests.py .)")
             return 1
-        print("gen_crmath_tests: ok")
+        print(f"gen_crmath_tests: ok (MPFR {M.VERSION})")
         return 0
     OUT.write_text(text)
     print(f"wrote {OUT.relative_to(ROOT)}: {text.count(chr(10))} lines; rows: " +

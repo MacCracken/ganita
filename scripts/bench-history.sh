@@ -69,6 +69,11 @@ normalize_to_ns() {
 TOTAL=0
 SKIPPED=0
 
+# Rows are collected here and appended to the history only once EVERY suite has parsed (1.3.1): a run that
+# fails part-way must leave no partial history behind.
+ROWS=$(mktemp "${TMPDIR:-/tmp}/ganita-bench-rows.XXXXXX")
+trap 'rm -f "$ROWS"' EXIT
+
 for SUITE in $SUITES; do
     [ -f "$SUITE" ] || { echo "ERROR: no such suite: $SUITE" >&2; exit 1; }
     OUTPUT=$(flock "$LOCK" cyrius bench "$SUITE" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
@@ -94,13 +99,15 @@ for SUITE in $SUITES; do
 
     # Anchored on the harness's own field names, NOT by scavenging the last number
     # in the line — that trick records the max= field. ganita's benchmark names
-    # contain spaces, parens and '=' ("least_squares m=5793 n=3 (was SIGSEGV)"),
-    # so the name group is permissive and the line is disambiguated by the literal
-    # " avg (min=" that follows it. A line that looks like a result but does not
-    # parse is COUNTED and fails the run: a format change upstream must be loud,
-    # not quietly halve the history.
+    # contain spaces, parens, '=' and ':' ("least_squares m=5793 n=3 (was SIGSEGV)",
+    # "mat_svd 10x10, row 3 zero (1.2.11: -1)"), so the name group takes anything
+    # and the line is split at the ': <number><unit> avg (min=' that ends it; only
+    # that last ': ' can be followed by it. Through 1.3.0 the name stopped at the
+    # first ':', so a name holding one failed the run as "format drift". A line
+    # that looks like a result but does not parse is COUNTED and fails the run: a
+    # format change upstream must be loud, not quietly halve the history.
     while IFS= read -r line; do
-        if [[ "$line" =~ ^[[:space:]]*([A-Za-z_][^:]*):[[:space:]]+([0-9]+(\.[0-9]+)?)(ps|ns|µs|us|ms|s)[[:space:]]+avg[[:space:]]+\(min=([0-9]+(\.[0-9]+)?)(ps|ns|µs|us|ms|s)[[:space:]]+max=([0-9]+(\.[0-9]+)?)(ps|ns|µs|us|ms|s)\)([[:space:]]+\[([0-9]+)[[:space:]]+iters\])? ]]; then
+        if [[ "$line" =~ ^[[:space:]]*([A-Za-z_].*):[[:space:]]+([0-9]+(\.[0-9]+)?)(ps|ns|µs|us|ms|s)[[:space:]]+avg[[:space:]]+\(min=([0-9]+(\.[0-9]+)?)(ps|ns|µs|us|ms|s)[[:space:]]+max=([0-9]+(\.[0-9]+)?)(ps|ns|µs|us|ms|s)\)([[:space:]]+\[([0-9]+)[[:space:]]+iters\])? ]]; then
             NAME="${BASH_REMATCH[1]}"
             AVG_NS=$(normalize_to_ns "${BASH_REMATCH[2]}"  "${BASH_REMATCH[4]}")
             MIN_NS=$(normalize_to_ns "${BASH_REMATCH[5]}"  "${BASH_REMATCH[7]}")
@@ -109,7 +116,7 @@ for SUITE in $SUITES; do
             printf '%s,%s,%s,%s,"%s",%s,avg,%s,%s,%s,%s,%s,%s\n' \
                 "$TIMESTAMP" "$COMMIT" "$BRANCH" "$SUITE" "$NAME" \
                 "$AVG_NS" "$AVG_NS" "$MIN_NS" "$MAX_NS" "$ITERS" \
-                "$REGIME" "$FLOOR_NS" >> "$HISTORY_FILE"
+                "$REGIME" "$FLOOR_NS" >> "$ROWS"
             TOTAL=$((TOTAL + 1))
         elif echo "$line" | grep -qE '^[[:space:]]+[A-Za-z_].*:[[:space:]]+[0-9.]+(ps|ns|us|ms|s)' \
              && ! echo "$line" | grep -q 'timer floor'; then
@@ -128,6 +135,7 @@ if [ "$TOTAL" -eq 0 ]; then
     echo "ERROR: no benchmarks parsed — refusing to write an empty history." >&2
     exit 1
 fi
+cat "$ROWS" >> "$HISTORY_FILE"
 
 echo "=== $TOTAL row(s) appended to $HISTORY_FILE ==="
 echo ""

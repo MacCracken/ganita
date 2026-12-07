@@ -18,9 +18,21 @@
 # that requested this tier says "for non-negative finite f32 the raw pattern orders
 # identically to an unsigned integer" — true, and precisely the trap: pixel data is
 # non-negative, so a naive implementation passes every plausible test and is wrong the
-# first time a consumer subtracts. `_f32_key` applies the standard monotone transform
-# (flip all bits when negative, else set the sign bit) so ONE signed compare is correct
-# across the whole range, negatives and zero included.
+# first time a consumer subtracts. The ordering functions below map a pattern to a signed
+# integer first — the magnitude field, negated for a negative — so ONE signed compare is
+# correct across the whole range, negatives and zero included. (Through 1.3.0 that map
+# was a private helper, `_f32_key`, and its NaN test another; 1.3.1 writes both inline,
+# because the helper calls were most of the cost of min/max/clamp/lt.)
+#
+# NaN RESULTS. Whatever returns a NaN returns it QUIET (bit 22 set), so a signalling NaN
+# never leaves the tier signalling (1.3.1; IEEE 754 §6.2), and a NaN argument handed back
+# keeps its sign and payload. abs and neg are sign-bit operations and return it as it is.
+# A NaN a FUNCTION makes from non-NaN arguments (sqrt, ln or log2 of a negative number, sin
+# or cos of an infinity, and through math_advanced asin, acos, acosh, atanh, tan and pow) is
+# 0x7FC00000 on every target (1.3.1): the builtins underneath give the target's default
+# NaN, 0xFFC00000 once narrowed on x86_64, so those cases return the constant themselves.
+# The TIER 0 operators (add, sub, mul, div, and lerp built on them) keep IEEE arithmetic's
+# own NaN, as C's float operators do; fmod keeps glibc's 0xFFC00000.
 
 # ================================================================
 # TIER 0 — arithmetic, in NATIVE single precision
@@ -38,12 +50,16 @@
 # (`fn f(): f32` -> "fn return type must be struct or i8/i16/i32/i64/.../f64"), and that
 # does not matter here because the bit pattern is the interchange form anyway.
 #
-# WHY IT HAD TO BE NATIVE. For a SINGLE +, -, * or /, widen-compute-narrow is correctly
-# rounded — f64's 53 bits exceed 2*24+2, so double rounding cannot bite. So a one-op
-# helper would have been indistinguishable. It stops being true the moment a consumer
-# CHAINS operations: an f64 accumulator keeps precision f32 does not have, and the answers
-# diverge. `ganita_f32_add(2^24, 1.0)` is 2^24 in single precision (ties-to-even) and
-# 2^24+1 in double — that is the test that pins these as native rather than widened.
+# NATIVE VS WIDENED. For a SINGLE +, -, * or /, widen-compute-narrow is correctly rounded
+# — f64's 53 bits exceed 2*24+2, so double rounding cannot bite — so the two forms give the
+# SAME BITS for every non-NaN operand pair (50,000,000 pairs checked at 1.3.1), and no test
+# of results can tell them apart. (On aarch64 a quiet NaN meeting a signalling one is the
+# exception: the native op propagates the signalling NaN, quieted; the widened form, where
+# widening already quieted it, the first operand.) That these are `addss` and not
+# `addsd` + `cvtsd2ss` is a property of the instructions, not of the bits. What the tier
+# makes observable is ROUNDING PER CALL: `ganita_f32_add(ganita_f32_add(2^24, 1), 1)` is
+# 2^24, where a caller keeping the running sum in f64 gets 2^24 + 2; and ganita_f32_lerp,
+# which rounds three times inside one call.
 fn ganita_f32_add(a: f32, b: f32): i64 {
     var s: f32 = a + b;
     return s;
@@ -67,34 +83,17 @@ fn ganita_f32_div(a: f32, b: f32): i64 {
     return s;
 }
 
-# Monotone sort key: maps an f32 bit pattern to an i64 that orders like the float.
-fn _f32_key(b): i64 {
-    var lo = b & 0xFFFFFFFF;
-    if (lo & 0x80000000 != 0) { return (~lo) & 0xFFFFFFFF; }
-    return lo | 0x80000000;
-}
-
 # |x| — clear the sign bit. Exact, no rounding, no widening.
 fn ganita_f32_abs(x): i64 { return x & 0x7FFFFFFF; }
 
 # -x — flip the sign bit. Exact for zeros and infinities too.
 fn ganita_f32_neg(x): i64 { return (x & 0xFFFFFFFF) ^ 0x80000000; }
 
-# min / max — one signed compare on the monotone key.
-# True when an f32 pattern (low 32 bits) is a NaN — max exponent, non-zero
-# mantissa. Needed by min/max, which otherwise order NaNs by their sign bit.
-fn _f32_is_nan(x): i64 {
-    var lo = x & 0xFFFFFFFF;
-    if ((lo & 0x7F800000) != 0x7F800000) { return 0; }
-    if ((lo & 0x007FFFFF) == 0) { return 0; }
-    return 1;
-}
-
 # ================================================================
 # COMPARATORS (1.2.4)
 # ================================================================
 # ⚠ THE TIER SHIPPED NONE OF THESE UNTIL 1.2.4, and that was the gap that
-# mattered most in the f32 audit. `_f32_key` — the only correct way to order two
+# mattered most in the f32 audit. The monotone key — the only correct way to order two
 # f32 patterns — was PRIVATE, so a consumer needing a comparison fell back to the
 # raw integer compare that this module's own header spends a paragraph calling a
 # trap. Documenting a trap and then withholding the tool that avoids it is worse
@@ -104,99 +103,169 @@ fn _f32_is_nan(x): i64 {
 # including `lt(NaN, NaN)` and `le(NaN, NaN)` — which is IEEE-754's rule and the
 # opposite of what the raw key compare does.
 #
-# ⚠ They also normalise the ZEROS, which `_f32_key` alone does not. `_f32_key`
-# is a TOTAL order, so it ranks -0.0 strictly below +0.0 — correct for sorting,
-# wrong for comparison, where IEEE-754 says the two zeros are EQUAL. Without the
-# normalisation `le(-0.0, +0.0)` and `ge(-0.0, +0.0)` disagree, and exactly one
-# of them is wrong. This is the difference between an ordering key and a
-# comparison, and it is why these are four functions rather than an exported
-# `_f32_key`.
-
-# `_f32_key` with the zeros collapsed onto +0.0 — an ordering key suitable for
-# COMPARISON rather than for sorting.
-fn _f32_cmp_key(x): i64 {
-    if (x & 0x7FFFFFFF == 0) { return _f32_key(0); }
-    return _f32_key(x);
-}
+# ⚠ They also treat the ZEROS as EQUAL, as IEEE-754 says: each operand becomes its
+# magnitude field, negated when the sign bit is set, so -0.0 and +0.0 both map to 0.
+# min/max use a TOTAL order instead, in which -0.0 ranks strictly below +0.0 — right
+# for choosing one of two patterns, wrong for comparison: there `le(-0.0, +0.0)` and
+# `ge(-0.0, +0.0)` would disagree, and exactly one of them would be wrong. This is the
+# difference between an ordering key and a comparison, and it is why these are four
+# functions rather than an exported key.
+#
+# A NaN is a pattern whose magnitude field is above 0x7F800000 (+inf): exponent all
+# ones, mantissa non-zero. Each function tests that first, on the low 32 bits.
 
 # a < b. False if either operand is NaN.
 fn ganita_f32_lt(a, b): i64 {
-    if (_f32_is_nan(a) == 1 || _f32_is_nan(b) == 1) { return 0; }
-    if (_f32_cmp_key(a) < _f32_cmp_key(b)) { return 1; }
+    var ka = a & 0x7FFFFFFF;
+    var kb = b & 0x7FFFFFFF;
+    if ((ka > 0x7F800000) || (kb > 0x7F800000)) { return 0; }
+    if ((a & 0x80000000) != 0) { ka = 0 - ka; }
+    if ((b & 0x80000000) != 0) { kb = 0 - kb; }
+    if (ka < kb) { return 1; }
     return 0;
 }
 
 # a <= b. False if either operand is NaN.
 fn ganita_f32_le(a, b): i64 {
-    if (_f32_is_nan(a) == 1 || _f32_is_nan(b) == 1) { return 0; }
-    if (_f32_cmp_key(a) <= _f32_cmp_key(b)) { return 1; }
+    var ka = a & 0x7FFFFFFF;
+    var kb = b & 0x7FFFFFFF;
+    if ((ka > 0x7F800000) || (kb > 0x7F800000)) { return 0; }
+    if ((a & 0x80000000) != 0) { ka = 0 - ka; }
+    if ((b & 0x80000000) != 0) { kb = 0 - kb; }
+    if (ka <= kb) { return 1; }
     return 0;
 }
 
 # a > b. False if either operand is NaN.
 fn ganita_f32_gt(a, b): i64 {
-    if (_f32_is_nan(a) == 1 || _f32_is_nan(b) == 1) { return 0; }
-    if (_f32_cmp_key(a) > _f32_cmp_key(b)) { return 1; }
+    var ka = a & 0x7FFFFFFF;
+    var kb = b & 0x7FFFFFFF;
+    if ((ka > 0x7F800000) || (kb > 0x7F800000)) { return 0; }
+    if ((a & 0x80000000) != 0) { ka = 0 - ka; }
+    if ((b & 0x80000000) != 0) { kb = 0 - kb; }
+    if (ka > kb) { return 1; }
     return 0;
 }
 
 # a >= b. False if either operand is NaN.
 fn ganita_f32_ge(a, b): i64 {
-    if (_f32_is_nan(a) == 1 || _f32_is_nan(b) == 1) { return 0; }
-    if (_f32_cmp_key(a) >= _f32_cmp_key(b)) { return 1; }
+    var ka = a & 0x7FFFFFFF;
+    var kb = b & 0x7FFFFFFF;
+    if ((ka > 0x7F800000) || (kb > 0x7F800000)) { return 0; }
+    if ((a & 0x80000000) != 0) { ka = 0 - ka; }
+    if ((b & 0x80000000) != 0) { kb = 0 - kb; }
+    if (ka >= kb) { return 1; }
     return 0;
 }
 
-# Smaller of a and b, correct across the whole f32 range including negatives.
+# Smaller of a and b, correct across the whole f32 range including negatives, on the
+# TOTAL order: -0.0 ranks below +0.0, so min(+0, -0) = -0 whichever comes first (Rust's
+# f32::min promises nothing about the zeros). Commutative, NaNs aside.
 fn ganita_f32_min(a, b): i64 {
-    # IEEE-754 minNum (1.2.4): a NaN operand is IGNORED, and NaN comes back only
-    # when both are. Through 1.2.3 `_f32_key` mapped NaNs into the total order
-    # like any other pattern, so whether a NaN won or lost depended on its SIGN
-    # BIT — a negative NaN beat every finite value, a positive one lost to every
+    # IEEE-754 minimumNumber (1.2.4): a NaN operand is IGNORED, and NaN comes back only
+    # when both are — b's, quieted (1.3.1). Through 1.2.3 the key mapped NaNs into the
+    # total order like any other pattern, so whether a NaN won or lost depended on its
+    # SIGN BIT — a negative NaN beat every finite value, a positive one lost to every
     # finite value. Arbitrary either way, and not what fminf or Rust's f32::min
     # do, which is what a consumer porting into this tier expects.
-    if (_f32_is_nan(a) == 1) { return b & 0xFFFFFFFF; }
-    if (_f32_is_nan(b) == 1) { return a & 0xFFFFFFFF; }
-    if (_f32_key(a) <= _f32_key(b)) { return a & 0xFFFFFFFF; }
-    return b & 0xFFFFFFFF;
+    # The key: the magnitude field, or -(magnitude) - 1 for a negative (-0.0 -> -1).
+    var la = a & 0xFFFFFFFF;
+    var lb = b & 0xFFFFFFFF;
+    var ka = la & 0x7FFFFFFF;
+    var kb = lb & 0x7FFFFFFF;
+    if (ka > 0x7F800000) {
+        if (kb > 0x7F800000) { return lb | 0x00400000; }
+        return lb;
+    }
+    if (kb > 0x7F800000) { return la; }
+    if ((la & 0x80000000) != 0) { ka = 0 - ka - 1; }
+    if ((lb & 0x80000000) != 0) { kb = 0 - kb - 1; }
+    if (ka <= kb) { return la; }
+    return lb;
 }
-# max(a, b) — one signed compare on the monotone key.
+# max(a, b) — the same total order as ganita_f32_min: max(+0, -0) = +0.
 fn ganita_f32_max(a, b): i64 {
-    # IEEE-754 maxNum — see ganita_f32_min.
-    if (_f32_is_nan(a) == 1) { return b & 0xFFFFFFFF; }
-    if (_f32_is_nan(b) == 1) { return a & 0xFFFFFFFF; }
-    if (_f32_key(a) >= _f32_key(b)) { return a & 0xFFFFFFFF; }
-    return b & 0xFFFFFFFF;
+    # IEEE-754 maximumNumber — see ganita_f32_min.
+    var la = a & 0xFFFFFFFF;
+    var lb = b & 0xFFFFFFFF;
+    var ka = la & 0x7FFFFFFF;
+    var kb = lb & 0x7FFFFFFF;
+    if (ka > 0x7F800000) {
+        if (kb > 0x7F800000) { return lb | 0x00400000; }
+        return lb;
+    }
+    if (kb > 0x7F800000) { return la; }
+    if ((la & 0x80000000) != 0) { ka = 0 - ka - 1; }
+    if ((lb & 0x80000000) != 0) { kb = 0 - kb - 1; }
+    if (ka >= kb) { return la; }
+    return lb;
 }
 
-# clamp(x, lo, hi) — the loop body ranga runs per pixel.
+# clamp(x, lo, hi) — the loop body ranga runs per pixel. It is
+# ganita_f32_min(ganita_f32_max(x, lo), hi) bit for bit (written out, 1.3.1), so it SELECTS
+# on min/max's total order rather than comparing like lt/le, and the edges follow:
+# - the zeros order -0 < +0, so a zero x BELOW a zero lo, or ABOVE a zero hi, in that order
+#   comes back with the bound's sign: clamp(-0, +0, 1) = +0 and clamp(+0, -1, -0) = -0,
+#   where Rust's f32::clamp, C++ std::clamp and stdlib f64_clamp keep x (equal values,
+#   different bits). A zero x on the inner side of a zero bound keeps its own sign, as it
+#   does there: clamp(+0, -0, 1) = +0 and clamp(-0, -1, +0) = -0;
+# - lo > hi (Rust panics) returns hi for every non-NaN x, numpy.clip's rule; the
+#   degenerate range lo = +0, hi = -0 is such a range here, so every x gives -0. stdlib's
+#   f64_clamp returns lo when x < lo, so its widened round trip differs in VALUE there;
+# - a NaN lo or hi is IGNORED (that side is not applied), as min/max ignore a NaN;
+# - a NaN x comes back, quieted.
 fn ganita_f32_clamp(x, lo, hi): i64 {
     # A NaN x PROPAGATES here rather than being ignored, which is the opposite of
     # min/max and is deliberate: min/max are choosing between two values, so
     # skipping an absent one is meaningful, while clamp is transforming ONE value
     # and a NaN input has no clamped form. Composing min and max would instead
     # have quietly returned `hi`.
-    if (_f32_is_nan(x) == 1) { return x & 0xFFFFFFFF; }
-    return ganita_f32_min(ganita_f32_max(x, lo), hi);
+    var r = x & 0xFFFFFFFF;
+    var kr = r & 0x7FFFFFFF;
+    if (kr > 0x7F800000) { return r | 0x00400000; }
+    if ((r & 0x80000000) != 0) { kr = 0 - kr - 1; }
+    # max(x, lo): lo replaces x only when it ranks strictly higher.
+    var l = lo & 0xFFFFFFFF;
+    var kl = l & 0x7FFFFFFF;
+    if (kl <= 0x7F800000) {
+        if ((l & 0x80000000) != 0) { kl = 0 - kl - 1; }
+        if (kl > kr) {
+            r = l;
+            kr = kl;
+        }
+    }
+    # min(that, hi): hi replaces it only when it ranks strictly lower.
+    var h = hi & 0xFFFFFFFF;
+    var kh = h & 0x7FFFFFFF;
+    if (kh <= 0x7F800000) {
+        if ((h & 0x80000000) != 0) { kh = 0 - kh - 1; }
+        if (kh < kr) { r = h; }
+    }
+    return r;
 }
 
 # sign(x) -> -1.0f / 0.0f / +1.0f. Zero (either signed zero) returns +0.0f.
 # 0x3F800000 = 1.0f, 0xBF800000 = -1.0f.
 fn ganita_f32_sign(x): i64 {
     # NaN has no sign to report. Returning ±1.0f turned a NaN into a finite
-    # value, which ends exactly the propagation that makes a NaN useful.
-    if (_f32_is_nan(x) == 1) { return x & 0xFFFFFFFF; }
+    # value, which ends exactly the propagation that makes a NaN useful. It comes
+    # back quieted (1.3.1).
+    if ((x & 0x7FFFFFFF) > 0x7F800000) { return (x & 0xFFFFFFFF) | 0x00400000; }
     if (x & 0x7FFFFFFF == 0) { return 0; }
     if (x & 0x80000000 != 0) { return 0xBF800000; }
     return 0x3F800000;
 }
 
 # lerp(a, b, t) = a + (b - a) * t.
-# ⭐ NO LONGER WIDENS (1.2.0). It used to compute the whole expression in f64 and round
-# once at the end, because the tier believed f32 arithmetic was unreachable from a library
-# fn — see TIER 0 for why that was wrong. It now rounds three times, in single, exactly as
-# the same expression does in Rust or C. Results can differ from 1.1.x by 1 ULP; the new
-# ones are the single-precision answers.
+# ⭐ NO LONGER WIDENS (1.2.0). It used to compute the expression in f64 (three f64
+# roundings, then one to f32), because the tier believed f32 arithmetic was unreachable
+# from a library fn — see TIER 0 for why that was wrong. It now rounds three times, in
+# single, exactly as the same expression does in Rust, or in C built without FP
+# contraction (an FMA-contracted C lerp rounds twice). The results differ from 1.1.x's on
+# roughly 1 input in 6 (15.7% of 10^6 triples with a, b and t uniform in [0, 1)), usually
+# by 1 ULP (1.2% by more), and by far more under cancellation, where b - a or the product
+# rounds away what the sum needed: lerp(1e8, 1, 1) is +0, because 1 - 1e8 rounds to -1e8
+# in single, where 1.1.x gave 1.0. So lerp(a, b, 1) is not guaranteed to be b.
 fn ganita_f32_lerp(a: f32, b: f32, t: f32): i64 {
     var r: f32 = a + (b - a) * t;
     return r;
@@ -212,11 +281,14 @@ fn ganita_f32_lerp(a: f32, b: f32, t: f32): i64 {
 fn ganita_f32_floor(x): i64 { return f32_from(f64_floor(f32_to(x))); }
 # ceil(x) — smallest integral value >= x.
 fn ganita_f32_ceil(x): i64 { return f32_from(f64_ceil(f32_to(x))); }
-# trunc(x) — toward zero, so it differs from floor for negatives.
-fn ganita_f32_trunc(x): i64 {
-    if (x & 0x80000000 != 0) { return ganita_f32_neg(ganita_f32_floor(ganita_f32_abs(x))); }
-    return ganita_f32_floor(x);
-}
+# trunc(x) — toward zero, so it differs from floor for negatives: trunc(-0.5) = -0.
+# f64_trunc is a builtin (`roundsd $3` / `frintz`) since cyrius 6.6.13. Through 1.3.0
+# this was neg(floor(abs(x))) for a negative x, three calls where one does; the bits are
+# the same on all 2^32 patterns (1.3.1).
+fn ganita_f32_trunc(x): i64 { return f32_from(f64_trunc(f32_to(x))); }
+
+# The quiet NaN a function of this tier makes from non-NaN arguments, on every target (1.3.1).
+const _GN_F32_QNAN = 0x7FC00000;
 
 # ================================================================
 # TIER 2 — sqrt
@@ -229,7 +301,12 @@ fn ganita_f32_trunc(x): i64 {
 # single-precision result. Double-rounding cannot bite here.
 # ⚠ Do NOT "optimise" this into a bare f32 bit trick without the intrinsic — the accuracy
 # is the point, and `sqrtss` is a cyrius-side follow-up, recorded in the issue.
-fn ganita_f32_sqrt(x): i64 { return f32_from(f64_sqrt(f32_to(x))); }
+# sqrt of a negative number (-inf included; -0 gives -0) is 0x7FC00000 on every target (1.3.1).
+fn ganita_f32_sqrt(x): i64 {
+    var b = x & 0xFFFFFFFF;
+    if (b > 0x80000000 && b <= 0xFF800000) { return _GN_F32_QNAN; }
+    return f32_from(f64_sqrt(f32_to(x)));
+}
 
 # ================================================================
 # TIER 3 — transcendentals
@@ -239,39 +316,86 @@ fn ganita_f32_sqrt(x): i64 { return f32_from(f64_sqrt(f32_to(x))); }
 # the naming stays symmetric with the f64 tier." Each of these is the f32-facing name for
 # an f64 routine that already exists and is already tested — the value delivered is the
 # symmetry and the removal of per-call-site `f32_from(f64_x(f32_to(v)))` boilerplate from
-# every consumer, not new numerics.
-# e raised to x. exp(+inf) = +inf, exp(-inf) = 0, exp(NaN) = NaN.
-# The non-finite cases are answered here without widening: an f32 NaN keeps its
-# payload that way, and the answer does not depend on the f64 routine.
+# every consumer, not new numerics. Since 1.3.1 every ganita_f64_* transcendental has its
+# ganita_f32_* twin here, sinh/cosh/tanh/asin/acos/asinh/acosh/atanh included.
+#
+# ⚠ NOT CORRECTLY ROUNDED unless a function says so (tan, sqrt, hypot, cbrt, fmod, the
+# rounding functions). The f64 value is within about an ulp, and narrowing it is right
+# except where it lands EXACTLY on a binary32 midpoint (or within its own error of one):
+# ties-to-even then picks a neighbour, and half the time the wrong one (off by 0.5 ulp
+# plus under 1e-9 ulp). The correctly rounded binary32 forms are the ganita_f32_*_cr
+# names in src/crmath_api.cyr (docs/adr/0006): exp, expm1, ln, log1p, log2, log10, sin,
+# cos, sincos, tan, asin, acos, atan (1.3.1), atan2, hypot, pow, tanh (and tanh_fast, ADR 0007). The
+# exhaustive scans quoted below were made at 1.3.1 on cyrius 6.7.18, on the x86_64
+# builtins and on the stdlib polyfills aarch64 runs, with the same results; the f64
+# routines are not promised bit-identical across toolchains (lib/math.cyr), so neither are
+# these lists.
+#
+# e raised to x. exp(+inf) = +inf, exp(-inf) = 0, exp(NaN) = NaN, quieted (1.3.1).
+# The non-finite cases are answered here without widening, so the answer does not depend
+# on the f64 routine (stdlib's f64_exp returned NaN for an infinity). No binary32 argument
+# misrounds on this toolchain (exhaustive scan), but that rests on the f64 routine.
 fn ganita_f32_exp(x): i64 {
-    if (_f32_is_nan(x) == 1) { return x & 0xFFFFFFFF; }
-    if ((x & 0x7FFFFFFF) == 0x7F800000) {
+    var m = x & 0x7FFFFFFF;
+    if (m > 0x7F800000) { return (x & 0xFFFFFFFF) | 0x00400000; }
+    if (m == 0x7F800000) {
         if ((x & 0x80000000) != 0) { return 0; }
         return 0x7F800000;
     }
     return f32_from(f64_exp(f32_to(x)));
 }
-# Natural logarithm.
-fn ganita_f32_ln(x): i64 { return f32_from(f64_ln(f32_to(x))); }
-# Base-2 logarithm.
-fn ganita_f32_log2(x): i64 { return f32_from(f64_log2(f32_to(x))); }
-# 2 raised to x.
+# Natural logarithm. Not correctly rounded: the exhaustive scan finds 5 arguments whose f64
+# value is a binary32 midpoint that ties-to-even rounds the wrong way — 0x3C413D3A,
+# 0x41178FEB, 0x4C5D65A5, 0x65D890D3, 0x6F31A8EC; ln(0x41178FEB) = 0x400FE5E8, correctly
+# rounded 0x400FE5E7. ganita_f32_ln_cr is correctly rounded.
+# ln of a negative number (-inf included) is 0x7FC00000 on every target (1.3.1); ln(±0) = -inf.
+fn ganita_f32_ln(x): i64 {
+    var b = x & 0xFFFFFFFF;
+    if (b > 0x80000000 && b <= 0xFF800000) { return _GN_F32_QNAN; }
+    return f32_from(f64_ln(f32_to(x)));
+}
+# Base-2 logarithm. No binary32 argument misrounds on this toolchain (exhaustive scan);
+# ganita_f32_log2_cr is correctly rounded by construction.
+# log2 of a negative number (-inf included) is 0x7FC00000 on every target (1.3.1).
+fn ganita_f32_log2(x): i64 {
+    var b = x & 0xFFFFFFFF;
+    if (b > 0x80000000 && b <= 0xFF800000) { return _GN_F32_QNAN; }
+    return f32_from(f64_log2(f32_to(x)));
+}
+# 2 raised to x. exp2(+inf) = +inf, exp2(-inf) = 0, exp2(NaN) = NaN, quieted (1.3.1).
+# Not correctly rounded at 2 arguments (exhaustive scan): exp2(0xBCF3A937) = 0x3F7AC6B0
+# and exp2(0x3B429D37) = 0x3F804384, correctly rounded 0x3F7AC6B1 and 0x3F804385.
+# ganita_f32_pow_cr(0x40000000, x) is the correctly rounded exp2 (0x40000000 is 2.0f).
 fn ganita_f32_exp2(x): i64 {
-    if (_f32_is_nan(x) == 1) { return x & 0xFFFFFFFF; }
-    if ((x & 0x7FFFFFFF) == 0x7F800000) {
+    var m = x & 0x7FFFFFFF;
+    if (m > 0x7F800000) { return (x & 0xFFFFFFFF) | 0x00400000; }
+    if (m == 0x7F800000) {
         if ((x & 0x80000000) != 0) { return 0; }
         return 0x7F800000;
     }
     return f32_from(f64_exp2(f32_to(x)));
 }
-# Sine, x in radians. Correct for every finite f32, including |x| >= 2^63:
-# since cyrius 6.6.9 stdlib's f64_sin reduces any finite argument exactly
-# (within 1 ulp on every target), so no guard is needed. Through 1.2.8 this
-# returned NaN at and above 2^63, written against the older f64_sin that
-# returned its argument there (CHANGELOG [1.2.9]).
-fn ganita_f32_sin(x): i64 { return f32_from(f64_sin(f32_to(x))); }
-# Cosine, x in radians. Correct for every finite f32 — see ganita_f32_sin.
-fn ganita_f32_cos(x): i64 { return f32_from(f64_cos(f32_to(x))); }
+# Sine, x in radians. Defined (no NaN) for every finite f32, |x| >= 2^63 included: since
+# cyrius 6.6.9 stdlib's f64_sin reduces any finite argument exactly (within 1 ulp on every
+# target), so no guard is needed. Through 1.2.8 this returned NaN at and above 2^63,
+# written against the older f64_sin that returned its argument there (CHANGELOG [1.2.9]).
+# Within 1 ulp, NOT correctly rounded: at ±0x46199998 the f64 value is a binary32 midpoint
+# and the result is ∓0x3EB1FA5E where the correctly rounded one is ∓0x3EB1FA5D (the only
+# such arguments, exhaustive scan). ganita_f32_sin_cr is correctly rounded.
+# sin(±inf) is 0x7FC00000 on every target (1.3.1).
+fn ganita_f32_sin(x): i64 {
+    if ((x & 0x7FFFFFFF) == 0x7F800000) { return _GN_F32_QNAN; }
+    return f32_from(f64_sin(f32_to(x)));
+}
+# Cosine, x in radians. Defined for every finite f32 and within 1 ulp — see ganita_f32_sin.
+# NOT correctly rounded at ±0x5F18B878 (0x3F7F14BC, correctly rounded 0x3F7F14BB) and
+# ±0x6115CB11 (0x3F78142E, correctly rounded 0x3F78142F), the only such arguments
+# (exhaustive scan). ganita_f32_cos_cr is correctly rounded.
+# cos(±inf) is 0x7FC00000 on every target (1.3.1).
+fn ganita_f32_cos(x): i64 {
+    if ((x & 0x7FFFFFFF) == 0x7F800000) { return _GN_F32_QNAN; }
+    return f32_from(f64_cos(f32_to(x)));
+}
 # Tangent, x in radians, through ganita_f64_tan (1.2.11), which reduces any finite
 # argument exactly, as f64_sin does — see ganita_f32_sin. CORRECTLY ROUNDED for every
 # f32, by exhaustive check rather than by construction: the double is within 1 ulp,
@@ -280,22 +404,137 @@ fn ganita_f32_cos(x): i64 { return f32_from(f64_cos(f32_to(x))); }
 # (one exactly on it), and all 7 narrow to the correctly rounded single (320-bit
 # reference). Negatives mirror them bit for bit: tan is odd and so is ganita_f64_tan.
 fn ganita_f32_tan(x): i64 { return f32_from(ganita_f64_tan(f32_to(x))); }
-# Arctangent, result in radians.
+# Arctangent, result in radians. Not correctly rounded at ±0x3D8D6B23 (±0x3D8D31C2,
+# correctly rounded ±0x3D8D31C3), the only such arguments (exhaustive scan).
+# ganita_f32_atan_cr (1.3.1) is correctly rounded.
 fn ganita_f32_atan(x): i64 { return f32_from(f64_atan(f32_to(x))); }
+# Arcsine (1.3.1), through ganita_f64_asin: within 1 ulp, not proven correctly rounded
+# (right at ±0x3F083A1A, whose correctly rounded binary64 asin is a binary32 midpoint, but
+# no exhaustive scan backs it). ganita_f32_asin_cr is correctly rounded. |x| > 1 gives a NaN.
+fn ganita_f32_asin(x): i64 { return f32_from(ganita_f64_asin(f32_to(x))); }
+# Arccosine (1.3.1), through ganita_f64_acos: within 1 ulp, NOT correctly rounded — at
+# 0x328885A3 and 0x39826222 the f64 value is a binary32 midpoint and ties-to-even gives
+# 0x3FC90FDA and 0x3FC907B4, one below the correctly rounded 0x3FC90FDB and 0x3FC907B5.
+# ganita_f32_acos_cr is correctly rounded. |x| > 1 gives a NaN.
+fn ganita_f32_acos(x): i64 { return f32_from(ganita_f64_acos(f32_to(x))); }
+# Hyperbolic sine (1.3.1), through ganita_f64_sinh: odd, ±inf at ±inf and past binary32's
+# overflow (|x| above about 89.4), within 1 ulp, not proven correctly rounded.
+fn ganita_f32_sinh(x): i64 { return f32_from(ganita_f64_sinh(f32_to(x))); }
+# Hyperbolic cosine (1.3.1), through ganita_f64_cosh: even, +inf at ±inf and past
+# binary32's overflow, within 1 ulp, not proven correctly rounded.
+fn ganita_f32_cosh(x): i64 { return f32_from(ganita_f64_cosh(f32_to(x))); }
+# Hyperbolic tangent (1.3.1), through ganita_f64_tanh: odd, ±1 at ±inf, within 1 ulp, not
+# proven correctly rounded. ganita_f32_tanh_cr is correctly rounded, and so (checked on
+# every binary32) is the cheaper ganita_f32_tanh_fast.
+fn ganita_f32_tanh(x): i64 { return f32_from(ganita_f64_tanh(f32_to(x))); }
+# Inverse hyperbolic sine (1.3.1), through ganita_f64_asinh: odd, within 1 ulp, not proven
+# correctly rounded.
+fn ganita_f32_asinh(x): i64 { return f32_from(ganita_f64_asinh(f32_to(x))); }
+# Inverse hyperbolic cosine (1.3.1), through ganita_f64_acosh: acosh(1) = +0, a NaN below
+# 1, within 1 ulp, not proven correctly rounded.
+fn ganita_f32_acosh(x): i64 { return f32_from(ganita_f64_acosh(f32_to(x))); }
+# Inverse hyperbolic tangent (1.3.1), through ganita_f64_atanh: odd, ±inf at ±1, a NaN for
+# |x| > 1, within 1 ulp, not proven correctly rounded.
+fn ganita_f32_atanh(x): i64 { return f32_from(ganita_f64_atanh(f32_to(x))); }
 # Round to nearest, ties to even.
 fn ganita_f32_round(x): i64 { return f32_from(f64_round(f32_to(x))); }
 
 # Two-argument forms — both operands widen before the f64 routine runs.
+# x^y. Not correctly rounded: where the f64 value is a binary32 midpoint the narrowing
+# can round the wrong way, as ganita_f32_pow(0x40000000, 0xBCF3A937) = 0x3F7AC6B0, 2.0f
+# raised to that pattern's value (correctly rounded 0x3F7AC6B1); two arguments cannot be
+# enumerated, so ganita_f32_pow_cr is the correctly rounded form.
 fn ganita_f32_pow(base, exp): i64 {
     return f32_from(ganita_f64_pow(f32_to(base), f32_to(exp)));
 }
-# Two-argument arctangent of y/x, quadrant-correct.
+# Two-argument arctangent of y/x, quadrant-correct. Not correctly rounded: besides the
+# atan midpoints, a result below 2^-126 whose f64 value is a binary32 midpoint rounds to
+# even, as atan2(3·2^-149, 2) = 2·2^-149 (correctly rounded 2^-149: atan q < q).
+# ganita_f32_atan2_cr is correctly rounded.
 fn ganita_f32_atan2(y, x): i64 {
     return f32_from(ganita_f64_atan2(f32_to(y), f32_to(x)));
 }
-# sqrt(x*x + y*y) without intermediate overflow.
+
+# 1 when h, the bits of a binary64 in [0, 2^-126), is a binary32 SUBNORMAL midpoint
+# (2j + 1)·2^-150: h·2^150 an odd integer. With e h's unbiased exponent (-150 .. -127
+# there) and M its 53-bit significand, the bit of M worth 2^-150 is s = -e - 98, so M's
+# low s + 1 bits must read 1 << s. Zero and anything below 2^-150 are no midpoint.
+fn _gn_f32_submid(h): i64 {
+    var e = (h >> 52) - 1023;
+    if (e < 0 - 150) { return 0; }
+    var s = 0 - e - 98;
+    var full = (h & 0xFFFFFFFFFFFFF) | 0x10000000000000;
+    if ((full & ((1 << (s + 1)) - 1)) == (1 << s)) { return 1; }
+    return 0;
+}
+
+# The correctly rounded binary32 hypot when h = RN64(√RN64(a + b)) is a binary32 rounding
+# boundary (a midpoint, subnormal or normal, or the overflow threshold 2^128 − 2^103), for
+# a = x² and b = y², EXACT binary64 squares of binary32 legs: the neighbour above h when
+# a + b > h², the one below when a + b < h², the even one (f32_from(h)) on an exact tie.
+# h has at most 25 significant bits, so c = h² is exact. TwoSum gives a + b = s + t
+# exactly; s − c is exact by Sterbenz (h is within half a binary64 ulp of √s, so c and s
+# agree to a factor 1 ± 2^-51); and d = RN((s − c) + t) has the sign of the exact
+# a + b − c, which is 0 only when that is 0 (a non-zero sum of two doubles never rounds
+# to 0). The neighbours step on the bit pattern (+inf above FLT_MAX).
+fn _gn_f32_hypot_tie(a, b, h): i64 {
+    var c = f64_mul(h, h);
+    var s = f64_add(a, b);
+    var bb = f64_sub(s, a);
+    var t = f64_add(f64_sub(a, f64_sub(s, bb)), f64_sub(b, bb));
+    var d = f64_add(f64_sub(s, c), t);
+    var e32 = f32_from(h);
+    if ((d & 0x7FFFFFFFFFFFFFFF) == 0) { return e32; }
+    # e32 is the even neighbour: above h or below it.
+    var above = f64_gt(f32_to(e32), h);
+    if ((d >> 63) == 0) {
+        if (above == 1) { return e32; }
+        return e32 + 1;
+    }
+    if (above == 1) { return e32 - 1; }
+    return e32;
+}
+
+# sqrt(x*x + y*y) without intermediate overflow, CORRECTLY ROUNDED (1.3.1). The specials
+# are C's: +inf when either leg is infinite, a NaN leg included (the magnitude is
+# infinite whatever the other leg is); otherwise a NaN leg comes back quieted, x's before
+# y's; hypot(±0, ±0) = +0.
+#
+# ⭐ EXACT, AND CHEAPER THAN THE f64 ROUTE. A binary32 leg squares EXACTLY in binary64
+# (48-bit significand, 2^-298 .. 2^256), so x² + y² can neither overflow nor underflow and
+# needs no scaling. Every binary32 rounding boundary M — the midpoints, subnormal ones
+# included, and the overflow threshold 2^128 − 2^103 — has at most 25 significant bits, so
+# M² is exact too, and rounding and √ are monotone: x² + y² < M² gives
+# h = RN64(√RN64(x² + y²)) <= M, and x² + y² > M² gives h >= M. So h is never strictly on
+# the wrong side of a boundary, and f32_from(h) is the answer unless h IS one (h past
+# 2^128 is +inf either way); then _gn_f32_hypot_tie decides exactly. Through 1.3.0 this
+# narrowed ganita_f64_hypot, which scales by the larger leg (two divisions) and so lands
+# on, or a binary64 ulp past, a binary32 midpoint often enough to misround: 11,874 of
+# 44,903 constructed near-midpoint pairs, about 1 exact tie in 8, and
+# hypot(0x7F7FC5D0, 0x7D2C8FF8), exactly the overflow threshold, came back as FLT_MAX
+# instead of +inf. Random arguments almost never hit it (0 of 200,000).
+# The same bits as ganita_f32_hypot_cr (checked on 30,000,000 pairs and 633,000 constructed
+# midpoint, tie and threshold cases, against MPFR on 1,350,000), at about a third of the
+# 1.3.0 form's cost.
 fn ganita_f32_hypot(x, y): i64 {
-    return f32_from(ganita_f64_hypot(f32_to(x), f32_to(y)));
+    var ax = x & 0x7FFFFFFF;
+    var ay = y & 0x7FFFFFFF;
+    if ((ax == 0x7F800000) || (ay == 0x7F800000)) { return 0x7F800000; }
+    if (ax > 0x7F800000) { return (x & 0xFFFFFFFF) | 0x00400000; }
+    if (ay > 0x7F800000) { return (y & 0xFFFFFFFF) | 0x00400000; }
+    var xd = f32_to(ax);
+    var yd = f32_to(ay);
+    var a = f64_mul(xd, xd);
+    var b = f64_mul(yd, yd);
+    var h = f64_sqrt(f64_add(a, b));
+    if (h >= 0x3810000000000000) {
+        # h >= 2^-126: a midpoint has the 29 bits below binary32's last place 1000...0.
+        if ((h & 0x1FFFFFFF) != 0x10000000) { return f32_from(h); }
+        if (h >= 0x47F0000000000000) { return 0x7F800000; }
+    } elif (_gn_f32_submid(h) == 0) {
+        return f32_from(h);
+    }
+    return _gn_f32_hypot_tie(a, b, h);
 }
 # fmod(x, y) in single precision (1.3.0): C's fmodf, Rust's `%` on f32, EXACT. Widens onto
 # ganita_f64_fmod, and the narrowing cannot round: the remainder of two singles is a
@@ -306,24 +545,83 @@ fn ganita_f32_fmod(x, y): i64 {
     return f32_from(ganita_f64_fmod(f32_to(x), f32_to(y)));
 }
 
-# Cube root, CORRECTLY ROUNDED in single precision, odd and sign-exact.
+# The binary32 cube root's own copy of ganita_f64_cbrt's seed (src/math_advanced.cyr): the
+# Chebyshev line A + B·f for cbrt(f) on [1, 2), within 0.9%, and its scales 2^(1/3) and
+# 2^(2/3). A COPY on purpose: ganita_f64_cbrt decides its last bit exactly, so it may change
+# its approximation freely; ganita_f32_cbrt's 64-ulp window below rests on this one.
+const _GN_F32_CBRT_A = 0x3FE80F7C664572CF;
+const _GN_F32_CBRT_B = 0x3FD073DCDCFBC427;
+const _GN_F32_CBRT2 = 0x3FF428A2F98D728B;
+const _GN_F32_CBRT4 = 0x3FF965FEA53D6E3D;
+# 2^27 + 1, Dekker's splitting constant for binary64.
+const _GN_F32_SPLIT = 0x41A0000002000000;
+
+# The exact error of a binary64 product: a·b − p for p = RN(a·b), barring overflow and
+# underflow (Dekker's TwoProduct without an FMA: each factor splits into two 26-bit halves,
+# whose products are exact).
+fn _gn_f32_two_prod_lo(a, b, p): i64 {
+    var ca = f64_mul(_GN_F32_SPLIT, a);
+    var ah = f64_sub(ca, f64_sub(ca, a));
+    var al = f64_sub(a, ah);
+    var cb = f64_mul(_GN_F32_SPLIT, b);
+    var bh = f64_sub(cb, f64_sub(cb, b));
+    var bl = f64_sub(b, bh);
+    var e = f64_add(f64_sub(f64_mul(ah, bh), p), f64_mul(ah, bl));
+    return f64_add(f64_add(e, f64_mul(al, bh)), f64_mul(al, bl));
+}
+
+# Cube root, CORRECTLY ROUNDED in single precision, odd and sign-exact. ±0 and ±inf come
+# back as they went in; a NaN comes back quieted (1.3.1).
 #
-# ⭐ WIDENS ONTO ganita_f64_cbrt (1.2.6), which is correctly rounded — and that makes
-# this one correctly rounded too, not merely close. Narrowing a correctly rounded
-# double can misround only if that double lies EXACTLY on a single-precision
-# midpoint (a midpoint strictly between it and the true root would be a closer
-# double). None does: all 2,139,095,039 positive finite f32 inputs were checked
-# exhaustively for it at 1.2.6, and negatives mirror them bit for bit. Through 1.2.5
-# this was sign(x)·pow(|x|, 1/3), because there was no f64 cube root to call.
-# Narrowing rounded pow's error away on all but 13 of those inputs — every perfect
-# cube among them — which is why the tests never saw it.
+# ⭐ ITS OWN BINARY32 ROUNDING (1.3.1). With |x| = m·2^(3k), m = f·2^r in [1, 8), y ≈ cbrt(m)
+# comes from the seed above and two Halley steps: within 1 binary64 ulp of RN64(cbrt m) for
+# every binary32 significand (all 3·2^23 checked). A binary32 keeps y's top 24 bits, so
+# when the 29 below them are more than 64 from the midpoint pattern 0x10000000 the
+# rounding is decided. Otherwise the midpoint t above the truncation (25 bits) is compared
+# with the root EXACTLY: t² is exact, t³ = t²·t is the exact double-double p + pe, m − p is
+# exact (Sterbenz), so m − t³ has the sign of (m − p) − pe — never 0, since m has at most
+# 24 significant bits and t³ at least 73. (The window is a certificate more than a case:
+# no binary32's binary64 cube root comes within 9.6 binary64 ulps of a midpoint.)
+# The same bits as the 1.2.6 form on all 2^32 patterns (signalling NaNs aside, now
+# quieted), at under half its cost: that form narrowed ganita_f64_cbrt, correctly
+# rounded by 165-bit integer comparisons that a binary32 answer does not need. Through
+# 1.2.5 this was sign(x)·pow(|x|, 1/3), one ulp out on 13 inputs.
 fn ganita_f32_cbrt(x): i64 {
-    # ±0, NaN and ±inf never need the call. These guards predate the f64 routine,
-    # which handles all three the same way, and are kept because they are cheaper
-    # than the widen-call-narrow round trip. cbrt(0) returning NaN (1.1.2) and
-    # cbrt(±inf) returning NaN (1.2.4) were both real defects of the pow form.
-    if (x & 0x7FFFFFFF == 0) { return x & 0xFFFFFFFF; }
-    if (_f32_is_nan(x) == 1) { return x & 0xFFFFFFFF; }
-    if ((x & 0x7FFFFFFF) == 0x7F800000) { return x & 0xFFFFFFFF; }
-    return f32_from(ganita_f64_cbrt(f32_to(x)));
+    var lo = x & 0xFFFFFFFF;
+    if ((lo & 0x7FFFFFFF) == 0) { return lo; }
+    if ((lo & 0x7F800000) == 0x7F800000) {
+        if ((lo & 0x7FFFFFFF) > 0x7F800000) { return lo | 0x00400000; }
+        return lo;
+    }
+    # Every binary32, subnormals included, widens to a NORMAL binary64.
+    var ax = f32_to(lo & 0x7FFFFFFF);
+    var q = ((ax >> 52) & 0x7FF) - 1023 + 1077;
+    var k = q / 3 - 359;
+    var r = q % 3;
+    var frac = ax & 0x000FFFFFFFFFFFFF;
+    var m = ((1023 + r) << 52) | frac;
+    var y = f64_add(_GN_F32_CBRT_A, f64_mul(_GN_F32_CBRT_B, 0x3FF0000000000000 | frac));
+    if (r == 1) { y = f64_mul(y, _GN_F32_CBRT2); }
+    if (r == 2) { y = f64_mul(y, _GN_F32_CBRT4); }
+    var it = 0;
+    while (it < 2) {
+        var y3 = f64_mul(f64_mul(y, y), y);
+        y = f64_sub(y, f64_div(f64_mul(y, f64_sub(y3, m)), f64_add(f64_add(y3, y3), m)));
+        it = it + 1;
+    }
+    # y is in [1, 2) up to rounding: clamp it there, then keep its top 24 bits.
+    if (y < 0x3FF0000000000000) { y = 0x3FF0000000000000; }
+    if (y >= 0x4000000000000000) { y = 0x3FFFFFFFFFFFFFFF; }
+    var up = 0;
+    var dl = (y & 0x1FFFFFFF) - 0x10000000;
+    if (dl > 64) { up = 1; }
+    if ((dl >= 0 - 64) && (dl <= 64)) {
+        var t = (y & 0xFFFFFFFFE0000000) | 0x10000000;
+        var t2 = f64_mul(t, t);
+        var p = f64_mul(t2, t);
+        var pe = _gn_f32_two_prod_lo(t2, t, p);
+        if (f64_gt(f64_sub(f64_sub(m, p), pe), 0) == 1) { up = 1; }
+    }
+    # A carry out of the 23 fraction bits moves to the next binade, exactly.
+    return (lo & 0x80000000) | ((((127 + k) << 23) + ((y >> 29) & 0x7FFFFF)) + up);
 }

@@ -11,7 +11,7 @@
 # sorted sets (every value here is positive, so bit patterns order as values). The control,
 # [[2, 1], [1, 2]] (eigenvalues 3 and 1), must stay right.
 #
-# Filed with docs/development/issues/2026-10-31-eigen-sym-absolute-stop.md. Found by hisab 3.4.0's
+# Filed with docs/development/issues/archived/2026-10-31-eigen-sym-absolute-stop.md. Found by hisab 3.4.0's
 # audit (its eigen_symmetric wraps this function).
 #
 # Build and run from the ganita repo root:

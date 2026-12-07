@@ -5,7 +5,9 @@
 # ganita_mat_least_squares minimises ||Ax - b||^2 for an over-determined system.
 # The usual shape is a curve fit: A is the design matrix (one row per sample,
 # one column per basis function), b is the observations, and x comes back as the
-# coefficients.
+# coefficients. A needs full column rank: since 1.3.1 a rank-deficient design is
+# refused with -2 (shown below), and ganita_mat_pseudo_inv gives its minimum-norm
+# solution instead.
 #
 # ⚠ SIZE. Through 1.2.1 this routine went through ganita_mat_qr, whose contract
 # is an explicit m x m orthogonal Q — so an ordinary 5793 x 3 design (17,379
@@ -14,6 +16,10 @@
 # applied to b directly and no Q is formed at all, so cost is O(m*n) and the
 # only limit on the number of samples is memory. The 20,000-sample fit at the
 # bottom of this file could not run at ANY cap before.
+#
+# Every value printed below is also CHECKED, and main returns 1 if any check
+# fails (an unexpected refusal included), so the CI step that runs the examples
+# fails on a wrong answer, not only on a crash.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -25,6 +31,52 @@ include "lib/math.cyr"
 
 include "src/matrix.cyr"
 include "src/linalg.cyr"
+
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
+# Count a failed check and name it. Silent when ok is 1.
+fn expect(ok, what): i64 {
+    if (ok == 1) { return 0; }
+    FAILED = FAILED + 1;
+    syscall(1, 1, "  ^ FAIL: ", 10);
+    println(what);
+    return 0;
+}
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
+}
+
+# 1 when |got - want| < 1e-9 (false for a NaN), else 0. The fits below are
+# exact in exact arithmetic, so what is left is the solver's rounding.
+fn near(got, want): i64 {
+    var tol = f64_div(f64_from(1), f64_from(1000000000));
+    if (f64_lt(f64_abs(f64_sub(got, want)), tol) == 1) { return 1; }
+    return 0;
+}
+
+# Report a failed solve with its status: ADR 0001's vocabulary, so -1 is a
+# working allocation that failed and -2 a refusal: a bad argument, a
+# rank-deficient design, or a solution beyond the range (the last two since
+# 1.3.1; the function's doc comment lists every case). Returns 1, for main's
+# checks.
+fn refused(rc): i64 {
+    syscall(1, 1, "  least_squares returned ", 25);
+    fmt_int(rc);
+    println("");
+    println("  -1: allocation; -2: bad argument, rank-deficient design, or a solution beyond the range");
+    println("  (use ganita_mat_pseudo_inv for the minimum-norm solution)");
+    return 1;
+}
 
 # Fit y = c0 + c1*x + c2*x^2 over `m` samples of the known quadratic
 # y = 2 + 3x - 4x^2, sampled at x = i/m so the design stays well conditioned.
@@ -51,17 +103,22 @@ fn fit_quadratic(m, label): i64 {
 
     var out = alloc(24);
     if (out == 0) { println("  coefficient vector refused"); return 1; }
-    # -1 means a working allocation failed. 0 is success. Check it: the whole
-    # point of the 1.2.2 rewrite is that this function now REPORTS rather than
-    # faults.
+    # 0 is success, and any negative status a failure: -1 if a working
+    # allocation failed, -2 if the arguments broke the contract (since 1.3.1
+    # that includes a rank-deficient design; main shows one). Check it: the
+    # whole point of the 1.2.2 rewrite is that this function now REPORTS
+    # rather than faults.
     var rc = ganita_mat_least_squares(a, b, out);
-    if (rc != 0) { println("  least_squares failed (allocation)"); return 1; }
+    if (rc != 0) { return refused(rc); }
 
     syscall(1, 1, "  c0 = ", 7); fmt_float(load64(out), 9);
     syscall(1, 1, "   c1 = ", 8); fmt_float(load64(out + 8), 9);
     syscall(1, 1, "   c2 = ", 8); fmt_float(load64(out + 16), 9);
     println("");
     println("  want    2.000000000        3.000000000        -4.000000000");
+    expect(near(load64(out), f64_from(2)), "c0 = 2");
+    expect(near(load64(out + 8), f64_from(3)), "c1 = 3");
+    expect(near(load64(out + 16), f64_from(0 - 4)), "c2 = -4");
     return 0;
 }
 
@@ -86,10 +143,13 @@ fn main(): i64 {
     }
     var x = alloc(16);
     if (x == 0) { println("alloc refused"); return 1; }
-    if (ganita_mat_least_squares(a, b, x) != 0) { println("least_squares failed"); return 1; }
+    var rc = ganita_mat_least_squares(a, b, x);
+    if (rc != 0) { return refused(rc); }
     syscall(1, 1, "  intercept = ", 14); fmt_float(load64(x), 9);
     syscall(1, 1, "   slope = ", 11); fmt_float(load64(x + 8), 9);
     println("   (want 1, 1)");
+    expect(near(load64(x), f64_from(1)), "intercept = 1");
+    expect(near(load64(x + 8), f64_from(1)), "slope = 1");
 
     # --- an INCONSISTENT system: the residual is the point ----------------
     # (0,1), (1,2), (2,4) is not collinear. There is no exact solution, so this
@@ -98,20 +158,69 @@ fn main(): i64 {
     println("");
     println("Line fit through (0,1), (1,2), (2,4) — NOT collinear:");
     store64(b + 16, f64_from(4));
-    if (ganita_mat_least_squares(a, b, x) != 0) { println("least_squares failed"); return 1; }
+    rc = ganita_mat_least_squares(a, b, x);
+    if (rc != 0) { return refused(rc); }
     syscall(1, 1, "  intercept = ", 14); fmt_float(load64(x), 9);
     syscall(1, 1, "   slope = ", 11); fmt_float(load64(x + 8), 9);
     println("   (want 0.833333333, 1.5)");
+    expect(near(load64(x), f64_div(f64_from(5), f64_from(6))), "intercept = 5/6");
+    expect(near(load64(x + 8), f64_div(f64_from(3), f64_from(2))), "slope = 3/2");
+
+    # --- a RANK-DEFICIENT design is refused, not answered -------------------
+    # Two identical columns: the data fix c0 + c1, but not c0 and c1 apart.
+    # Full column rank is least_squares' contract, and since 1.3.1 it says so:
+    # -2, with out_x left as it was. Through 1.3.0 it returned 0 with
+    # x = (-1.1e15, 1.1e15). The minimum-norm solution is pseudo_inv(A)·b:
+    # here A+ = [1 1 1; 1 1 1] / 6, so x = (1, 1).
+    println("");
+    println("Fit to (1, 2, 3) with two identical columns {1, 1} — rank-deficient:");
+    var d = ganita_mat_new(3, 2);
+    if (d == 0) { println("mat_new refused"); return 1; }
+    i = 0;
+    while (i < 3) {
+        ganita_mat_set(d, i, 0, f64_from(1));
+        ganita_mat_set(d, i, 1, f64_from(1));
+        store64(b + i * 8, f64_from(i + 1));
+        i = i + 1;
+    }
+    rc = ganita_mat_least_squares(d, b, x);
+    syscall(1, 1, "  least_squares returned ", 25); fmt_int(rc);
+    println("   (want -2, and x still the previous fit)");
+    expect(rc == 0 - 2, "a rank-deficient design is -2");
+    var kept = near(load64(x), f64_div(f64_from(5), f64_from(6)));
+    if (near(load64(x + 8), f64_div(f64_from(3), f64_from(2))) == 0) { kept = 0; }
+    expect(kept, "the -2 left x as it was");
+    var pinv = ganita_mat_pseudo_inv(d);
+    if (pinv == 0) { println("pseudo_inv refused"); return 1; }
+    syscall(1, 1, "  pseudo_inv(A)·b =", 20);
+    var k = 0;
+    while (k < 2) {
+        var s = f64_from(0);
+        var j = 0;
+        while (j < 3) {
+            s = f64_add(s, f64_mul(ganita_mat_get(pinv, k, j), load64(b + j * 8)));
+            j = j + 1;
+        }
+        syscall(1, 1, " ", 1); fmt_float(s, 9);
+        expect(near(s, f64_from(1)), "pseudo_inv(A)·b = (1, 1), the minimum-norm solution");
+        k = k + 1;
+    }
+    println("   (want 1, 1)");
 
     # --- scale --------------------------------------------------------------
+    # fit_quadratic returns 1 when a fit could not be made at all, which is a
+    # failed check like any other: these are the sizes the example exists for.
     println("");
-    fit_quadratic(1000, "Quadratic fit, 1,000 samples:");
+    var fit = fit_quadratic(1000, "Quadratic fit, 1,000 samples:");
+    expect(fit == 0, "the 1,000-sample fit ran");
     println("");
-    fit_quadratic(5793, "Quadratic fit, 5,793 samples — the exact size that SIGSEGV'd before 1.2.2:");
+    fit = fit_quadratic(5793, "Quadratic fit, 5,793 samples — the exact size that SIGSEGV'd before 1.2.2:");
+    expect(fit == 0, "the 5,793-sample fit ran");
     println("");
-    fit_quadratic(20000, "Quadratic fit, 20,000 samples — impossible before 1.2.2 at any cap:");
+    fit = fit_quadratic(20000, "Quadratic fit, 20,000 samples — impossible before 1.2.2 at any cap:");
+    expect(fit == 0, "the 20,000-sample fit ran");
 
-    return 0;
+    return verdict();
 }
 
 var r = main();

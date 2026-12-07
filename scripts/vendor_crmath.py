@@ -1,7 +1,7 @@
 """Vendors ganita's correctly rounded (CR) tier into src/crmath_data.cyr and src/crmath.cyr, from verified sibling
-code at its git tags (docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md). Nothing here is
-typed by hand: every function, table and constant is copied, with its doc comment, from a tagged sibling file and
-renamed.
+code at its git tags (docs/development/issues/archived/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md). Nothing
+here is typed by hand: every function, table and constant is copied, with its doc comment, from a tagged sibling
+file and renamed.
 
 The sources, all GPL-3.0-only, as ganita is:
 - kimiya 2.0.1 src/mathx.cyr and src/mathx_data.cyr: exp, expm1, ln, log10, pow, sin, cos, sincos, atan2 and acos,
@@ -30,9 +30,14 @@ analyses) that precede the vendored items. Usage, from the repo root:
     python3 -I -B scripts/vendor_crmath.py .            # write src/crmath_data.cyr and src/crmath.cyr
     python3 -I -B scripts/vendor_crmath.py . --check    # exit 1 when either differs from what the tags give
 
-Without the sibling checkouts beside this one (CI checks out ganita alone), `--check` reports "unverified" and exits 0:
-tests/crmath.tcyr and scripts/oracle/cr_verify.py, which need only MPFR, are the proofs that matter. Stdlib only.
+Every write also records the two files' sha256 in GENERATED_SHA256 below (this script rewrites those two lines),
+and `--check` verifies that record first. So a hand edit of either file fails `--check` everywhere, including
+without the sibling checkouts beside this one (CI checks out ganita alone; 1.3.1). There `--check` says the tags
+were not re-read and exits 0 once the record matches; with the siblings it also regenerates both files from the
+tags and compares them byte for byte. tests/crmath.tcyr and scripts/oracle/cr_verify.py, which need only MPFR,
+prove the values. Stdlib only.
 """
+import hashlib
 import os
 import re
 import subprocess
@@ -109,6 +114,13 @@ NAME_RE = re.compile(r"\b(_gcr_\w+|_GCR_\w+)\b")
 
 OUT_DATA = os.path.join(ROOT, "src", "crmath_data.cyr")
 OUT_FNS = os.path.join(ROOT, "src", "crmath.cyr")
+
+# The sha256 of each generated file as this script last wrote it. Rewritten by record() on every write; --check
+# verifies it before anything else, with or without the sibling repos.
+GENERATED_SHA256 = {
+    "src/crmath_data.cyr": "727a8534135a2a2065e8e52ac019ce3f129a3a7d18967bb43c241b64e463dc86",
+    "src/crmath.cyr": "33022d4b687c5acc802ecc8aa99d4b6766eb5dcfaa6e65e79653ab5a69cbc1c1",
+}
 
 
 def rename(text):
@@ -339,11 +351,45 @@ def wrap(text):
     return "\n".join(out)
 
 
+def sha256_of(path):
+    """The file's sha256 as hex, or None when it does not exist."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def record_mismatches():
+    """The generated files (paths relative to ROOT) whose sha256 differs from GENERATED_SHA256."""
+    return [rel for rel, want in GENERATED_SHA256.items() if sha256_of(os.path.join(ROOT, rel)) != want]
+
+
+def record(script=__file__):
+    """Rewrite GENERATED_SHA256's two lines in this script with the generated files' current sha256."""
+    with open(script, encoding="utf-8") as f:
+        text = f.read()
+    for rel in GENERATED_SHA256:
+        digest = sha256_of(os.path.join(ROOT, rel))
+        line = re.compile(r'^(    "' + re.escape(rel) + r'": ")[0-9a-f]{64}(",)$', re.M)
+        text, n = line.subn(lambda m: m.group(1) + digest + m.group(2), text)
+        assert n == 1, f"GENERATED_SHA256 has no single line for {rel}"
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def main():
+    if CHECK:
+        bad = record_mismatches()
+        if bad:
+            print(f"vendor_crmath: {', '.join(bad)} differ(s) from what this script last wrote (the sha256 record);"
+                  " regenerate: python3 -I -B scripts/vendor_crmath.py . (needs the sibling repos)")
+            return 1
     missing = [r for r, *_ in SOURCES if not os.path.isdir(os.path.join(REPOS, r, ".git"))]
     if missing:
         if CHECK:
-            print(f"vendor_crmath: unverified ({', '.join(missing)} not checked out beside ganita)")
+            print(f"vendor_crmath: ok (both files match the sha256 record; the tags were not re-read: "
+                  f"{', '.join(missing)} not checked out beside ganita)")
             return 0
         print(f"vendor_crmath: {', '.join(missing)} not found beside ganita", file=sys.stderr)
         return 1
@@ -370,6 +416,8 @@ def main():
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
         print(f"wrote {os.path.relpath(path, ROOT)}: {text.count(chr(10))} lines")
+    record()
+    print(f"recorded both files' sha256 in {os.path.relpath(os.path.abspath(__file__), ROOT)}")
     print(summary)
     return 0
 

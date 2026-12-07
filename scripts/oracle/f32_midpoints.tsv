@@ -2,6 +2,7 @@
 # function at which RN64(f(x)) is an exact binary32 midpoint, over all 2^32 patterns (NaN and ±inf skipped);
 # each binary64 value checked against MPFR and to be a midpoint, and the correctly rounded binary32 is MPFR's
 # at 24 bits. MPFR 4.2.2; scan 1225 s on 12 processes, x86_64.
+# atan: scanned on its own and merged in, 117 s on 8 processes, MPFR 4.2.2, x86_64.
 # columns: fn  argument (binary32 bits)  RN64(f(x)) (the midpoint)  RN32(f(x))
 count	exp	0
 count	expm1	0
@@ -55,4 +56,7 @@ acos	0x39826222	0x3ff920f690000000	0x3fc907b5
 count	asin	2
 asin	0x3f083a1a	0x3fe1f4b650000000	0x3f0fa5b2
 asin	0xbf083a1a	0xbfe1f4b650000000	0xbf0fa5b2
+count	atan	2
+atan	0x3d8d6b23	0x3fb1a63850000000	0x3d8d31c3
+atan	0xbd8d6b23	0xbfb1a63850000000	0xbd8d31c3
 count	tanh	0

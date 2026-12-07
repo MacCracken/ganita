@@ -21,7 +21,7 @@
 #   least_squares  status != 0, or x_0 in [1/2, 2] and x_1 in [-2, -1/2]
 # Each control must still be right.
 #
-# Filed with docs/development/issues/2026-10-31-qr-householder-overflow-near-dbl-max.md.
+# Filed with docs/development/issues/archived/2026-10-31-qr-householder-overflow-near-dbl-max.md.
 # Found by hisab 3.3.7 (its lyapunov_max feeds QR a product matrix near DBL_MAX).
 #
 # Build and run from the ganita repo root:

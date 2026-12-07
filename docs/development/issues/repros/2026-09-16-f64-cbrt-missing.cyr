@@ -40,6 +40,17 @@ include "src/math_advanced.cyr"
 
 var SIGN = 0x8000000000000000;
 
+# Bit tests of its own (1.3.1), so the repro does not lean on ganita's private helpers, which 1.3.1 renamed.
+fn rp_is_inf(v): i64 {
+    if ((v & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000) { return 1; }
+    return 0;
+}
+
+fn rp_is_nan(v): i64 {
+    if ((v & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) { return 1; }
+    return 0;
+}
+
 # Integer -> f64 bits through an `: i64` return, so comparisons below are
 # bit-pattern comparisons and never mix f64 and integer operand types.
 fn d(n): i64 { return f64_from(n); }
@@ -51,8 +62,8 @@ fn third(): i64 { return f64_div(f64_from(1), f64_from(3)); }
 # never sees a negative base.
 fn guarded_cbrt(x): i64 {
     if ((x & 0x7FFFFFFFFFFFFFFF) == 0) { return x; }
-    if (_f64_is_nan_pat(x) == 1) { return x; }
-    if (_f64_is_inf(x) == 1) { return x; }
+    if (rp_is_nan(x) == 1) { return x; }
+    if (rp_is_inf(x) == 1) { return x; }
     if (((x >> 63) & 1) == 1) {
         return ganita_f64_pow(x & 0x7FFFFFFFFFFFFFFF, third()) | SIGN;
     }
@@ -78,7 +89,7 @@ fn group_special(mode): i64 {
     if (cb(mode, SIGN) != SIGN) { bad = bad + 1; }
     if (cb(mode, 0x7FF0000000000000) != 0x7FF0000000000000) { bad = bad + 1; }
     if (cb(mode, 0xFFF0000000000000) != 0xFFF0000000000000) { bad = bad + 1; }
-    if (_f64_is_nan_pat(cb(mode, 0x7FF8000000000000)) != 1) { bad = bad + 1; }
+    if (rp_is_nan(cb(mode, 0x7FF8000000000000)) != 1) { bad = bad + 1; }
     return bad;
 }
 
