@@ -25,6 +25,9 @@ include "src/matrix.cyr"
 include "src/linalg.cyr"
 include "src/math_advanced.cyr"
 include "src/math_f32.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
 include "src/_compat.cyr"
 
 # Binary entry point: smoke-exercises the matrix / linalg / advanced-math surface.

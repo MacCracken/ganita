@@ -4,7 +4,7 @@ version = "${file:VERSION}"
 description = "ganita — linear algebra (matrix, linalg) + advanced math (transcendental + number theory) for the AGNOS-lineage Cyrius ecosystem; foldable into stdlib per the sandhi pattern"
 license = "GPL-3.0-only"
 language = "cyrius"
-cyrius = "6.7.5"
+cyrius = "6.7.18"
 
 [build]
 entry = "src/main.cyr"
@@ -26,13 +26,20 @@ stdlib = [
 # matrix defines the mat_* base API; linalg extends it (calls ganita_mat_*);
 # math_advanced is independent of both (it needs only stdlib `math`: the F64_*
 # constants, the f64 polyfills, and the private reducer `_f64_rem_pio2` behind
-# ganita_f64_tan); math_f32 forwards onto math_advanced; _compat (back-compat
-# aliases → canonical ganita_*) MUST be last.
+# ganita_f64_tan); math_f32 forwards onto math_advanced. The correctly rounded
+# tier (1.3.0, docs/adr/0006) needs nothing in ganita and no stdlib leaf:
+# crmath_data (its generated tables) before crmath (its vendored kernels, from
+# scripts/vendor_crmath.py) before crmath_api (the public ganita_*_cr names and
+# ganita_f64_tanh_fast, built on its exp). _compat (back-compat aliases →
+# canonical ganita_*) MUST be last.
 [lib]
 modules = [
     "src/matrix.cyr",
     "src/linalg.cyr",
     "src/math_advanced.cyr",
     "src/math_f32.cyr",
+    "src/crmath_data.cyr",
+    "src/crmath.cyr",
+    "src/crmath_api.cyr",
     "src/_compat.cyr",
 ]

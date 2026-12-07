@@ -1,0 +1,188 @@
+# ganita_f64_hypot, ganita_f64_pow, ganita_f64_atan2 and the stdlib's exp, sin and cos are not correctly rounded:
+# each row below is
+# an argument where the result differs from the correctly rounded value (MPFR 4.2.2, 53 bits, binary64's exponent
+# range).
+#
+# Measured on 100,000 seeded arguments each (|x|, |y| < 10 for hypot and sin/cos, [-700, 700] for exp, x in
+# [1e-4, 1e4] log-uniform and y in [-10, 10] for pow), against MPFR: ganita_f64_hypot misrounds 33.65 % (max 2 ulp),
+# ganita_f64_pow 9.62 %, _f64_exp_polyfill 9.73 %, _f64_sin_polyfill 3.13 % and _f64_cos_polyfill 2.96 % (max 1 ulp);
+# glibc 2.44 misrounds 0.64 %, 0.096 %, 0.067 %, 0.14 % and 0.13 % of the same arguments. For atan2 (y, x in
+# [-10, 10]), ganita_f64_atan2 misrounds 24.82 % (max 1 ulp; measured on x86_64, where it calls the x87 f64_atan;
+# its polyfill form misrounds 25.70 %), glibc 0.093 %. impetus's src/crmath.cyr is correctly rounded on all of them
+# (and on 584,296 more probe arguments for exp, sin, cos and hypot, 1,290,769 for pow, 1,355,242 for atan2).
+#
+# Self-proving: the exit code is the number of rows that come back wrong, 0 once the functions are correctly
+# rounded. The expected values are MPFR's.
+#
+# Found by impetus's Cyrius port (its corrected oracle, ADR 0011 and its hypot, pow and atan2 amendments). Filed with
+# docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md.
+#
+# Build and run from the ganita repo root:
+#   cyrius build --no-deps docs/development/issues/repros/2026-11-09-correctly-rounded-exp-sin-cos-hypot.cyr /tmp/crm
+#   /tmp/crm; echo "exit=$?"      # -> 48 on 1.2.15 (cyrius 6.7.18 bundle), on x86_64; 0 on 1.3.0
+#
+# 1.3.0: switched to the correctly rounded tier (docs/adr/0006). The exit code counts the rows where the tier's
+# function (ganita_f64_hypot_cr, _exp_cr, _sin_cr, _cos_cr, _pow_cr, _atan2_cr) misses MPFR's bits. The functions
+# named in each row keep their bits (the tier is opt-in), still miss every row, and are counted on a line of their
+# own. Includes dist/ganita.cyr, the release bundle, where it included the stdlib fold lib/ganita.cyr (1.2.15 until
+# cyrius refolds).
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/alloc.cyr"
+include "lib/math.cyr"
+include "dist/ganita.cyr"
+
+var wrong = 0;
+var old_wrong = 0;
+
+# The f64 whose bits are w.
+fn bits(w): f64 {
+    var b[8];
+    store64(&b, w);
+    var r: f64 = load64(&b);
+    return r;
+}
+
+# One row: fname's result at (xw, yw) against the expected bits ew.
+fn check(fname, which, xw, yw, ew) {
+    var x: f64 = bits(xw);
+    var y: f64 = bits(yw);
+    var o: f64 = 0.0;
+    if (which == 0) { o = ganita_f64_hypot(x, y); }
+    if (which == 1) { o = _f64_exp_polyfill(x); }
+    if (which == 2) { o = _f64_sin_polyfill(x); }
+    if (which == 3) { o = _f64_cos_polyfill(x); }
+    if (which == 4) { o = ganita_f64_pow(x, y); }
+    if (which == 5) { o = ganita_f64_atan2(x, y); }
+    var ob[8];
+    store64(&ob, o);
+    if (load64(&ob) != ew) { old_wrong = old_wrong + 1; }
+    var r: f64 = 0.0;
+    if (which == 0) { r = ganita_f64_hypot_cr(x, y); }
+    if (which == 1) { r = ganita_f64_exp_cr(x); }
+    if (which == 2) { r = ganita_f64_sin_cr(x); }
+    if (which == 3) { r = ganita_f64_cos_cr(x); }
+    if (which == 4) { r = ganita_f64_pow_cr(x, y); }
+    if (which == 5) { r = ganita_f64_atan2_cr(x, y); }
+    var got = 0;
+    var gb[8];
+    store64(&gb, r);
+    got = load64(&gb);
+    if (got != ew) {
+        wrong = wrong + 1;
+        print(fname, strlen(fname));
+        println(" row: the _cr tier is wrong (the correctly rounded value is the expected bits)");
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    # ganita_f64_hypot(8.019907372972439, 3.067216434007476) = 8.586427133802697; returns 8.5864271338027
+    check("ganita_f64_hypot", 0, 4620704424536816471, 4614089176194647773, 4621023346809788118);
+    # ganita_f64_hypot(4.48319968325166, 0.014915480030790462) = 4.483224494875572; returns 4.4832244948755715
+    check("ganita_f64_hypot", 0, 4616733652533117829, 4579751810620569600, 4616733680468522881);
+    # ganita_f64_hypot(-9.428209562882495, -3.9898430269599783) = 10.23767468429282; returns 10.237674684292818
+    check("ganita_f64_hypot", 0, (0 - 4601874808665746339), (0 - 4607205290270016535), 4621952916541423588);
+    # ganita_f64_hypot(1.482758160974067, -9.151321372206825) = 9.270666352606192; returns 9.270666352606193
+    check("ganita_f64_hypot", 0, 4609356568273890282, (0 - 4602030682859790119), 4621408539246142580);
+    # ganita_f64_hypot(1.8405929985979763, -8.804627075302536) = 8.994956393537345; returns 8.994956393537347
+    check("ganita_f64_hypot", 0, 4610968113115273502, (0 - 4602225854398083823), 4621253328337526981);
+    # ganita_f64_hypot(2.2790780438614044, 3.7822437635681583) = 4.415831135478501; returns 4.415831135478502
+    check("ganita_f64_hypot", 0, 4612314446314558658, 4615699274602132378, 4616657802291455907);
+    # ganita_f64_hypot(-7.973794251239803, -4.054647722800862) = 8.94547723249683; returns 8.945477232496831
+    check("ganita_f64_hypot", 0, (0 - 4602708324222734759), (0 - 4607120890934006756), 4621225474046123897);
+    # ganita_f64_hypot(-2.759782707811864, 6.42940988983522) = 6.996692942086877; returns 6.996692942086878
+    check("ganita_f64_hypot", 0, (0 - 4609975139867495875), 4618924890423406424, 4619563594359089964);
+    # _f64_exp_polyfill(460.5961076253285) = 1.0823006712431007e+200; returns 1.0823006712431005e+200
+    check("_f64_exp_polyfill", 1, 4646810508608289514, 0, 7599436788855159513);
+    # _f64_exp_polyfill(606.7486533382659) = 3.2180445125258347e+263; returns 3.218044512525834e+263
+    check("_f64_exp_polyfill", 1, 4648548233414844197, 0, 8549081642038086521);
+    # _f64_exp_polyfill(479.118662963539) = 1.1983715826737632e+208; returns 1.1983715826737634e+208
+    check("_f64_exp_polyfill", 1, 4647136360847817304, 0, 7719919365762640349);
+    # _f64_exp_polyfill(36.36106478771628) = 6185998258905495.0; returns 6185998258905494.0
+    check("_f64_exp_polyfill", 1, 4630314182241647939, 0, 4843051998054818199);
+    # _f64_exp_polyfill(-660.8903486529473) = 9.527269204557523e-288; returns 9.527269204557524e-288
+    check("_f64_exp_polyfill", 1, (0 - 4574347568051563630), 0, 312778247272818719);
+    # _f64_exp_polyfill(344.0675279054535) = 2.6707225381459006e+149; returns 2.670722538145901e+149
+    check("_f64_exp_polyfill", 1, 4644760516154365912, 0, 6842343332308107683);
+    # _f64_exp_polyfill(64.90095645276756) = 1.5350667246691886e+28; returns 1.5350667246691888e+28
+    check("_f64_exp_polyfill", 1, 4634267415738380400, 0, 5028494259782875787);
+    # _f64_exp_polyfill(-655.4585925590042) = 2.1774597483141102e-285; returns 2.1774597483141106e-285
+    check("_f64_exp_polyfill", 1, (0 - 4574395346283439899), 0, 348106488835458227);
+    # _f64_sin_polyfill(-8.497368332491419) = -0.8000686409297747; returns -0.8000686409297748
+    check("_f64_sin_polyfill", 2, (0 - 4602398825693037632), 0, (0 - 4617990439643175087));
+    # _f64_sin_polyfill(7.4083754926838585) = 0.9023495813041317; returns 0.9023495813041318
+    check("_f64_sin_polyfill", 2, 4620027107704455839, 0, 4606302862021514837);
+    # _f64_sin_polyfill(-8.358871258565424) = -0.8752278695392169; returns -0.875227869539217
+    check("_f64_sin_polyfill", 2, (0 - 4602476792614353259), 0, (0 - 4617313465495257211));
+    # _f64_sin_polyfill(8.15372673268553) = 0.9554117865700447; returns 0.9554117865700448
+    check("_f64_sin_polyfill", 2, 4620779758139133826, 0, 4606780803877240882);
+    # _f64_sin_polyfill(7.432983859976263) = 0.912681633088093; returns 0.9126816330880931
+    check("_f64_sin_polyfill", 2, 4620054814262897906, 0, 4606395924870643279);
+    # _f64_sin_polyfill(1.2544619476346308) = 0.9503821199154692; returns 0.9503821199154691
+    check("_f64_sin_polyfill", 2, 4608328413532564702, 0, 4606735500667498194);
+    # _f64_sin_polyfill(8.23217954992408) = 0.9293315571546098; returns 0.9293315571546097
+    check("_f64_sin_polyfill", 2, 4620823923148944038, 0, 4606545894054286703);
+    # _f64_sin_polyfill(-7.194047709655658) = -0.7900327418864183; returns -0.7900327418864184
+    check("_f64_sin_polyfill", 2, (0 - 4603586240781265206), 0, (0 - 4618080834985559063));
+    # _f64_cos_polyfill(-4.096349343131919) = -0.5778073584333853; returns -0.5778073584333854
+    check("_f64_cos_polyfill", 3, (0 - 4607073939083560832), 0, (0 - 4619992391301234343));
+    # _f64_cos_polyfill(3.7822437635681583) = -0.801706747978944; returns -0.8017067479789441
+    check("_f64_cos_polyfill", 3, 4615699274602132378, 0, (0 - 4617975684886582623));
+    # _f64_cos_polyfill(5.768784055556426) = 0.8705874707220425; returns 0.8705874707220423
+    check("_f64_cos_polyfill", 3, 4618181091858134099, 0, 4606016774362750842);
+    # _f64_cos_polyfill(-9.14643233161872) = -0.9615113176546208; returns -0.961511317654621
+    check("_f64_cos_polyfill", 3, (0 - 4602033435144961467), 0, (0 - 4616536293285695662));
+    # _f64_cos_polyfill(-7.101213710088963) = 0.6836614053813764; returns 0.6836614053813765
+    check("_f64_cos_polyfill", 3, (0 - 4603690762572729176), 0, 4604333094046322729);
+    # _f64_cos_polyfill(-7.194047709655658) = 0.6130646513602199; returns 0.6130646513602198
+    check("_f64_cos_polyfill", 3, (0 - 4603586240781265206), 0, 4603697215016116235);
+    # _f64_cos_polyfill(1.0279833918985948) = 0.5165466330764378; returns 0.5165466330764379
+    check("_f64_cos_polyfill", 3, 4607308444793344482, 0, 4602827857993761475);
+    # _f64_cos_polyfill(-2.6741316193679054) = -0.8927152760620453; returns -0.8927152760620454
+    check("_f64_cos_polyfill", 3, (0 - 4610168008972495920), 0, (0 - 4617155952940257439));
+    # ganita_f64_pow(151.40686397738367, -1.292861218158837) = 0.0015183585876191198; returns 0.00151835858761912
+    check("ganita_f64_pow", 4, 4639531172003223825, (0 - 4614870688381786992), 4564645015968424203);
+    # ganita_f64_pow(1348.6313471396272, -7.726361865014626) = 6.566170433374852e-25; returns 6.566170433374853e-25
+    check("ganita_f64_pow", 4, 4653646158837404797, (0 - 4602986908323335534), 4245037175808996989);
+    # ganita_f64_pow(0.11475868616073746, 5.988660952214289) = 2.340855152900247e-06; returns 2.3408551529002476e-06
+    check("ganita_f64_pow", 4, 4592933655482861327, 4618428651235598032, 4522637614210261901);
+    # ganita_f64_pow(0.0015630713702823634, 0.5979072235043486) = 0.021001951938132774; returns 0.021001951938132778
+    check("ganita_f64_pow", 4, 4564851217283077266, 4603560689043229040, 4581710621915472117);
+    # ganita_f64_pow(0.03819008806987716, 4.309637314599229) = 7.739655851647308e-07; returns 7.739655851647307e-07
+    check("ganita_f64_pow", 4, 4585664592760618278, 4616538238678420672, 4515413125274419529);
+    # ganita_f64_pow(49.37496591327116, 5.598253561766015) = 3024687588.9682145; returns 3024687588.968214
+    check("ganita_f64_pow", 4, 4632145725999763109, 4617989091591061648, 4748633637247712157);
+    # ganita_f64_pow(0.3019447974841813, -6.603212300842629) = 2717.370096540633; returns 2717.3700965406333
+    check("ganita_f64_pow", 4, 4599110973827650795, (0 - 4604251462313007119), 4658193975109956803);
+    # ganita_f64_pow(0.38000562402354, 5.477541739185545) = 0.004992088984463422; returns 0.004992088984463423
+    check("ganita_f64_pow", 4, 4600517192664910350, 4617853182161263494, 4572405508896781779);
+    # ganita_f64_atan2(-1.6007258533436577, -0.3834110035916112) = -1.8058904413857773; returns -1.805890441385777 (x86_64)
+    check("ganita_f64_atan2", 5, (0 - 4613484189325488080), (0 - 4622793498325250176), (0 - 4612560210163231969));
+    # ganita_f64_atan2(3.418217139927222, -2.1283620437214275) = 2.127705896596282; returns 2.1277058965962814 (x86_64)
+    check("ganita_f64_atan2", 5, 4614879559518841248, (0 - 4611396972801251736), 4611973586541549919);
+    # ganita_f64_atan2(5.450363910498137, -1.292861218158837) = 1.8036981885430183; returns 1.803698188543018 (x86_64)
+    check("ganita_f64_atan2", 5, 4617822582646476156, (0 - 4614870688381786992), 4610801953662458088);
+    # ganita_f64_atan2(-5.5528960925661615, 9.534797296950131) = -0.5273644902886343; returns -0.5273644902886342 (x86_64)
+    check("ganita_f64_atan2", 5, (0 - 4605434013234060892), 4621557231748958128, (0 - 4620446740265594742));
+    # ganita_f64_atan2(-5.8556829599112525, -1.0890117524853764) = -1.7546708471440746; returns -1.7546708471440744 (x86_64)
+    check("ganita_f64_atan2", 5, (0 - 4605093105528323884), (0 - 4615788744759433664), (0 - 4612790882708772969));
+    # ganita_f64_atan2(-8.058445567295326, -2.5060394112951485) = -1.8722985444775884; returns -1.8722985444775881 (x86_64)
+    check("ganita_f64_atan2", 5, (0 - 4602645917243260326), (0 - 4610546518975316096), (0 - 4612261134654893307));
+    # ganita_f64_atan2(5.879021451397275, -5.812193282534299) = 2.350478451050617; returns 2.3504784510506167 (x86_64)
+    check("ganita_f64_atan2", 5, 4618305208131841884, (0 - 4605142070552031212), 4612475225738164378);
+    # ganita_f64_atan2(8.79911471420893, -3.2029389787550278) = 1.9198946045377865; returns 1.9198946045377863 (x86_64)
+    check("ganita_f64_atan2", 5, 4621143079273271098, (0 - 4608977240659152610), 4611325255798233913);
+    fmt_int(old_wrong);
+    println(" of 48 rows wrong from the functions as named (they keep their bits)");
+    fmt_int(wrong);
+    println(" rows wrong from the correctly rounded tier");
+    return wrong;
+}
+
+var r = main();
+sys_exit_group(r);

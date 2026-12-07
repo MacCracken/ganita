@@ -1,0 +1,60 @@
+# Repro for 2026-11-11-mat-inv-allocates-per-call.md (pravash's ledger L7).
+#
+# SPH's MLS gradient correction inverts one 3×3 moment matrix per particle per step. ganita_mat_inv allocates its
+# LU copy, its pivots and the result on every call, and the bump heap never gets them back.
+#
+# Build and run from the ganita repo root:
+#   cyrius build docs/development/issues/repros/2026-11-11-mat-inv-allocates-per-call.cyr /tmp/matinv
+#   /tmp/matinv; echo "exit=$?"
+#
+# Exit 1 while a call grows the global heap; exit 0 once an inverse can be written into caller storage (and this
+# repro is switched to it).
+#
+# 1.3.0: switched. ganita_mat_inv_into(m, out, scratch) writes the inverse into caller storage and takes no memory; the
+# repro gates on it, and still prints ganita_mat_inv's bytes, which it allocates by contract (it returns a new matrix).
+# Includes dist/ganita.cyr, the release bundle, where it included the stdlib fold lib/ganita.cyr (1.2.15 until cyrius
+# refolds).
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/alloc.cyr"
+include "lib/math.cyr"
+include "dist/ganita.cyr"
+
+fn put(s: cstring): i64 {
+    print(s, strlen(s));
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var m = ganita_mat_new(3, 3);
+    ganita_mat_set(m, 0, 0, 2.0);
+    ganita_mat_set(m, 1, 1, 3.0);
+    ganita_mat_set(m, 2, 2, 4.0);
+    ganita_mat_set(m, 0, 1, 0.5);
+    ganita_mat_set(m, 1, 0, 0.5);
+    var calls = 1000;
+    var sink = 0;
+    var before = alloc_used();
+    for (var k = 0; k < calls; k = k + 1) { sink = ganita_mat_inv(m); }
+    var per = (alloc_used() - before) / calls;
+    put("ganita_mat_inv, 3x3: ");
+    fmt_int(per);
+    println(" B of global heap per call (it returns a new matrix)");
+    var out = ganita_mat_new(3, 3);
+    var scratch = alloc(ganita_mat_inv_scratch_bytes(3));
+    before = alloc_used();
+    for (var k2 = 0; k2 < calls; k2 = k2 + 1) { sink = ganita_mat_inv_into(m, out, scratch); }
+    var per2 = (alloc_used() - before) / calls;
+    put("ganita_mat_inv_into, 3x3: ");
+    fmt_int(per2);
+    println(" B of global heap per call");
+    if (per2 > 0) { return 1; }
+    return 0;
+}
+
+var rc = main();
+sys_exit_group(rc);

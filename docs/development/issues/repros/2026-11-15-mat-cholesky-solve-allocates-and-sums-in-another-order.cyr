@@ -1,0 +1,63 @@
+# Repro for 2026-11-15-mat-cholesky-solve-allocates-and-sums-in-another-order.md (pramana's ledger L4).
+#
+# ganita_mat_cholesky_solve allocates its forward-substitution scratch (n words) on every call, and the bump heap never
+# gets it back. pramana solves with one factor per MVN log-density, per Kalman-style update and per Newton step.
+#
+# Build and run from the ganita repo root:
+#   cyrius build docs/development/issues/repros/2026-11-15-mat-cholesky-solve-allocates-and-sums-in-another-order.cyr /tmp/cholsolve
+#   /tmp/cholsolve; echo "exit=$?"
+#
+# Exit 1 while a solve grows the global heap; exit 0 once it can take caller scratch (and this repro is switched to it).
+#
+# 1.3.0: cholesky_solve now solves in out_x and takes no memory at all, so the call below is unchanged and measures
+# 0 B. Includes dist/ganita.cyr, the release bundle, where it included the stdlib fold lib/ganita.cyr (1.2.15 until
+# cyrius refolds).
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/alloc.cyr"
+include "lib/math.cyr"
+include "dist/ganita.cyr"
+
+fn put(s: cstring): i64 {
+    print(s, strlen(s));
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var n = 8;
+    var m = ganita_mat_new(n, n);
+    var l = ganita_mat_new(n, n);
+    for (var i = 0; i < n; i = i + 1) {
+        for (var j = 0; j < n; j = j + 1) {
+            var v: f64 = 0.5;
+            if (i == j) { v = 9.0; }
+            ganita_mat_set(m, i, j, v);
+        }
+    }
+    if (ganita_mat_cholesky(m, l) != 1) {
+        println("cholesky refused the SPD matrix");
+        return 2;
+    }
+    var b = alloc(n * 8);
+    var x = alloc(n * 8);
+    for (var k = 0; k < n; k = k + 1) {
+        var one: f64 = 1.0;
+        store64(b + k * 8, one);
+    }
+    var calls = 1000;
+    var before = alloc_used();
+    for (var c = 0; c < calls; c = c + 1) { ganita_mat_cholesky_solve(l, b, x); }
+    var per = (alloc_used() - before) / calls;
+    put("ganita_mat_cholesky_solve, n = 8: ");
+    fmt_int(per);
+    println(" B of global heap per call, never returned");
+    if (per > 0) { return 1; }
+    return 0;
+}
+
+var rc = main();
+sys_exit_group(rc);

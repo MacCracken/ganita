@@ -19,7 +19,9 @@
 # The failure returns matter. Since 1.2.2 the decompositions also report an
 # allocation failure distinctly: -1 from the status functions, and NaN from
 # ganita_mat_det, because det already uses 0.0 to mean "singular" and must not
-# overload it to mean "the run failed".
+# overload it to mean "the run failed". From 1.3.0 lu_solve and cholesky_solve
+# take no memory at all (y lives in x), so their only failure is -2, a bad
+# argument; a program that factors once can solve as often as it likes.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -87,7 +89,7 @@ fn main(): i64 {
     if (sign == 0) { println("LU: singular"); return 1; }
     var x1 = alloc(16);
     if (x1 == 0) { println("alloc refused"); return 1; }
-    if (ganita_mat_lu_solve(lu, piv, b, x1) != 0) { println("lu_solve: allocation failed"); return 1; }
+    if (ganita_mat_lu_solve(lu, piv, b, x1) != 0) { println("lu_solve: bad factors"); return 1; }
     show_vec("LU        x =", x1, 2);
 
     # --- route 2: Cholesky ------------------------------------------------
@@ -99,7 +101,7 @@ fn main(): i64 {
     if (ganita_mat_cholesky(a, l) != 1) { println("Cholesky: not positive-definite"); return 1; }
     var x2 = alloc(16);
     if (x2 == 0) { println("alloc refused"); return 1; }
-    if (ganita_mat_cholesky_solve(l, b, x2) != 0) { println("cholesky_solve: allocation failed"); return 1; }
+    if (ganita_mat_cholesky_solve(l, b, x2) != 0) { println("cholesky_solve: bad factor"); return 1; }
     show_vec("Cholesky  x =", x2, 2);
 
     # --- route 3: Gaussian elimination on [A|b] ---------------------------

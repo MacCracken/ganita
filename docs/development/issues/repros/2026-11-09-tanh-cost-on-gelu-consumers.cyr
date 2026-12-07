@@ -1,0 +1,119 @@
+# ganita_f64_tanh costs about 2.2x what 1.2.4's form did, across the range a GELU activation feeds it.
+#
+# 1.2.11 routed tanh through the private fdlibm port _gn_expm1 for 2^-26 <= |x| <= 20, so that it
+# would no longer cancel. That cut the worst error from 3.36e7 ulp to 2.18 ulp, and the 1.2.11
+# CHANGELOG records the cost ("sinh / tanh roughly double at 1 <= |x| < 22, 55 -> ~110 ns").
+# This harness measures that cost per band against 1.2.4's body, copied verbatim below as
+# tanh_124 (two f64_exp builtins and a quotient), and also times the two pieces it is built
+# from: one _gn_expm1 call and one f64_exp builtin call. The CPU is whatever this runs on, so
+# the absolute ns are machine-dependent. The ratios are the portable numbers.
+#
+# Not self-proving: this is a cost report, not a wrong answer. It exits 0. The "bit-diff" column
+# counts the inputs where 1.2.15 and 1.2.4 disagree in any bit. That is evidence the two forms
+# differ, not a verdict on which is right: 1.2.11 measured the new form as the more accurate one.
+#
+# Filed with docs/development/issues/2026-11-09-tanh-cost-on-gelu-consumers.md.
+#
+# Build and run from the ganita repo root:
+#   cyrius build docs/development/issues/repros/2026-11-09-tanh-cost-on-gelu-consumers.cyr /tmp/tanhcost
+#   /tmp/tanhcost
+#
+# 1.3.0: a tanh_fast column, ganita_f64_tanh_fast, the opt-in form ADR 0007 adds (ganita_f64_tanh keeps its bits).
+# Pinned to one core on the filing's machine: 52-54 ns over [-3, 3], 37 ns on [0.001, 1), 62 ns from 1 to 20,
+# against tanh's 96-104 ns. Includes dist/ganita.cyr, the release bundle, where it included the stdlib fold
+# lib/ganita.cyr (1.2.15 until cyrius refolds).
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/alloc.cyr"
+include "lib/math.cyr"
+include "dist/ganita.cyr"
+include "lib/bench.cyr"
+
+# ganita 1.2.4's ganita_f64_tanh, verbatim apart from the name.
+fn tanh_124(x): i64 {
+    if (_f64_is_nan_pat(x) == 1) { return x; }
+    if (f64_lt(f64_abs(x), _F64_TINY) == 1) { return x; }
+    if (f64_gt(x, f64_from(20)) == 1) { return f64_from(1); }
+    if (f64_lt(x, f64_from(0 - 20)) == 1) { return f64_from(0 - 1); }
+    var ex = f64_exp(x);
+    var enx = f64_exp(f64_neg(x));
+    var s = f64_sub(ex, enx);
+    var c = f64_add(ex, enx);
+    return f64_div(s, c);
+}
+
+var N = 2000000;
+
+# Total ns for N calls of `mode` over x = lo + i*(hi-lo)/N, i = 0..N-1.
+# mode 0 = loop only (subtracted), 1 = ganita_f64_tanh, 2 = tanh_124,
+# 3 = _gn_expm1(2x) (the call 1.2.15 makes), 4 = f64_exp(x) (one builtin call),
+# 5 = ganita_f64_tanh_fast (1.3.0).
+fn run(mode, lo, hi): i64 {
+    var step = f64_div(f64_sub(hi, lo), f64_from(N));
+    var acc = 0;
+    var t0 = now_ns();
+    var i = 0;
+    while (i < N) {
+        var x = f64_add(lo, f64_mul(step, f64_from(i)));
+        var y = x;
+        if (mode == 1) { y = ganita_f64_tanh(x); }
+        elif (mode == 2) { y = tanh_124(x); }
+        elif (mode == 3) { y = _gn_expm1(f64_add(x, x)); }
+        elif (mode == 4) { y = f64_exp(x); }
+        elif (mode == 5) { y = ganita_f64_tanh_fast(x); }
+        acc = acc ^ y;
+        i = i + 1;
+    }
+    var t1 = now_ns();
+    if (acc == 1) { print(" ", 1); }   # keep the loop observable
+    return t1 - t0;
+}
+
+# Print v/10 with one decimal.
+fn tenths(v) {
+    fmt_int(v / 10);
+    print(".", 1);
+    fmt_int(v % 10);
+}
+
+fn band(label, lo, hi) {
+    var base = run(0, lo, hi);
+    var tn = (run(1, lo, hi) - base) * 10 / N;      # ns x10
+    var to = (run(2, lo, hi) - base) * 10 / N;
+    var te = (run(3, lo, hi) - base) * 10 / N;
+    var tx = (run(4, lo, hi) - base) * 10 / N;
+    var tf = (run(5, lo, hi) - base) * 10 / N;
+    var step = f64_div(f64_sub(hi, lo), f64_from(N));
+    var diff = 0;
+    var i = 0;
+    while (i < N) {
+        var x = f64_add(lo, f64_mul(step, f64_from(i)));
+        if (ganita_f64_tanh(x) != tanh_124(x)) { diff = diff + 1; }
+        i = i + 1;
+    }
+    print(label, strlen(label));
+    print("  tanh 1.2.15 ", 14); tenths(tn);
+    print(" ns   1.2.4 ", 12); tenths(to);
+    print(" ns   ratio x", 13);
+    if (to > 0) { tenths(tn * 10 / to); } else { print("?", 1); }
+    print("   expm1 ", 9); tenths(te);
+    print(" ns   f64_exp ", 14); tenths(tx);
+    print(" ns   tanh_fast ", 16); tenths(tf);
+    print(" ns   bit-diff ", 15); fmt_int(diff * 100 / N);
+    println("%");
+}
+
+fn main(): i64 {
+    println("ganita_f64_tanh cost per band (net of loop overhead, N = 2,000,000 per cell)");
+    band("[-3, 3]     (GELU)", f64_from(0 - 3), f64_from(3));
+    band("[0.001, 1)  (expm1(-2|x|))", f64_div(f64_from(1), f64_from(1000)), f64_from(1));
+    band("[1, 3)      (expm1(2|x|))", f64_from(1), f64_from(3));
+    band("[3, 20)     (expm1(2|x|))", f64_from(3), f64_from(20));
+    return 0;
+}
+
+var _r = main();
+syscall(SYS_EXIT, 0);

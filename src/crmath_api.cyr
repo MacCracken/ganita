@@ -1,0 +1,650 @@
+# ganita crmath_api — the correctly rounded (CR) tier: `ganita_f64_<f>_cr` and `ganita_f32_<f>_cr` (1.3.0).
+#
+# WHAT IT IS. An opt-in tier beside ganita's existing math: sixteen functions, each the IEEE-754
+# round-to-nearest-even of the exact mathematical value for EVERY argument (subnormal results, overflow and the
+# C99 Annex F special values included), with the same bits on every target. The existing `ganita_f64_*`,
+# `ganita_f32_*` and stdlib `f64_*` functions keep their bits; a consumer that wants the correctly rounded value
+# calls the `_cr` name. Requested in docs/development/issues/2026-11-09-correctly-rounded-exp-sin-cos-hypot.md by
+# the consumers that had each written or vendored a private copy (impetus, kimiya, pravash, ushma, soorat, pramana,
+# rasayan, sharira, bodh; jantu at binary32 too).
+#
+# WHERE IT COMES FROM. The work is in src/crmath.cyr and src/crmath_data.cyr, vendored by scripts/vendor_crmath.py
+# from verified sibling code at its git tags (kimiya 2.0.1: exp, expm1, ln, log10, pow, sin, cos, sincos, atan2,
+# acos; pramana 2.0.1: log1p, tan, log2; ushma 2.0.0: tanh; impetus 2.0.0: hypot; sharira 2.1.1 and jantu 2.0.1: the
+# binary32 narrowing). This file is ganita's own: the public names, asin in both formats (no sibling had one: its
+# section below builds it from kimiya's acos pieces), and the binary32 functions none of the siblings had (expm1,
+# log2, log10, tan, tanh, hypot). Only + − × ÷, f64_sqrt, f64_floor and integer operations: no x87, no
+# stdlib polyfill, so x86_64 and aarch64 give identical bits (scripts/oracle/cr_verify.py checks it).
+#
+# CALLING CONVENTION. The binary64 functions are typed for typed-code ports: `x: f64` parameters and an `: f64`
+# return (`ganita_f64_sincos_cr`: `(f64, f64)`). ganita's untyped bit-pattern style works unchanged, because a
+# value crosses a typed boundary by its bits, never by conversion: an untyped i64 argument holding an f64's bit
+# pattern lands in the parameter as that f64, and an untyped binding of the result receives the result's bit
+# pattern. So `var y = ganita_f64_exp_cr(xb)` with xb holding bits gives the bits of RN(e^x), and
+# `var y: f64 = ganita_f64_exp_cr(x)` with `x: f64` gives the f64. (Pass a variable or an f64 expression, not a
+# bare integer literal: the compiler warns that a literal keeps its integer bits.) The binary32 functions take
+# `x: f32` parameters and return the binary32 bit pattern in the low 32 bits of an i64, as the rest of ganita's
+# f32 tier does (src/math_f32.cyr); a parameter accepts a typed f32 or an untyped bit pattern alike.
+# tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
+#
+# ACCURACY, binary64. kimiya's, pramana's and ushma's functions are two-phase (Ziv): a fast path with a proven
+# error bound and a rounding test, then a triple-double accurate path (below 2^-135 relative by its operation
+# count, measured 2^-150), past the hardest-to-round cases known (Lefèvre–Muller: 2^-113 for exp, 2^-118 for ln)
+# or expected over 2^64 arguments (about 2^-117). exp, ln, sin, cos, tan, acos, asin, atan2, expm1, log1p, tanh are
+# transcendental at every algebraic argument where they are not trivially exact, so they have no ties; log2 and
+# log10 are exact only at powers of 2 and 10; pow's exact and midpoint cases are found in integer arithmetic before
+# its accurate path rounds. impetus's hypot decides undecided cases exactly (x² + y² against the candidate's
+# midpoints' squares in 364-bit fixed point), so its exact ties round to even. Evidence: each sibling's MPFR
+# sweeps (about 10^6 arguments per function, the accurate path forced on 10^5 more, on x86_64, PE and aarch64;
+# impetus 404,234 hypot pairs with 4,134 exact midpoints) and ganita's own run of scripts/oracle/cr_verify.py on
+# x86_64 and aarch64. As for every library without a worst-case table, pow's correct rounding at a pair within
+# 2^-130 of a rounding boundary is argued, not enumerated (src/crmath.cyr's pow section).
+#
+# ACCURACY, binary32. y = RN64(f(x)) is within half a binary64 ulp of v = f(x), and every binary32 midpoint (the
+# subnormal ones and the one between f32::MAX and 2^128 included) is a binary64 value; RN64 is monotone and fixes
+# those values, so narrowing y (`f32_from`, nearest even) gives RN32(v) unless y IS a midpoint. Then v lies on
+# one side of y or is y, and a side function says which (`_gcr_f32_is_mid` and `_gcr_f32_pick`, sharira's; a tie
+# keeps the nearest even). For a one-argument function the midpoint arguments are a finite list, and
+# scripts/oracle/f32_midpoints.py enumerates it over all 2^32 inputs and checks each tie-break against MPFR
+# (scripts/oracle/f32_midpoints.tsv; tests/crmath.tcyr asserts every row and every side function's sign): that is a
+# proof by exhaustion, given the binary64 function's correct rounding. Per function:
+# - exp, expm1, log2, tanh: no binary32 argument has a midpoint binary64 result, so narrowing alone is correct.
+# - ln 8, log1p 11, log10 4, sin 4, cos 8 (sincos both), tan 2, acos 2 midpoint arguments, each tie-broken by the
+#   function's triple-double accurate path stopped before its rounding (`_gcr_<f>_side`) and checked against MPFR.
+#   The ln, log1p, sin, cos and acos lists equal sharira's and jantu's independent scans; expm1, log2, log10, tan
+#   and tanh are new.
+# - hypot: the tie-break is exact (x² + y² against m², all exact in binary64): correct for every pair, ties to even.
+# - pow and atan2 (two arguments, 2^64 pairs, not enumerable): exact results are found exactly (`_gcr_pow_exact`;
+#   atan2's exact tiny quotient on a subnormal midpoint rounds toward zero), and an inexact value on a midpoint is
+#   settled by the accurate path (below 2^-130 relative for pow, 2^-135 for atan2). That is correct unless x^y or
+#   atan2(y, x) lies within that bound of a binary32 midpoint without being one: the binary64 pow's own standing
+#   assumption, met by every pair checked (jantu's powf scan over every base at its exponents, sharira's 216,202
+#   atan2f arguments, scripts/oracle/cr_verify.py's dense and near-midpoint-screened sweeps), not proven for all.
+
+# ================================================================
+# binary64
+# ================================================================
+
+# e^x, correctly rounded. exp(±0) = 1, exp(+∞) = +∞, exp(−∞) = +0, NaN for NaN; x above 709.782712893384
+# overflows to +∞, below −745.1332191019411 rounds to +0; subnormal results rounded once. (kimiya's `_km_cr_exp`.)
+#must_use
+fn ganita_f64_exp_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_exp(x);
+    return r;
+}
+
+# e^x − 1, correctly rounded, with no cancellation near 0. ±0 → ±0, +∞ → +∞, −∞ → −1, NaN for NaN; x above
+# 709.782712893384 overflows, below −37.42994775023704 rounds to −1. (kimiya's `_km_cr_expm1`.)
+#must_use
+fn ganita_f64_expm1_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_expm1(x);
+    return r;
+}
+
+# ln x, correctly rounded. ln(1) = +0, ln(±0) = −∞, ln(+∞) = +∞, NaN for NaN and x < 0 (−∞ included).
+# (kimiya's `_km_cr_ln`.)
+#must_use
+fn ganita_f64_ln_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_ln(x);
+    return r;
+}
+
+# ln(1 + x), correctly rounded, with no rounding of 1 + x. log1p(±0) = ±0, log1p(−1) = −∞, log1p(+∞) = +∞, NaN for
+# NaN and x < −1. (pramana's `_pmn_cr_log1p`.)
+#must_use
+fn ganita_f64_log1p_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_log1p(x);
+    return r;
+}
+
+# log2 x, correctly rounded. log2(2^k) = k exactly, log2(±0) = −∞, log2(+∞) = +∞, NaN for NaN and x < 0.
+# (pramana's `_pmn_cr_log2`.)
+#must_use
+fn ganita_f64_log2_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_log2(x);
+    return r;
+}
+
+# log10 x, correctly rounded. log10(10^k) = k exactly (k = 0 … 22), log10(1) = +0, log10(±0) = −∞,
+# log10(+∞) = +∞, NaN for NaN and x < 0. (kimiya's `_km_cr_log10`.)
+#must_use
+fn ganita_f64_log10_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_log10(x);
+    return r;
+}
+
+# sin x, correctly rounded over the whole double range (Cody–Waite reduction below 2^20, Payne–Hanek above).
+# sin(±0) = ±0, NaN for NaN and ±∞. (kimiya's `_km_cr_sin`.)
+#must_use
+fn ganita_f64_sin_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_sin(x);
+    return r;
+}
+
+# cos x, correctly rounded over the whole double range. cos(±0) = 1, NaN for NaN and ±∞. (kimiya's `_km_cr_cos`.)
+#must_use
+fn ganita_f64_cos_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_cos(x);
+    return r;
+}
+
+# (sin x, cos x), each correctly rounded (the same bits as ganita_f64_sin_cr and ganita_f64_cos_cr), sharing one
+# reduction. (kimiya's `_km_cr_sincos`.)
+#must_use
+fn ganita_f64_sincos_cr(x: f64): (f64, f64) {
+    var s, c = _gcr_cr_sincos(x);
+    return (s, c);
+}
+
+# tan x, correctly rounded over the whole double range: sin|x|/cos|x| in double-double with a rounding test, else
+# in triple-double. tan(±0) = ±0, NaN for NaN and ±∞; never infinite (no double is within 2^-61 of a multiple of
+# π/2). (pramana's `_pmn_cr_tan`.)
+#must_use
+fn ganita_f64_tan_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_tan(x);
+    return r;
+}
+
+# acos x in [0, π], correctly rounded. acos(1) = +0, acos(−1) = π and acos(±0) = π/2 (rounded), NaN for NaN and
+# |x| > 1. (kimiya's `_km_cr_acos`.)
+#must_use
+fn ganita_f64_acos_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_acos(x);
+    return r;
+}
+
+# asin x in [−π/2, π/2], correctly rounded. asin(±0) = ±0 (as every |x| < 2^-26, which rounds to x), asin(±1) =
+# ±π/2 (rounded), NaN for NaN and |x| > 1. ganita's own (1.3.0), on kimiya's atan core: see _gcr_cr_asin.
+#must_use
+fn ganita_f64_asin_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_asin(x);
+    return r;
+}
+
+# atan2(y, x), the angle of the point (x, y) in [−π, π], correctly rounded; y first, as ganita_f64_atan2. The C99
+# Annex F special values (signed zeros, ±π and ±π/2 on the axes, ±π/4 and ±3π/4 at infinities); a quotient whose
+# atan lands on a subnormal midpoint rounds toward zero. (kimiya's `_km_cr_atan2`.)
+#must_use
+fn ganita_f64_atan2_cr(y: f64, x: f64): f64 {
+    var r: f64 = _gcr_cr_atan2(y, x);
+    return r;
+}
+
+# √(x² + y²), correctly rounded, with no intermediate overflow or underflow; an exact midpoint (a Pythagorean triple
+# with a 54-bit odd hypotenuse) rounds to even. +∞ when either is infinite (even with a NaN), else NaN when either
+# is NaN; |x| when y is 0. (impetus's `_im_cr_hypot`.)
+#must_use
+fn ganita_f64_hypot_cr(x: f64, y: f64): f64 {
+    var r: f64 = _gcr_im_hypot(x, y);
+    return r;
+}
+
+# x^y, correctly rounded, exact and midpoint results included (25^11.5 = 5^23 is a tie, rounded to even). The C99
+# Annex F special values: pow(x, ±0) = 1 and pow(+1, y) = 1 even for NaN, pow(−1, ±∞) = 1, a negative x with an
+# integer y takes its parity's sign (|y| ≥ 2^53 is even, so pow(−1, DBL_MAX) = 1), with a non-integer y NaN.
+# (kimiya's `_km_cr_pow`.)
+#must_use
+fn ganita_f64_pow_cr(x: f64, y: f64): f64 {
+    var r: f64 = _gcr_cr_pow(x, y);
+    return r;
+}
+
+# tanh x, correctly rounded: E/(E + 2) with E = expm1(2|x|). tanh(±0) = ±0, ±1 past 19.061547465398494 and at ±∞,
+# NaN for NaN. (ushma's `_us_cr_tanh`.)
+#must_use
+fn ganita_f64_tanh_cr(x: f64): f64 {
+    var r: f64 = _gcr_cr_tanh(x);
+    return r;
+}
+
+# ================================================================
+# asin, ganita's own (1.3.0), on kimiya's atan core
+# ================================================================
+#
+# No sibling had a verified correctly rounded asin (soorat asked for it at binary32), so this one is written here
+# from the pieces kimiya's acos is made of, with the numerator and denominator exchanged. asin x = atan2(x, s) with
+# s = √(1 − x²) ≥ 0, and asin is odd, so it is computed on |x| and re-signed (round to nearest is symmetric):
+#   |x| ≤ s (|x| ≤ 1/√2)   θ = atan(|x|/s)           the atan core's oct 0
+#   |x| > s                θ = π/2 − atan(s/|x|)     oct 2
+# Fast path: 1 − x² as a double-double, exact but for a rounding at 2^-106, and s by one Newton step from √ (2^-104
+# relative), operation for operation as `_gcr_acos_core` forms them; then `_gcr_atan_core` and its rounding test.
+# Accurate path: 1 − x² as an exact sum of four doubles, s by `_gcr_td_sqrt` (2^-150), `_gcr_atan_acc_td`, rounded
+# once (`_gcr_rn3`), as `_gcr_acos_acc_td` does. Why the atan core's bounds hold here as they do for acos:
+# - its preconditions: 0 < n ≤ d·(1 + 2^-50), since the branch compares |x| with the computed s; d in [1/2, 2), since
+#   d = s ≥ 1/√2 in oct 0 and d = |x| > 1/√2 in oct 2; and n ≥ 2^-62·d, since n = |x| ≥ 2^-26 in oct 0 and n = s ≥
+#   2^-26 in oct 2 (1 − x² ≥ 2^-53·(2 − 2^-53) for |x| ≤ 1 − 2^-53);
+# - s's error: 2^-104 (fast) or 2^-150 (accurate) relative in s moves n/d by the same relative amount and atan(n/d)
+#   by no more, since atan's condition number z/((1 + z²)·atan z) is at most 1. In oct 2 the result π/2 − θ is at
+#   least π/4 ≥ θ, so it moves by no more than that, relative. Both sit far inside the core's own budgets: 2^-69.44
+#   fast (tested against 2^-68.5) and 2^-149 accurate.
+# Special values: asin(±0) = ±0, and every |x| < 2^-26 returns x: asin x = x + x³/6 + …, with x³/6 < 2^-54.58·|x|
+# under half an ulp of x. asin(±1) = ±RN(π/2). NaN for a NaN (the NaN itself) and for |x| > 1, ±∞ included.
+# Exact cases: asin of an algebraic x ≠ 0 is transcendental (Lindemann–Weierstrass: sin of a nonzero algebraic number
+# is transcendental), so only asin(0) is exact and no result is a midpoint. Hard cases: Lefèvre and Muller's
+# published arcsin worst cases (scripts/oracle/cr_verify.py's HARD_ASIN) are test rows, and the accurate path's
+# 2^-149 is far past the 2^-117 expected of the hardest of 2^64 arguments.
+# Verified against MPFR by scripts/oracle/cr_verify.py on x86_64 and aarch64; binary32 by the exhaustive midpoint scan.
+
+# The special values of asin: (result, 1), or (0, 0) for 2^-26 ≤ |x| < 1.
+#must_use
+fn _gcr_asin_special(x: f64): (f64, i64) {
+    var ax = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+    if (ax > 0x7FF0000000000000) { return (x, 1); }
+    if (ax > 0x3FF0000000000000) {
+        var nan: f64 = _gcr_nan();
+        return (nan, 1);
+    }
+    if (ax == 0x3FF0000000000000) {
+        var p2: f64 = _GCR_CR_SC_PIO2H;
+        if (x < 0.0) { p2 = -p2; }
+        return (p2, 1);
+    }
+    if (ax < 0x3E50000000000000) { return (x, 1); }   # |x| < 2^-26, ±0 and the subnormals included
+    return (0.0, 0);
+}
+
+# s = √(1 − a²) = sh + sl for 2^-26 ≤ a < 1, to 2^-104 relative: `_gcr_acos_core`'s operations, unchanged.
+#must_use
+fn _gcr_asin_s(a: f64): (f64, f64) {
+    var wh: f64 = 0.0;
+    var wl: f64 = 0.0;
+    if (a >= 0.5) {
+        var u: f64 = 1.0 - a;                     # exact (Sterbenz)
+        var bh: f64 = 1.0 + a;                    # Fast2Sum(1, a)
+        var bl: f64 = a - (bh - 1.0);
+        var cu: f64 = 134217729.0 * u;            # (1 − a)·bh by Dekker's product
+        var u1: f64 = cu - (cu - u);
+        var u2: f64 = u - u1;
+        var cb: f64 = 134217729.0 * bh;
+        var b1: f64 = cb - (cb - bh);
+        var b2: f64 = bh - b1;
+        wh = u * bh;
+        var we: f64 = (((u1 * b1) - wh) + (u1 * b2) + (u2 * b1)) + (u2 * b2);
+        wl = we + (u * bl);
+    } else {
+        var cx: f64 = 134217729.0 * a;            # a² = p + pe (Dekker)
+        var x1: f64 = cx - (cx - a);
+        var x2: f64 = a - x1;
+        var p: f64 = a * a;
+        var pe: f64 = (((x1 * x1) - p) + (2.0 * (x1 * x2))) + (x2 * x2);
+        wh = 1.0 - p;                             # Fast2Sum(1, −p)
+        var we2: f64 = (1.0 - wh) - p;
+        wl = we2 - pe;
+    }
+    var sh: f64 = f64_sqrt(wh);                   # one Newton step
+    var cs: f64 = 134217729.0 * sh;
+    var s1: f64 = cs - (cs - sh);
+    var s2: f64 = sh - s1;
+    var sp2: f64 = sh * sh;
+    var spe: f64 = (((s1 * s1) - sp2) + (2.0 * (s1 * s2))) + (s2 * s2);
+    var sl: f64 = (((wh - sp2) - spe) + wl) / (2.0 * sh);
+    return (sh, sl);
+}
+
+# The fast core of asin for 2^-26 ≤ a < 1: (hi, lo, err) for asin a from the atan core.
+#must_use
+fn _gcr_asin_core(a: f64): (f64, f64, f64) {
+    var sh, sl = _gcr_asin_s(a);
+    if (a <= sh) {
+        var h1, l1, e1 = _gcr_atan_core(a, 0.0, sh, sl, 0);
+        return (h1, l1, e1);
+    }
+    var h2, l2, e2 = _gcr_atan_core(sh, sl, a, 0.0, 2);
+    return (h2, l2, e2);
+}
+
+# asin a for 2^-26 ≤ a < 1 as a triple-double at out[0..2] (the accurate path before its rounding).
+fn _gcr_asin_acc_td(a: f64, out) {
+    var w0: f64 = 0.0;
+    var w1: f64 = 0.0;
+    var w2: f64 = 0.0;
+    if (a >= 0.5) {                               # (1 − a)·(1 + a): four exact products
+        var u: f64 = 1.0 - a;
+        var bh, bl = _gcr_fast_two_sum(1.0, a);
+        var p0, e0 = _gcr_two_prod(u, bh);
+        var p1, e1 = _gcr_two_prod(u, bl);
+        var g0, g1, g2 = _gcr_td_add_d(p0, e0, 0.0, p1);
+        var h0, h1, h2 = _gcr_td_add_d(g0, g1, g2, e1);
+        w0 = h0;
+        w1 = h1;
+        w2 = h2;
+    } else {
+        var p, pe = _gcr_two_prod(a, a);
+        var k0, k1, k2 = _gcr_td_add_d(1.0, 0.0, 0.0, -p);
+        var m0, m1, m2 = _gcr_td_add_d(k0, k1, k2, -pe);
+        w0 = m0;
+        w1 = m1;
+        w2 = m2;
+    }
+    var sb: f64[3];
+    _gcr_td_sqrt(w0, w1, w2, &sb);
+    if (a <= sb[0]) {
+        _gcr_atan_acc_td(a, 0.0, 0.0, sb[0], sb[1], sb[2], 0, out);
+        return;
+    }
+    _gcr_atan_acc_td(sb[0], sb[1], sb[2], a, 0.0, 0.0, 2, out);
+}
+
+# asin x, correctly rounded (ganita_f64_asin_cr): the specials, then the fast path, then the accurate path.
+#must_use
+fn _gcr_cr_asin(x: f64): f64 {
+    var s, sp = _gcr_asin_special(x);
+    if (sp == 1) { return s; }
+    var a: f64 = f64_abs(x);
+    var hi, lo, err = _gcr_asin_core(a);
+    var u: f64 = hi + (lo - err);
+    var v: f64 = hi + (lo + err);
+    if (u != v) {
+        var rb: f64[3];
+        _gcr_asin_acc_td(a, &rb);
+        u = _gcr_rn3(rb[0], rb[1], rb[2]);
+    }
+    if (x < 0.0) { u = -u; }
+    return u;
+}
+
+# The fast path alone: (asin x, 1), or (0, 0) when its rounding test fails.
+#must_use
+fn _gcr_cr_asin_fast(x: f64): (f64, i64) {
+    var s, sp = _gcr_asin_special(x);
+    if (sp == 1) { return (s, 1); }
+    var a: f64 = f64_abs(x);
+    var hi, lo, err = _gcr_asin_core(a);
+    var u: f64 = hi + (lo - err);
+    var v: f64 = hi + (lo + err);
+    if (u != v) { return (0.0, 0); }
+    if (x < 0.0) { u = -u; }
+    return (u, 1);
+}
+
+# asin x by the accurate path alone.
+#must_use
+fn _gcr_cr_asin_acc(x: f64): f64 {
+    var s, sp = _gcr_asin_special(x);
+    if (sp == 1) { return s; }
+    var a: f64 = f64_abs(x);
+    var rb: f64[3];
+    _gcr_asin_acc_td(a, &rb);
+    var r: f64 = _gcr_rn3(rb[0], rb[1], rb[2]);
+    if (x < 0.0) { r = -r; }
+    return r;
+}
+
+# The sign of asin x − y for 2^-26 ≤ |x| < 1, by the accurate path before its rounding: asin x = −asin|x|, so the
+# side is taken at |x| against −y and negated. Outside that range asin is x itself or ±π/2 rounded, none of them a
+# binary32 midpoint (x is a binary32 value; RN64(π/2)'s low 29 fraction bits are not 0x10000000), so the narrowing
+# never asks there.
+#must_use
+fn _gcr_asin_side(x: f64, y: f64): i64 {
+    var a: f64 = f64_abs(x);
+    var buf: f64[3];
+    _gcr_asin_acc_td(a, &buf);
+    if (x < 0.0) {
+        var ny: f64 = -y;
+        var sn = _gcr_td_side0(buf[0], buf[1], buf[2], ny);
+        return 0 - sn;
+    }
+    var sp = _gcr_td_side0(buf[0], buf[1], buf[2], y);
+    return sp;
+}
+
+# ================================================================
+# binary32
+# ================================================================
+
+# e^x, correctly rounded to binary32, as bits: sharira's `_shar_cr_expf`. Its scan found no midpoint over all 2^32
+# inputs (ours agrees), so its tie-break (the accurate exp core's sign) is never taken.
+#must_use
+fn ganita_f32_exp_cr(x: f32): i64 {
+    return _gcr_cr_expf(x);
+}
+
+# ln x, correctly rounded to binary32, as bits: sharira's `_shar_cr_logf`, tie-broken by kimiya's accurate ln at its
+# eight midpoint arguments (3.08·10^-20, 0.01179, 9.473, 5.80·10^7, 2.35·10^8, 1.28·10^23, 3.99·10^23, 5.50·10^28).
+#must_use
+fn ganita_f32_ln_cr(x: f32): i64 {
+    return _gcr_cr_logf(x);
+}
+
+# ln(1 + x), correctly rounded to binary32, as bits: jantu's `_jnt_cr_log1pf_exact`, tie-broken by pramana's accurate
+# log1p at its eleven midpoint arguments.
+#must_use
+fn ganita_f32_log1p_cr(x: f32): i64 {
+    return _gcr_cr_log1pf_exact(x);
+}
+
+# sin x, correctly rounded to binary32, as bits: sharira's `_shar_cr_sinf`, tie-broken by kimiya's accurate
+# reduction and evaluation at its four midpoint arguments (±9,830.398, ±1.30·10^31).
+#must_use
+fn ganita_f32_sin_cr(x: f32): i64 {
+    return _gcr_cr_sinf(x);
+}
+
+# cos x, correctly rounded to binary32, as bits: sharira's `_shar_cr_cosf`, tie-broken at its eight midpoint
+# arguments (±3.45·10^15, ±1.10·10^19, ±1.73·10^20, ±2.64·10^35).
+#must_use
+fn ganita_f32_cos_cr(x: f32): i64 {
+    return _gcr_cr_cosf(x);
+}
+
+# (sin x, cos x), each correctly rounded to binary32, as bits (the same bits as ganita_f32_sin_cr and
+# ganita_f32_cos_cr), on one shared binary64 reduction: sharira's `_shar_cr_sincosf`.
+#must_use
+fn ganita_f32_sincos_cr(x: f32): (i64, i64) {
+    var s, c = _gcr_cr_sincosf(x);
+    return (s, c);
+}
+
+# acos x, correctly rounded to binary32, as bits: sharira's `_shar_cr_acosf`, tie-broken by kimiya's accurate acos at
+# its two midpoint arguments (1.59·10^-8 and 2.49·10^-4).
+#must_use
+fn ganita_f32_acos_cr(x: f32): i64 {
+    return _gcr_cr_acosf(x);
+}
+
+# asin x, correctly rounded to binary32, as bits: the correctly rounded binary64 asin, narrowed, and an argument
+# whose binary64 result is a binary32 midpoint settled by the accurate path's sign (_gcr_asin_side). ganita's own
+# (1.3.0), on sharira's method. The scan of all 2^32 arguments (scripts/oracle/f32_midpoints.tsv) finds two:
+# ±0.53213656 (0x3F083A1A), whose binary64 result 0x3FE1F4B650000000 is a midpoint with asin x just below it.
+#must_use
+fn ganita_f32_asin_cr(x: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var y: f64 = _gcr_cr_asin(xd);
+    if (_gcr_f32_is_mid(y) == 0) { return f32_from(y); }
+    var s = _gcr_asin_side(xd, y);
+    return _gcr_f32_pick(y, s);
+}
+
+# atan2(y, x), correctly rounded to binary32, as bits: sharira's `_shar_cr_atan2f`. A binary64 result on a binary32
+# midpoint is tie-broken by kimiya's accurate atan core after atan2's octant reduction; an exact tiny quotient on a
+# subnormal midpoint rounds toward zero (atan q < q: atan2f(3·2^-149, 2) is 0x00000001).
+#must_use
+fn ganita_f32_atan2_cr(y: f32, x: f32): i64 {
+    return _gcr_cr_atan2f(y, x);
+}
+
+# x^y, correctly rounded to binary32, as bits: sharira's `_shar_cr_powf` (jantu's method), tie-broken by kimiya's
+# exact-case test (`_gcr_pow_exact`) or its accurate ln and exp cores, on magnitudes.
+#must_use
+fn ganita_f32_pow_cr(x: f32, y: f32): i64 {
+    return _gcr_cr_powf(x, y);
+}
+
+# The sign of hypot(x, y) − m, exactly, for binary32 values x and y (widened) and m = RN64(hypot(x, y)) a binary32
+# midpoint: the sign of x² + y² − m². x² and y² are exact binary64 values (24-bit significands, so 48-bit squares,
+# between 2^-298 and 2^256), and so is m² (m has 25 significant bits). x² + y² = s + t exactly (TwoSum). s − m² is
+# exact by Sterbenz's lemma: m is within a binary64 ulp of √(x² + y²), so m² and s agree to a factor 1 ± 2^-50.
+# Then d = RN((s − m²) + t) has the sign of the exact (s − m²) + t: rounding to nearest is monotone and fixes 0,
+# and a sum of two doubles that rounds to 0 is 0 (an underflowing sum is exact). d = 0 is an exact tie (a
+# Pythagorean triple with a 25-bit odd hypotenuse, as 388131² + 16777180² = 16781669²), which rounds to even.
+#must_use
+fn _gcr_hypotf_side(x: f64, y: f64, m: f64): i64 {
+    var a: f64 = x * x;
+    var b: f64 = y * y;
+    var c: f64 = m * m;
+    var s, t = _gcr_two_sum(a, b);
+    var d0: f64 = s - c;
+    var d: f64 = d0 + t;
+    return _gcr_sign(d);
+}
+
+# √(x² + y²), correctly rounded to binary32, as bits: impetus's correctly rounded binary64 hypot of the widened
+# arguments, narrowed, and a binary64 result on a binary32 midpoint settled exactly (_gcr_hypotf_side), so exact
+# ties round to even. The specials are the binary64 function's (+∞ when either is infinite, even with a NaN).
+#must_use
+fn ganita_f32_hypot_cr(x: f32, y: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var yd: f64 = f32_to(y);
+    var h: f64 = _gcr_im_hypot(xd, yd);
+    if (_gcr_f32_is_mid(h) == 0) { return f32_from(h); }
+    var s = _gcr_hypotf_side(xd, yd, h);
+    return _gcr_f32_pick(h, s);
+}
+
+# e^x − 1, correctly rounded to binary32, as bits: the correctly rounded binary64 expm1, narrowed. No tie-break is
+# needed: scripts/oracle/f32_midpoints.py found no binary32 argument (of all 2^32) whose RN64(e^x − 1) is a binary32
+# midpoint, so the narrowing is RN32(e^x − 1) at every argument (ganita's own; no sibling had a binary32 expm1).
+#must_use
+fn ganita_f32_expm1_cr(x: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var y: f64 = _gcr_cr_expm1(xd);
+    return f32_from(y);
+}
+
+# log2 x, correctly rounded to binary32, as bits: the correctly rounded binary64 log2, narrowed. No tie-break is
+# needed: the scan over all 2^32 arguments found no binary32 midpoint among the binary64 results (log2 2^k = k is
+# exact and an integer), so the narrowing is RN32(log2 x) at every argument (ganita's own).
+#must_use
+fn ganita_f32_log2_cr(x: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var y: f64 = _gcr_cr_log2(xd);
+    return f32_from(y);
+}
+
+# The sign of log10 x − y for a finite x > 0 other than 1, by kimiya's accurate log10 (`_gcr_cr_log10_acc`)
+# transcribed up to its final rounding: kimiya's accurate ln times 1/ln 10 in triple-double.
+#must_use
+fn _gcr_log10_side(x: f64, y: f64): i64 {
+    var buf: f64[3];
+    _gcr_ln_acc_td(x, &buf);
+    var ivh: f64 = _GCR_CR_LN_IVH;
+    var ivm: f64 = _GCR_CR_LN_IVM;
+    var ivl: f64 = _GCR_CR_LN_IVL;
+    var zh, zm, zl = _gcr_td_mul(buf[0], buf[1], buf[2], ivh, ivm, ivl);
+    var s = _gcr_td_side0(zh, zm, zl, y);
+    return s;
+}
+
+# log10 x, correctly rounded to binary32, as bits: the correctly rounded binary64 log10, narrowed, and the four
+# arguments whose binary64 result is a binary32 midpoint (6.28·10^-30, 6077.72, 1.54·10^20, 1.54·10^21: the scan of
+# all 2^32 arguments) settled by the accurate path's sign (_gcr_log10_side). ganita's own, on sharira's method.
+#must_use
+fn ganita_f32_log10_cr(x: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var y: f64 = _gcr_cr_log10(xd);
+    if (_gcr_f32_is_mid(y) == 0) { return f32_from(y); }
+    var s = _gcr_log10_side(xd, y);
+    return _gcr_f32_pick(y, s);
+}
+
+# The sign of tan x − y for a finite x with |x| ≥ 2^-27 (below, tan x rounds to x, a binary32 value), by pramana's
+# accurate tan (`_gcr_cr_tan_acc`) transcribed up to its final rounding: kimiya's accurate reduction, sin|x| and
+# cos|x| in triple-double, their quotient in triple-double; tan x = −tan|x|, so the side is taken at |x| against
+# −y and negated for x < 0.
+#must_use
+fn _gcr_tan_side(x: f64, y: f64): i64 {
+    var ax = load64(&x) & 0x7FFFFFFFFFFFFFFF;
+    var rb: f64[3];
+    var k = _gcr_sc_reduce_acc(ax, &rb);
+    var ob: f64[6];
+    _gcr_sc_acc_td(k & 3, rb[0], rb[1], rb[2], 1, &ob);
+    var qb: f64[3];
+    _gcr_td_div(ob[0], ob[1], ob[2], ob[3], ob[4], ob[5], &qb);
+    if (x < 0.0) {
+        var ny: f64 = -y;
+        var sn = _gcr_td_side0(qb[0], qb[1], qb[2], ny);
+        return 0 - sn;
+    }
+    var sp = _gcr_td_side0(qb[0], qb[1], qb[2], y);
+    return sp;
+}
+
+# tan x, correctly rounded to binary32, as bits: the correctly rounded binary64 tan, narrowed, and the two arguments
+# whose binary64 result is a binary32 midpoint (±3.65·10^19: the scan of all 2^32 arguments) settled by the
+# accurate path's sign (_gcr_tan_side). ganita's own, on sharira's method.
+#must_use
+fn ganita_f32_tan_cr(x: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var y: f64 = _gcr_cr_tan(xd);
+    if (_gcr_f32_is_mid(y) == 0) { return f32_from(y); }
+    var s = _gcr_tan_side(xd, y);
+    return _gcr_f32_pick(y, s);
+}
+
+# tanh x, correctly rounded to binary32, as bits: the correctly rounded binary64 tanh, narrowed. No tie-break is
+# needed: the scan over all 2^32 arguments found no binary32 midpoint among the binary64 results, so the narrowing is
+# RN32(tanh x) at every argument (ganita's own).
+#must_use
+fn ganita_f32_tanh_cr(x: f32): i64 {
+    var xd: f64 = f32_to(x);
+    var y: f64 = _gcr_cr_tanh(xd);
+    return f32_from(y);
+}
+
+# ================================================================
+# Built on the tier: the opt-in fast tanh (1.3.0, docs/adr/0007-tanh-fast-is-opt-in.md)
+# ================================================================
+
+# Cephes' tanh rational for |x| < 0.625, tanh x = x + x·z·P(z)/Q(z), z = x² (Moshier, Cephes
+# Math Library 2.x, tanh.c): P = (P0·z + P1)·z + P2, Q = ((z + Q0)·z + Q1)·z + Q2.
+var _GTF_P0 = 0xBFEEDC5BAAFD6F4B;          # -9.64399179425052238628e-1
+var _GTF_P1 = 0xC058D26A0E26682D;          # -9.92877231001918586564e1
+var _GTF_P2 = 0xC0993AC030580563;          # -1.61468768441708447952e3
+var _GTF_Q0 = 0x405C33F28A581B86;          #  1.12811678491632931402e2
+var _GTF_Q1 = 0x40A176FA0E5535FA;          #  2.23548839060100448583e3
+var _GTF_Q2 = 0x40B2EC102442040C;          #  4.84406305325125486048e3
+
+# tanh(x), FAST AND NOT CORRECTLY ROUNDED: the opt-in form for activation functions (GELU), where
+# tanh is the per-element cost (filed by attn11, archived/2026-11-09-tanh-cost-on-gelu-consumers.md).
+# ganita_f64_tanh is unchanged; this is a separate name with its own bits (ADR 0007).
+#   |x| < 0.625         x + x·z·P(z)/Q(z), z = x² (Cephes; the correction is under 0.12·|x|, so
+#                       the final addition dominates the rounding)
+#   0.625 <= |x| <= 20  1 - 2/(e^(2|x|) + 1), e^(2|x|) from ganita_f64_exp_cr, the tier's correctly
+#                       rounded exp: plain arithmetic, so every target gives the same bits
+#   |x| > 20            ±1, the correctly rounded value (1 - tanh|x| < 2^-54 from |x| ~ 19.1)
+# Odd bit for bit (computed on |x|, then negated), ±0 kept, ±inf → ±1, a NaN returned as itself.
+# ACCURACY, measured against MPFR over 2,000,000 arguments (a third of them within 2^-44 of the 0.625 cut): at
+# most 0.83 ulp below 0.625, 1.33 ulp on [0.625, 2) and 0.55 ulp above, where ganita_f64_tanh reaches 2.09 ulp on
+# the same arguments. So it is always within 1 ulp of ganita_f64_tanh_cr (tests/ganita.tcyr checks 4,001 points).
+# It is not correctly rounded: about 4 % of arguments below 0.625 and 20 % on [0.625, 2) are 1 ulp off.
+# COST, x86_64, pinned, net of the loop: 52–54 ns over GELU's [-3, 3] (ganita_f64_tanh 96–99 ns, 1.2.4's quotient of
+# two f64_exp builtins 49–51 ns), 37 ns on [0.001, 1) and 62 ns from 1 to 20.
+#must_use
+fn ganita_f64_tanh_fast(x): i64 {
+    if (((x >> 52) & 0x7FF) == 0x7FF && (x & 0x000FFFFFFFFFFFFF) != 0) { return x; }
+    var a = x & 0x7FFFFFFFFFFFFFFF;
+    var r = 0;
+    if (a > 0x4034000000000000) {
+        r = 0x3FF0000000000000;                         # 1: |x| > 20, ±inf included
+    } elif (a < 0x3FE4000000000000) {
+        var z = f64_mul(a, a);
+        var p = f64_add(f64_mul(f64_add(f64_mul(_GTF_P0, z), _GTF_P1), z), _GTF_P2);
+        var q = f64_add(f64_mul(f64_add(f64_mul(f64_add(z, _GTF_Q0), z), _GTF_Q1), z), _GTF_Q2);
+        r = f64_add(a, f64_mul(a, f64_div(f64_mul(z, p), q)));
+    } else {
+        var s = ganita_f64_exp_cr(f64_add(a, a));
+        r = f64_sub(0x3FF0000000000000, f64_div(0x4000000000000000, f64_add(s, 0x3FF0000000000000)));
+    }
+    if ((x >> 63) == 1) { return f64_neg(r); }
+    return r;
+}
+
+# tanh x in binary32, FAST: ganita_f64_tanh_fast widened and narrowed (1.3.0, ADR 0007), the binary32 result as
+# bits like the rest of the f32 tier. It is CORRECTLY ROUNDED for every binary32 argument: it equals
+# ganita_f32_tanh_cr on all 2,139,095,041 non-negative ones up to +inf, checked exhaustively at 1.3.0, and both are
+# odd bit for bit. (The binary64 error above, at most 1.83 binary64 ulp from RN64, never crosses a binary32 midpoint.)
+# It costs about half of ganita_f32_tanh_cr.
+#must_use
+fn ganita_f32_tanh_fast(x): i64 {
+    return f32_from(ganita_f64_tanh_fast(f32_to(x)));
+}

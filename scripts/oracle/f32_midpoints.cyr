@@ -1,0 +1,97 @@
+# f32_midpoints.cyr — every binary32 argument of a one-argument function whose correctly rounded binary64 value is
+# exactly a binary32 midpoint: the only arguments where narrowing that value to binary32 can misround, so the only
+# ones src/crmath_api.cyr's binary32 functions must tie-break (sharira's probe P3, scripts/probes/p3_midpoints.cyr,
+# extended to ganita's twelve one-argument functions). One function per build, chosen with -D: F_EXP, F_EXPM1, F_LN,
+# F_LOG1P, F_LOG2, F_LOG10, F_SIN, F_COS, F_TAN, F_ACOS, F_ASIN, F_TANH. asin is ganita's own (1.3.0), in
+# src/crmath_api.cyr, so that file is included too. It walks the bit patterns lo ≤ b < hi (argv[1],
+# argv[2], decimal), skipping NaN and ±inf, and prints `0x<argument bits> 0x<binary64 bits>` per midpoint, then
+# `count <n>`. scripts/oracle/f32_midpoints.py runs every function over all 2^32 patterns in parallel processes,
+# checks each midpoint against MPFR and writes scripts/oracle/f32_midpoints.tsv.
+#
+#   cyrius build -D F_TAN scripts/oracle/f32_midpoints.cyr build/f32mid-tan && build/f32mid-tan 0 4294967296
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/args.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
+
+# The correctly rounded binary64 value the narrowing rounds, for one binary32 argument widened to xd.
+#must_use
+fn mid_value(xd: f64): f64 {
+    var y: f64 = 0.0;
+    #ifdef F_EXP
+    y = _gcr_cr_exp(xd);
+    #endif
+    #ifdef F_EXPM1
+    y = _gcr_cr_expm1(xd);
+    #endif
+    #ifdef F_LN
+    y = _gcr_cr_ln(xd);
+    #endif
+    #ifdef F_LOG1P
+    y = _gcr_cr_log1p(xd);
+    #endif
+    #ifdef F_LOG2
+    y = _gcr_cr_log2(xd);
+    #endif
+    #ifdef F_LOG10
+    y = _gcr_cr_log10(xd);
+    #endif
+    #ifdef F_SIN
+    y = _gcr_cr_sin(xd);
+    #endif
+    #ifdef F_COS
+    y = _gcr_cr_cos(xd);
+    #endif
+    #ifdef F_TAN
+    y = _gcr_cr_tan(xd);
+    #endif
+    #ifdef F_ACOS
+    y = _gcr_cr_acos(xd);
+    #endif
+    #ifdef F_ASIN
+    y = _gcr_cr_asin(xd);
+    #endif
+    #ifdef F_TANH
+    y = _gcr_cr_tanh(xd);
+    #endif
+    return y;
+}
+
+# Scans the finite binary32 patterns in [argv[1], argv[2]); prints each midpoint and the count.
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    if (argc() != 3) { return 2; }
+    var lo = atoi(argv(1));
+    var hi = atoi(argv(2));
+    if (lo < 0 || hi > 0x100000000 || lo >= hi) { return 2; }
+    var n = 0;
+    var b = lo;
+    while (b < hi) {
+        if ((b & 0x7F800000) != 0x7F800000) {
+            var xd: f64 = f32_to(b);
+            var y: f64 = mid_value(xd);
+            if (_gcr_f32_is_mid(y) == 1) {
+                fmt_hex0x(b);
+                print(" ", 1);
+                fmt_hex0x(load64(&y));
+                println("");
+                n = n + 1;
+            }
+        }
+        b = b + 1;
+    }
+    print("count ", 6);
+    fmt_int(n);
+    println("");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

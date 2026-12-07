@@ -297,6 +297,14 @@ fn ganita_f32_atan2(y, x): i64 {
 fn ganita_f32_hypot(x, y): i64 {
     return f32_from(ganita_f64_hypot(f32_to(x), f32_to(y)));
 }
+# fmod(x, y) in single precision (1.3.0): C's fmodf, Rust's `%` on f32, EXACT. Widens onto
+# ganita_f64_fmod, and the narrowing cannot round: the remainder of two singles is a
+# whole multiple of the smaller quantum below |y| (or x itself), so it is a single. The
+# specials follow: a ±0 divisor or an infinite x gives 0xFFC00000 (the f64 default NaN
+# narrowed, x86-64 glibc's fmodf bits), a NaN argument comes back quieted.
+fn ganita_f32_fmod(x, y): i64 {
+    return f32_from(ganita_f64_fmod(f32_to(x), f32_to(y)));
+}
 
 # Cube root, CORRECTLY ROUNDED in single precision, odd and sign-exact.
 #

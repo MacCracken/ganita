@@ -20,9 +20,10 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
 - [x] CHANGELOG complete from 1.0.0 onward
 - [x] Benchmark baseline captured (`scripts/bench-history.sh` → `bench-history.csv`)
 - [ ] **Test coverage adequate for the surface area** — `cyrius coverage` reports
-      100 % (142/142 at 1.2.12, unchanged at 1.2.15; it counts references since cyrius 6.6.8), and every
+      100 % (142/142 at 1.2.12, 180/180 at 1.3.0; it counts references since cyrius 6.6.8), and every
       public fn and every `_compat` alias is now called by name. Counted on word
-      boundaries with private helpers included the repo is at 91 % (173/190). The
+      boundaries with private helpers included the repo is at 93 % (229/246 at 1.3.0, the vendored
+      crmath kernels reported but not counted). The
       floor is a floor, not the target: what is still dark is private helpers
       (`_f64_is_*`, the pow core's pieces, four older linalg helpers) reached only
       through their callers.
@@ -60,9 +61,13 @@ optimization, security policy, runnable examples, benchmark baseline. Both open
 filings in `docs/development/issues/` closed. See
 [`docs/audit/`](../audit/) for the findings.
 
-### M3 — Coverage to the surface area (1.3.0)
+### M3 — Coverage to the surface area (1.3.x)
 
 _Gate: nothing external._
+
+> 1.3.0 itself became the consumer-filings release (below): the cyrius 6.7.18 pin, every open
+> filing closed, and the correctly rounded tier. The fuzz harness this milestone names (G-1) is
+> still open and moves to a 1.3.x patch.
 
 Close the real coverage gaps rather than the reported percentage. When this
 milestone was written `math_advanced.cyr` was 4/13, the largest untested public
@@ -74,12 +79,32 @@ is the fuzz harness: replace `tests/ganita.fcyr` with one that drives the real i
 ganita takes no external input, so the thing to fuzz is the argument space —
 dimensions, indices, and bit patterns.
 
+### 1.3.0 — The consumer filings and the correctly rounded tier — ✅ shipped 2026-12-07
+
+Toolchain 6.7.5 → **6.7.18**. All eleven filings of 2026-10-31 – 2026-11-16 closed:
+eigen_sym's relative stop, qr / least_squares near DBL_MAX, pow(−1, huge), gaussian_elim's
+tolerance over A alone, allocation-free `lu_solve` / `cholesky_solve` and the new
+`ganita_mat_inv_into`, exact `ganita_f64_fmod` / `ganita_f32_fmod`, the opt-in
+`ganita_f64_tanh_fast` ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)), the correctly rounded
+`_cr` tier in f64 and f32 with ganita's own asin ([ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md)), and the
+special-functions scope decision (in scope, later: see *Scope* below).
+
 ### M4 — Freeze the surface (1.4.0 → v1.0-freeze)
 
 _Gate: consumers re-pinned off the legacy names._
 
 Delete `_compat.cyr`. Record the `mat_get`/`mat_set` bounds policy as an ADR.
 Re-fold into cyrius and confirm the stdlib namespace carries only `ganita_*`.
+
+## Scope decisions
+
+- **Special functions — in scope, later** (decided at 1.3.0 on pramana's request,
+  [`2026-11-15-special-functions-scope-request`](issues/archived/2026-11-15-special-functions-scope-request.md)).
+  lgamma, erf / erfc, the incomplete gamma and beta functions and beta belong in ganita. They arrive
+  as a module seeded from pramana's `src/special.cyr`, with its ADR 009 accuracy bounds and MPFR
+  rows, when a **second** consumer needs them (a physics or signal library needing erfc or lgamma
+  would be one). Until then pramana owns them. The correctly rounded primitives they stand on
+  ship in 1.3.0.
 
 ## Out of scope
 
@@ -103,12 +128,19 @@ Deliberately not in ganita, so that nobody adds them by accident:
 1.2.15 is the pin and `dist/` only (the W2 stdlib wave: every fold moves to 6.7.5, carrying its
 high items — ganita had none open). Placed here for later:
 
-- **G-1 — a real fuzz harness** (M3, 1.3.0). `tests/ganita.fcyr` is still the scaffold.
+- **G-1 — a real fuzz harness** (M3, now 1.3.x). `tests/ganita.fcyr` is still the scaffold.
 - **G-2 — delete `_compat.cyr`** (M4). 55 aliases, exported into cyrius's stdlib by the fold;
   the consumers re-pin first.
 - **G-3 — the `ganita_mat_get` / `_set` bounds policy as an ADR** (M4).
-- **G-4 — coverage to the surface area.** The tool says 142/142; on word boundaries with private
-  helpers it is 173/190 (91 %), and the dark ones are private helpers reached only through callers.
+- **G-4 — coverage to the surface area.** The tool says 180/180 (1.3.0); on word boundaries with
+  private helpers it is 229/246 (93 %), and the dark ones are private helpers reached only through
+  callers.
+- **G-6 — the correctly rounded tier's gaps** (1.3.0). No correctly rounded acosh or atan yet (asin, which
+  no sibling had either, is ganita's own in 1.3.0, from kimiya's acos pieces). When a sibling tags a fix to a vendored
+  function, re-run `scripts/vendor_crmath.py` against the new tag.
+- **G-7 — route `ganita_f64_tanh` through `ganita_f64_tanh_fast`?** The opt-in form measured more
+  accurate (1.33 ulp worst against 2.09) as well as faster, but adopting it changes every tanh bit for
+  every consumer ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). A decision, not a defect.
 - **G-5 — `_f64_rem_pio2` is a stdlib-private dependency** ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)).
   It is still a plain `fn` in 6.7.5's `lib/math.cyr`, and cyrius's W2 notes say it must not become
   `private` in 6.7.6. If cyrius ever restricts it, ganita needs a public reducer from cyrius or
@@ -120,7 +152,14 @@ high items — ganita had none open). Placed here for later:
   the select-a-value branches. A minor: `GANITA_MAT_MAX_ELEMS` as a `const` and `: bool` on
   `ganita_mat_is_symmetric` and its `mat_is_symmetric` alias (public names change kind).
 
-## Moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5)
+## Moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18)
+
+**1.3.0 moved it to `cyrius = "6.7.18"`** by the same sequence, before any source change: the pin,
+`cyrius deps`, `cyrius lib sync --full --relock` (113 files, 86 changed against 6.7.5, none added
+or removed, byte-identical to the 6.7.18 snapshot), and the full gate green on 1.2.15's own source,
+1,248 assertions. The local `~/.cyrius/versions/6.7.18` matched the published tarball (`lib/` and
+`cycc` identical; only helper scripts in `bin/` differ). `_f64_rem_pio2` is still a plain `fn` in
+6.7.18's `lib/math.cyr` (G-5).
 
 **1.2.15 moved it to `cyrius = "6.7.5"`** by the same sequence, before any other change: the pin,
 `cyrius deps`, `cyrius lib sync --full --relock` (113 files, byte-identical to the 6.7.5 snapshot,

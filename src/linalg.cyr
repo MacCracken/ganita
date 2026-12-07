@@ -28,7 +28,7 @@
 #                                        index, or a documented precondition)
 #                                    -3  algorithmic non-convergence
 #
-# THREE EXCEPTIONS, whose failure is 0, not a negative:
+# FOUR EXCEPTIONS, whose failure is 0, not a negative:
 #   ganita_mat_lu — its successful returns are the permutation sign +1 and -1,
 #     so it cannot spend a negative on an error. It folds a contract violation
 #     into its existing 0 ("cannot decompose"), which is what a caller already
@@ -36,11 +36,15 @@
 #   ganita_mat_cholesky and ganita_mat_gaussian_elim — boolean statuses, 1 on
 #     success and 0 on any failure. They predate the vocabulary and were not
 #     listed here until 1.2.12; they stay 1/0 so no caller's `== 0` test breaks.
+#   ganita_mat_inv_into (1.3.0) — 1/0 like its siblings above, and as its
+#     requester asked: it is ganita_mat_inv, whose failure is null, into caller
+#     memory, and 0 keeps that "no inverse" reading.
 #   returns an f64             ->  NaN, because 0.0 and -1.0 are real answers
 #                                  about the matrix in det and condition
 #
 # A caller that only wants "did it work" can test `< 0` on every status fn except
-# those three, and `== 0` on them.
+# those four, and `== 0` on them. -1 is reachable only where a function allocates;
+# lu_solve and cholesky_solve take no memory from 1.3.0 and no longer return it.
 #
 # NON-FINITE INPUT (1.2.12, docs/adr/0004-non-finite-input.md). Every function that
 # JUDGES a matrix — the decompositions, the solvers, det, rank, condition, eq,
@@ -164,6 +168,27 @@ fn _linalg_tol_ok(tol): i64 {
     if ((tol & 0x7FF0000000000000) == 0x7FF0000000000000) { return 0; }
     if (f64_lt(tol, f64_from(0)) == 1) { return 0; }
     return 1;
+}
+
+# QR's overflow guard (1.3.0). A Householder step on a column x of length L forms
+# v = x + sign(x0)·||x||·e1 and ||v|| <= 2·||x|| <= 2·sqrt(L)·max|x|, and every later
+# column keeps its norm, so a matrix whose largest entry is at most 2^1000 never
+# overflows inside qr or least_squares (sqrt(L) < 2^13 under GANITA_MAT_MAX_ELEMS).
+# Above that line the working copy is multiplied by 2^-64, exactly, and the result
+# scaled back (see ganita_mat_qr).
+var _LINALG_QR_BIG = 0x7E70000000000000;     # 2^1000
+var _LINALG_2M64 = 0x3BF0000000000000;       # 2^-64
+var _LINALG_2P64 = 0x43F0000000000000;       # 2^64
+
+# Multiply the n words at p by the f64 f, in place (a power of two here: exact unless
+# a product leaves the normal range).
+fn _linalg_scale_words(p, n, f): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(p + i * 8, f64_mul(load64(p + i * 8), f));
+        i = i + 1;
+    }
+    return 0;
 }
 
 # ================================================================
@@ -552,19 +577,76 @@ fn ganita_mat_lu(m, out_lu, out_piv): i64 {
     return sign;
 }
 
+# 1 when piv[0..n), every entry already known to lie in [0, n), is a permutation of
+# 0..n-1. The walk i, piv[i], piv[piv[i]], ... comes back to i within n steps for
+# every i exactly then: if every index lies on a cycle the map is a bijection. O(n)
+# per index on its cycle, so O(n^2) at worst — the order of a solve.
+fn _linalg_perm_ok(piv, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var k = load64(piv + i * 8);
+        var steps = 1;
+        while (k != i) {
+            if (steps >= n) { return 0; }
+            k = load64(piv + k * 8);
+            steps = steps + 1;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# v[i] = v[piv[i]] for every i at once (v becomes P·v), in place, for a permutation
+# piv (_linalg_perm_ok). Each cycle is moved once, from its smallest index: slot j
+# takes the value of slot piv[j], which is still unwritten, and the cycle's last slot
+# takes the leader's saved value. Only words move, so no bit changes.
+fn _linalg_permute_in_place(v, piv, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var k = load64(piv + i * 8);
+        while (k > i) { k = load64(piv + k * 8); }   # k < i: i does not lead its cycle
+        if (k == i) {
+            var tmp = load64(v + i * 8);
+            var j = i;
+            var nx = load64(piv + j * 8);
+            while (nx != i) {
+                store64(v + j * 8, load64(v + nx * 8));
+                j = nx;
+                nx = load64(piv + j * 8);
+            }
+            store64(v + j * 8, tmp);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # Solve Ax=b from LU factors (from ganita_mat_lu).
 # lu: packed L\U matrix. piv: pivot vector. b: flat f64 array of length n.
-# out_x: flat f64 array of length n (caller allocates). Receives solution.
-# Returns 0 on success, -1 if the forward-substitution scratch cannot be allocated,
-# and -2 for a null argument, a non-square lu, a pivot outside [0, n), a zero on
-# U's diagonal, or a NaN or infinite entry in lu or b. On -2 nothing is written.
+# out_x: flat f64 array of length n (caller allocates). Receives solution. It may be
+# b itself, which solves in place; a partial overlap of the two is not supported.
+# Returns 0 on success and -2 for a null argument, a non-square lu, a pivot outside
+# [0, n), a zero on U's diagonal, a NaN or infinite entry in lu or b, or (when out_x
+# is b) a piv that is not a permutation of 0..n-1. On -2 nothing is written.
+# Takes no memory (1.3.0); -1, the scratch-allocation failure of 1.2.2 – 1.2.15, is
+# no longer returned.
+#
+# ⚠ NO SCRATCH (1.3.0). Through 1.2.15 the forward substitution went into an n-word
+# buffer allocated on every call, which the bump heap never got back: 320 B a solve
+# at n = 40, so factoring once and solving many times grew the heap without bound
+# (docs/development/issues/archived/2026-11-11-mat-lu-solve-allocates-per-call.md).
+# y now lives in out_x. The forward pass writes y_i to out_x[i] after reading only b
+# and y_0..y_{i-1}; the back pass then overwrites it in place, reading y_i before it
+# writes x_i and reading x_j only for j > i. When out_x IS b, b is first permuted in
+# place to P·b, so y_i reads (P·b)_i from its own slot. Every floating-point
+# operation, and its order, is 1.2.15's: the solution is bit-identical.
 #
 # ⚠ THE FACTORS COME FROM THE CALLER (1.2.12), so this checks what it divides by
 # and indexes with. Through 1.2.11 it checked nothing but nulls: an infinity on
 # U's diagonal divided a finite sum to 0 and decoupled x_i, so the factors of
 # [[4, 3], [6, 3]] with U[1][1] = +inf returned 0 and an all-finite wrong x; a zero
 # there gave a NaN x with status 0; and piv[i] indexed b unchecked. The checks are
-# O(n^2), the order of the solve itself, and run before the scratch allocation.
+# O(n^2), the order of the solve itself, and run before anything is written.
 fn ganita_mat_lu_solve(lu, piv, b, out_x): i64 {
     if (lu == 0 || piv == 0 || b == 0 || out_x == 0) { return 0 - 2; }
     var n = ganita_mat_rows(lu);
@@ -578,27 +660,35 @@ fn ganita_mat_lu_solve(lu, piv, b, out_x): i64 {
     }
     if (_linalg_all_finite(lu + 16, n * n) == 0) { return 0 - 2; }
     if (_linalg_all_finite(b, n) == 0) { return 0 - 2; }
+    var inplace = 0;
+    if (out_x == b) {
+        if (_linalg_perm_ok(piv, n) == 0) { return 0 - 2; }
+        _linalg_permute_in_place(b, piv, n);
+        inplace = 1;
+    }
 
-    # Forward substitution: Ly = Pb
-    var y = alloc(n * 8);
-    if (y == 0) { return 0 - 1; }
+    # Forward substitution: L·y = P·b, y written into out_x.
     var i = 0;
     while (i < n) {
-        var pi = load64(piv + i * 8);
-        var sum = load64(b + pi * 8);
+        var sum = 0;
+        if (inplace == 1) {
+            sum = load64(out_x + i * 8);
+        } else {
+            sum = load64(b + load64(piv + i * 8) * 8);
+        }
         var j = 0;
         while (j < i) {
-            sum = f64_sub(sum, f64_mul(ganita_mat_get(lu, i, j), load64(y + j * 8)));
+            sum = f64_sub(sum, f64_mul(ganita_mat_get(lu, i, j), load64(out_x + j * 8)));
             j = j + 1;
         }
-        store64(y + i * 8, sum);
+        store64(out_x + i * 8, sum);
         i = i + 1;
     }
 
-    # Back substitution: Ux = y
+    # Back substitution: U·x = y, in place.
     i = n - 1;
     while (i >= 0) {
-        var sum = load64(y + i * 8);
+        var sum = load64(out_x + i * 8);
         var j = i + 1;
         while (j < n) {
             sum = f64_sub(sum, f64_mul(ganita_mat_get(lu, i, j), load64(out_x + j * 8)));
@@ -638,48 +728,96 @@ fn ganita_mat_det(m): i64 {
     return det;
 }
 
+# Bytes of scratch ganita_mat_inv_into needs for an n×n matrix (1.3.0): the n×n LU
+# factor with its 16-byte header, then three n-word vectors (the pivots, the working
+# column, the pivot inverse), 16 + 8·n·(n + 3) in all. 0 for n <= 0 or an n×n past
+# GANITA_MAT_MAX_ELEMS (the overflow-safe cap of ganita_mat_new), sizes no n×n matrix
+# can have.
+fn ganita_mat_inv_scratch_bytes(n): i64 {
+    if (n <= 0) { return 0; }
+    if (n > GANITA_MAT_MAX_ELEMS / n) { return 0; }
+    return 16 + 8 * n * (n + 3);
+}
+
+# Inverse via LU into caller memory, with no allocation (1.3.0): out = m^-1.
+# m: n×n. out: an n×n matrix (ganita_mat_new(n, n)); it may be m itself. scratch: at
+# least ganita_mat_inv_scratch_bytes(n) bytes, 8-byte aligned; its contents are
+# ignored and overwritten. Returns 1 on success, and 0, with out untouched, if an
+# argument is null, m is not square, out is not n×n, m holds a NaN or infinite entry,
+# or m is singular by ganita_mat_lu's relative test.
+#
+# The same algorithm and the same bits as ganita_mat_inv, which is this plus two
+# allocations. Through 1.2.15 every inverse allocated its factor, pivots, result and
+# two working vectors, which the bump heap never got back: 248 B for a 3×3, so an
+# SPH step inverting one moment matrix per particle leaked about 2.5 MB at 10^4
+# particles (docs/development/issues/archived/2026-11-11-mat-inv-allocates-per-call.md).
+fn ganita_mat_inv_into(m, out, scratch): i64 {
+    if (m == 0 || out == 0 || scratch == 0) { return 0; }
+    if (ganita_mat_rows(m) != ganita_mat_cols(m)) { return 0; }
+    var n = ganita_mat_rows(m);
+    if (ganita_mat_rows(out) != n || ganita_mat_cols(out) != n) { return 0; }
+    if (_linalg_inv_lu(m, n, scratch) == 0) { return 0; }
+    _linalg_inv_solve(n, scratch, out);
+    return 1;
+}
+
 # Inverse via LU. Convenience wrapper — solves LU against identity columns.
 # SQUARE INPUT ONLY. Returns a new n×n matrix, or 0 if the input is null or
 # non-square, if it is singular, if it holds a NaN or infinite entry (refused by
-# ganita_mat_lu, 1.2.12), or if any working allocation fails.
+# ganita_mat_lu, 1.2.12), or if any working allocation fails. It allocates
+# ganita_mat_inv_scratch_bytes(n) of scratch and the result on every call; a caller
+# that inverts repeatedly should hold both and call ganita_mat_inv_into (1.3.0).
 fn ganita_mat_inv(m): i64 {
     if (m == 0) { return 0; }
     if (ganita_mat_rows(m) != ganita_mat_cols(m)) { return 0; }
     var n = ganita_mat_rows(m);
-    var lu = ganita_mat_new(n, n);
-    if (lu == 0) { return 0; }
-    var piv = alloc(n * 8);
-    if (piv == 0) { return 0; }
-    var sign = ganita_mat_lu(m, lu, piv);
-    if (sign == 0) { return 0; }
-
-    # Every element is written below — column k in full on pass k.
+    var s = alloc(ganita_mat_inv_scratch_bytes(n));
+    if (s == 0) { return 0; }
+    if (_linalg_inv_lu(m, n, s) == 0) { return 0; }
+    # Every element is written by _linalg_inv_solve — column k in full on pass k.
     var inv = _ganita_mat_new_raw(n, n);
     if (inv == 0) { return 0; }
+    _linalg_inv_solve(n, s, inv);
+    return inv;
+}
 
-    # ⚡ ONE SCRATCH COLUMN, AND NO IDENTITY COLUMN AT ALL (1.2.6).
-    #
-    # Through 1.2.5 this built e_k and called ganita_mat_lu_solve on it n times.
-    # lu_solve allocates its own n-element forward-substitution scratch on every
-    # call, and the allocator is a bump allocator with no free, so an inverse
-    # leaked 8n² bytes of scratch it never reused — as much again as the result.
-    # It also forward-substituted DENSELY against a unit vector, although the
-    # answer's leading entries are known to be zero.
-    #
-    # L·y = P·e_k has its single 1 in row s, where piv[s] == k. Every y_i above s
-    # is therefore exactly zero and y_s is exactly one, so forward substitution
-    # starts at s and its inner sums start at column s. Back substitution U·x = y
-    # then runs in place in the same buffer: x_i reads only y_i and the x_j with
-    # j > i, and those slots already hold x by the time row i is reached.
-    #
-    # Bit-identical to the 1.2.5 result for finite input: the skipped terms were
-    # all products with an exact zero, and subtracting a signed zero from +0.0 or
-    # from 1.0 leaves it unchanged.
-    var w = alloc(n * 8);
-    if (w == 0) { return 0; }
-    # row_of[k] = the row s with piv[s] == k: where P·e_k keeps its 1.
-    var row_of = alloc(n * 8);
-    if (row_of == 0) { return 0; }
+# Factor the n×n m into the scratch s laid out as ganita_mat_inv_scratch_bytes
+# describes: s itself becomes the n×n LU matrix (its header written here), the pivots
+# follow it. Returns ganita_mat_lu's sign: 0 for singular or non-finite input, with
+# only s written.
+fn _linalg_inv_lu(m, n, s): i64 {
+    store64(s, n);
+    store64(s + 8, n);
+    return ganita_mat_lu(m, s, s + 16 + 8 * n * n);
+}
+
+# The inverse's columns from the factors in s (after _linalg_inv_lu), into out, n×n.
+# Reads only s, so out may be the matrix that was factored.
+#
+# ⚡ ONE SCRATCH COLUMN, AND NO IDENTITY COLUMN AT ALL (1.2.6).
+#
+# Through 1.2.5 this built e_k and called ganita_mat_lu_solve on it n times.
+# lu_solve allocated its own n-element forward-substitution scratch on every
+# call, and the allocator is a bump allocator with no free, so an inverse
+# leaked 8n² bytes of scratch it never reused — as much again as the result.
+# It also forward-substituted DENSELY against a unit vector, although the
+# answer's leading entries are known to be zero.
+#
+# L·y = P·e_k has its single 1 in row s, where piv[s] == k. Every y_i above s
+# is therefore exactly zero and y_s is exactly one, so forward substitution
+# starts at s and its inner sums start at column s. Back substitution U·x = y
+# then runs in place in the same buffer: x_i reads only y_i and the x_j with
+# j > i, and those slots already hold x by the time row i is reached.
+#
+# Bit-identical to the 1.2.5 result for finite input: the skipped terms were
+# all products with an exact zero, and subtracting a signed zero from +0.0 or
+# from 1.0 leaves it unchanged.
+fn _linalg_inv_solve(n, s, out): i64 {
+    var lu = s;
+    var piv = s + 16 + 8 * n * n;
+    var w = piv + 8 * n;
+    # row_of[k] = the row r with piv[r] == k: where P·e_k keeps its 1.
+    var row_of = w + 8 * n;
     var i = 0;
     while (i < n) {
         store64(row_of + load64(piv + i * 8) * 8, i);
@@ -688,18 +826,18 @@ fn ganita_mat_inv(m): i64 {
 
     var k = 0;
     while (k < n) {
-        var s = load64(row_of + k * 8);
-        # Forward: L·y = P·e_k, from row s.
+        var r = load64(row_of + k * 8);
+        # Forward: L·y = P·e_k, from row r.
         i = 0;
-        while (i < s) {
+        while (i < r) {
             store64(w + i * 8, f64_from(0));
             i = i + 1;
         }
-        store64(w + s * 8, f64_from(1));
-        i = s + 1;
+        store64(w + r * 8, f64_from(1));
+        i = r + 1;
         while (i < n) {
             var fsum = f64_from(0);
-            var j = s;
+            var j = r;
             while (j < i) {
                 fsum = f64_sub(fsum, f64_mul(ganita_mat_get(lu, i, j), load64(w + j * 8)));
                 j = j + 1;
@@ -718,12 +856,12 @@ fn ganita_mat_inv(m): i64 {
             }
             var xi = f64_div(bsum, ganita_mat_get(lu, i, i));
             store64(w + i * 8, xi);
-            ganita_mat_set(inv, i, k, xi);
+            ganita_mat_set(out, i, k, xi);
             i = i - 1;
         }
         k = k + 1;
     }
-    return inv;
+    return 0;
 }
 
 # Cholesky factorization for symmetric positive-definite matrices.
@@ -791,10 +929,22 @@ fn ganita_mat_cholesky(m, out_l): i64 {
 }
 
 # Solve Ax=b from Cholesky factor L (where A = LL^T).
-# l: lower triangular. b: flat f64 array. out_x: flat f64 array.
-# Returns 0 on success, -1 if the forward-substitution scratch cannot be allocated,
-# and -2 for a null argument, a non-square l, a zero on L's diagonal, or a NaN or
-# infinite entry in l or b. On -2 nothing is written and no scratch is taken.
+# l: lower triangular. b: flat f64 array. out_x: flat f64 array; it may be b itself,
+# which solves in place (a partial overlap is not supported).
+# Returns 0 on success and -2 for a null argument, a non-square l, a zero on L's
+# diagonal, or a NaN or infinite entry in l or b. On -2 nothing is written. Takes no
+# memory (1.3.0); -1, the scratch-allocation failure of 1.2.2 – 1.2.15, is no longer
+# returned.
+#
+# ⚠ NO SCRATCH (1.3.0). Through 1.2.15 y went into an n-word buffer allocated on every
+# call and never returned (64 B a solve at n = 8): a statistics library solving once
+# per density evaluation leaked without bound
+# (docs/development/issues/archived/2026-11-15-mat-cholesky-solve-allocates-and-sums-in-another-order.md).
+# y now lives in out_x: the forward pass reads b[i] and y_0..y_{i-1} before it writes
+# y_i to slot i, so out_x may even be b, and the back pass reads y_i before it writes
+# x_i and x_j only for j > i. Same operations, same order: bit-identical to 1.2.15.
+# The factor's summation order (ganita_mat_cholesky accumulates the dot product, then
+# subtracts it once, as LAPACK's dpotf2 does) is unchanged.
 fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
     if (l == 0 || b == 0 || out_x == 0) { return 0 - 2; }
     var n = ganita_mat_rows(l);
@@ -814,25 +964,23 @@ fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
     if (_linalg_all_finite(l + 16, n * n) == 0) { return 0 - 2; }
     if (_linalg_all_finite(b, n) == 0) { return 0 - 2; }
 
-    # Forward: Ly = b
-    var y = alloc(n * 8);
-    if (y == 0) { return 0 - 1; }
+    # Forward: L·y = b, y written into out_x.
     var i = 0;
     while (i < n) {
         var sum = load64(b + i * 8);
         var j = 0;
         while (j < i) {
-            sum = f64_sub(sum, f64_mul(ganita_mat_get(l, i, j), load64(y + j * 8)));
+            sum = f64_sub(sum, f64_mul(ganita_mat_get(l, i, j), load64(out_x + j * 8)));
             j = j + 1;
         }
-        store64(y + i * 8, f64_div(sum, ganita_mat_get(l, i, i)));
+        store64(out_x + i * 8, f64_div(sum, ganita_mat_get(l, i, i)));
         i = i + 1;
     }
 
-    # Backward: L^T x = y
+    # Backward: L^T·x = y, in place.
     i = n - 1;
     while (i >= 0) {
-        var sum = load64(y + i * 8);
+        var sum = load64(out_x + i * 8);
         var j = i + 1;
         while (j < n) {
             sum = f64_sub(sum, f64_mul(ganita_mat_get(l, j, i), load64(out_x + j * 8)));
@@ -868,8 +1016,6 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
     if (ganita_mat_rows(out_q) != rows || ganita_mat_cols(out_q) != rows) { return 0 - 2; }
     if (ganita_mat_rows(out_r) != rows || ganita_mat_cols(out_r) != cols) { return 0 - 2; }
     if (_linalg_all_finite(m + 16, rows * cols) == 0) { return 0 - 2; }
-    # Relative reflector threshold — 1e-12 of the input's largest absolute entry.
-    var qr_tol = f64_mul(LINALG_EPS, _linalg_mat_scale(m));
 
     # Copy m into R
     var i = 0;
@@ -877,6 +1023,15 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
         store64(out_r + 16 + i * 8, load64(m + 16 + i * 8));
         i = i + 1;
     }
+    # OVERFLOW (1.3.0): past 2^1000 the factorisation runs on R·2^-64 (see
+    # _LINALG_QR_BIG) and R is scaled back at the end.
+    var qr_down = 0;
+    if (f64_gt(_linalg_mat_scale(m), _LINALG_QR_BIG) == 1) {
+        _linalg_scale_words(out_r + 16, rows * cols, _LINALG_2M64);
+        qr_down = 1;
+    }
+    # Relative reflector threshold — 1e-12 of the (working copy's) largest absolute entry.
+    var qr_tol = f64_mul(LINALG_EPS, _linalg_mat_scale(out_r));
 
     # Initialize Q to identity
     i = 0;
@@ -974,6 +1129,10 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
         k = k + 1;
     }
 
+    # Undo the overflow guard's 2^-64. An entry whose exact value is above DBL_MAX
+    # (|R_00| = ||a_0|| can reach sqrt(m)·DBL_MAX) becomes ±inf, as IEEE rounds it.
+    if (qr_down == 1) { _linalg_scale_words(out_r + 16, rows * cols, _LINALG_2P64); }
+
     # Q accumulated H_k...H_1 — transpose to get Q where A = QR.
     #
     # ⚡ IN PLACE (1.2.6). Q is square, so its transpose is a swap across the
@@ -1002,7 +1161,8 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
 # the documented exceptions in the header). On a non-finite refusal aug is left
 # untouched. Through 1.2.11 an infinity refused only as a side effect of the
 # tolerance, a NaN in A refused after half-eliminating aug, and a NaN in b
-# returned 1 with a NaN solution.
+# returned 1 with a NaN solution. "Singular" is judged against A's own scale, the
+# first n columns, as ganita_mat_lu judges it; b's magnitude has no say (1.3.0).
 #
 # The shape gate is new at 1.2.3. The routine indexes column n on an n-row
 # matrix, so an n×n argument — the shape a caller most plausibly reaches for by
@@ -1014,10 +1174,25 @@ fn ganita_mat_gaussian_elim(aug): i64 {
     if (ganita_mat_cols(aug) != n + 1) { return 0; }
     if (_linalg_all_finite(aug + 16, n * (n + 1)) == 0) { return 0; }
 
-    # Relative singularity threshold — see ganita_mat_lu. Taken over the whole
-    # augmented matrix, which includes b; that is deliberate, since a b far
-    # larger than A is exactly the case where an absolute threshold misleads.
-    var ge_tol = f64_mul(LINALG_EPS, _linalg_mat_scale(aug));
+    # Relative singularity threshold — see ganita_mat_lu — taken over A ALONE, the
+    # first n columns (1.3.0). Whether A is singular is a property of A. Through 1.2.15
+    # the scale ran over the whole augmented matrix, b's column included, so b's units
+    # decided the verdict: [[1, -(1 - 1e-10)], [-1, 1]] solved with b = (1, 0) and was
+    # "singular" with b = (1000, 0), while ganita_mat_lu factored it either way
+    # (docs/development/issues/archived/2026-11-11-gaussian-elim-pivot-scale-includes-rhs.md).
+    # Over A alone the threshold is lu's, so the two agree on every matrix.
+    var ge_scale = f64_from(0);
+    var si = 0;
+    while (si < n) {
+        var sj = 0;
+        while (sj < n) {
+            var sv = f64_abs(ganita_mat_get(aug, si, sj));
+            if (f64_gt(sv, ge_scale) == 1) { ge_scale = sv; }
+            sj = sj + 1;
+        }
+        si = si + 1;
+    }
+    var ge_tol = f64_mul(LINALG_EPS, ge_scale);
 
     var k = 0;
     while (k < n) {
@@ -1130,8 +1305,6 @@ fn ganita_mat_least_squares(a, b, out_x): i64 {
     if (rows < cols) { return 0 - 2; }
     if (_linalg_all_finite(a + 16, rows * cols) == 0) { return 0 - 2; }
     if (_linalg_all_finite(b, rows) == 0) { return 0 - 2; }
-    # Relative reflector threshold — see ganita_mat_qr.
-    var ls_tol = f64_mul(LINALG_EPS, _linalg_mat_scale(a));
 
     # Working copy of A, reduced to R in place.
     var r = ganita_mat_copy(a);
@@ -1148,6 +1321,27 @@ fn ganita_mat_least_squares(a, b, out_x): i64 {
         store64(qtb + i * 8, load64(b + i * 8));
         i = i + 1;
     }
+    # OVERFLOW (1.3.0), as in ganita_mat_qr: A past 2^1000 is factored as A·2^-64, and
+    # b past 2^1000 enters as b·2^-64 (reflecting b forms 2·(v·b), as large as ||b||).
+    # Solving (2^-s·A)·x' = 2^-t·b gives x = 2^(t-s)·x', applied once at the end.
+    var ls_shift = 0;
+    if (f64_gt(_linalg_mat_scale(a), _LINALG_QR_BIG) == 1) {
+        _linalg_scale_words(r + 16, rows * cols, _LINALG_2M64);
+        ls_shift = ls_shift - 1;
+    }
+    var bmax = f64_from(0);
+    i = 0;
+    while (i < rows) {
+        var bi0 = f64_abs(load64(b + i * 8));
+        if (f64_gt(bi0, bmax) == 1) { bmax = bi0; }
+        i = i + 1;
+    }
+    if (f64_gt(bmax, _LINALG_QR_BIG) == 1) {
+        _linalg_scale_words(qtb, rows, _LINALG_2M64);
+        ls_shift = ls_shift + 1;
+    }
+    # Relative reflector threshold — see ganita_mat_qr.
+    var ls_tol = f64_mul(LINALG_EPS, _linalg_mat_scale(r));
 
     var k = 0;
     while (k < cols) {
@@ -1239,6 +1433,10 @@ fn ganita_mat_least_squares(a, b, out_x): i64 {
         store64(out_x + i * 8, f64_div(sum, ganita_mat_get(r, i, i)));
         i = i - 1;
     }
+    # x = 2^(t-s)·x' (see the overflow guard above): one exact power of two, or the
+    # single rounding of a result that leaves the normal range.
+    if (ls_shift == 1) { _linalg_scale_words(out_x, cols, _LINALG_2P64); }
+    if (ls_shift == 0 - 1) { _linalg_scale_words(out_x, cols, _LINALG_2M64); }
     return 0;
 }
 
@@ -1267,6 +1465,109 @@ fn _linalg_row_max_col(a, n, r): i64 {
     return best;
 }
 
+# One Jacobi rotation of ganita_mat_eigen_sym at (p, q), p != q: zeroes a[p][q] and
+# a[q][p], updates rows and columns p and q of the symmetric working matrix a and
+# accumulates the rotation into columns p and q of vecs. Both phases of eigen_sym
+# call it, so a rotation is the same arithmetic wherever it is made.
+fn _linalg_eig_rot(a, vecs, n, p, q): i64 {
+    # Compute rotation angle
+    var app = ganita_mat_get(a, p, p);
+    var aqq = ganita_mat_get(a, q, q);
+    var apq = ganita_mat_get(a, p, q);
+
+    var theta = f64_div(f64_sub(aqq, app),
+      f64_mul(f64_from(2), apq));
+    # t = sign(theta) / (|theta| + sqrt(theta^2 + 1))
+    var t = f64_from(0);
+    var abs_theta = f64_abs(theta);
+    var denom = f64_add(abs_theta,
+      f64_sqrt(f64_add(f64_mul(theta, theta), f64_from(1))));
+    if (f64_gt(theta, f64_from(0)) == 1) {
+        t = f64_div(f64_from(1), denom);
+    } else {
+        t = f64_neg(f64_div(f64_from(1), denom));
+    }
+
+    var c = f64_div(f64_from(1),
+      f64_sqrt(f64_add(f64_mul(t, t), f64_from(1))));
+    var s = f64_mul(t, c);
+    var tau = f64_div(s, f64_add(f64_from(1), c));
+
+    # Apply rotation to A
+    # Update rows/cols p and q
+    var i = 0;
+    while (i < n) {
+        if (i != p && i != q) {
+            var aip = ganita_mat_get(a, i, p);
+            var aiq = ganita_mat_get(a, i, q);
+            ganita_mat_set(a, i, p, f64_sub(aip, f64_mul(s,
+                  f64_add(aiq, f64_mul(tau, aip)))));
+            ganita_mat_set(a, i, q, f64_add(aiq, f64_mul(s,
+                  f64_sub(aip, f64_mul(tau, aiq)))));
+            ganita_mat_set(a, p, i, ganita_mat_get(a, i, p));
+            ganita_mat_set(a, q, i, ganita_mat_get(a, i, q));
+        }
+        i = i + 1;
+    }
+
+    # Update diagonal
+    ganita_mat_set(a, p, p, f64_sub(app, f64_mul(t, apq)));
+    ganita_mat_set(a, q, q, f64_add(aqq, f64_mul(t, apq)));
+    ganita_mat_set(a, p, q, f64_from(0));
+    ganita_mat_set(a, q, p, f64_from(0));
+
+    # Accumulate rotation into eigenvector matrix
+    i = 0;
+    while (i < n) {
+        var vip = ganita_mat_get(vecs, i, p);
+        var viq = ganita_mat_get(vecs, i, q);
+        ganita_mat_set(vecs, i, p, f64_sub(vip, f64_mul(s,
+              f64_add(viq, f64_mul(tau, vip)))));
+        ganita_mat_set(vecs, i, q, f64_add(viq, f64_mul(s,
+              f64_sub(vip, f64_mul(tau, viq)))));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The second phase of ganita_mat_eigen_sym (1.3.0): row-cyclic sweeps over every pair,
+# rotating (p, q) while |a_pq| > 2^-52·sqrt(|a_pp|)·sqrt(|a_qq|) (Demmel and Veselić's
+# relative criterion, as LAPACK's Jacobi SVD applies it), until a whole sweep rotates
+# nothing. Where that bound is 0 (a zero diagonal entry, or one so small the product
+# underflows), the pair is judged against 2^-52·scale instead, scale = max|a_ij| of the
+# input, so the iteration still ends. Returns the rotations made, or -1 when `budget`
+# rotations were not enough.
+fn _linalg_eig_relative(a, vecs, n, scale, budget): i64 {
+    var fall = f64_mul(_LINALG_MACH_EPS, scale);
+    var done = 0;
+    var more = 1;
+    while (more == 1) {
+        more = 0;
+        var p = 0;
+        while (p < n - 1) {
+            var q = p + 1;
+            while (q < n) {
+                var apq = f64_abs(ganita_mat_get(a, p, q));
+                if (apq != 0) {
+                    var rp = f64_sqrt(f64_abs(ganita_mat_get(a, p, p)));
+                    var rq = f64_sqrt(f64_abs(ganita_mat_get(a, q, q)));
+                    var thr = f64_mul(_LINALG_MACH_EPS, f64_mul(rp, rq));
+                    if (thr == 0) { thr = fall; }
+                    if (f64_gt(apq, thr) == 1) {
+                        if (done >= budget) { return 0 - 1; }
+                        _linalg_eig_rot(a, vecs, n, p, q);
+                        done = done + 1;
+                        more = 1;
+                    }
+                }
+                q = q + 1;
+            }
+            p = p + 1;
+        }
+    }
+    return done;
+}
+
 # Eigendecomposition for real symmetric matrices via Jacobi rotation.
 # out_vals: flat f64 array of length n (caller allocates via alloc(n*8)).
 # out_vecs: n×n matrix (caller allocates via ganita_mat_new). Columns are eigenvectors.
@@ -1293,7 +1594,25 @@ fn _linalg_row_max_col(a, n, r): i64 {
 # no particular matrix (this said "of its symmetrised self" through 1.2.11, which
 # was never true). Call ganita_mat_is_symmetric first if the input is not known to
 # be symmetric.
-# Max 100*n^2 rotations. Converges when the largest off-diagonal < LINALG_EPS.
+#
+# CONVERGENCE (1.3.0), in two phases, at most 100*n^2 rotations in all:
+#   1. Classical Jacobi: rotate the largest |a_pq| until it is at most
+#      LINALG_EPS·max|a_ij| of the input (eig_tol below).
+#   2. Row-cyclic sweeps that rotate every pair with |a_pq| > 2^-52·sqrt(|a_pp|·|a_qq|),
+#      until a sweep rotates nothing (_linalg_eig_relative; a pair with a zero diagonal
+#      entry is judged against 2^-52·max|a_ij|).
+# Phase 1 alone was the rule through 1.2.15, and its line is ABSOLUTE: a pair whose
+# coupling is small against max|a| but large against its own diagonal was never
+# rotated, so [[1, 1e-13], [1e-13, 1]] came back as (1, 1) with identity vectors
+# (exact 1 ± 1e-13, 450 ulp away) and diag(1e6) ⊕ [[1, 1e-7], [1e-7, 1]] as
+# (1e6, 1, 1), with 0 rotations and no error (filed by hisab 3.4.0's audit,
+# docs/development/issues/archived/2026-10-31-eigen-sym-absolute-stop.md; the doc said
+# "converges when the largest off-diagonal < LINALG_EPS", which the code never did).
+# Phase 2 is Demmel and Veselić's relative criterion: on a matrix that is well
+# conditioned after diagonal scaling, Jacobi with it gives every eigenvalue to high
+# relative accuracy. A matrix whose pairs all pass it after phase 1 gets no further
+# rotation and its 1.2.15 bits; elsewhere the eigenvalues change by the small
+# couplings phase 1 left, and the vectors gain the accuracy those couplings cost.
 fn ganita_mat_eigen_sym(m, out_vals, out_vecs): i64 {
     if (m == 0 || out_vals == 0 || out_vecs == 0) { return 0 - 2; }
     if (ganita_mat_rows(m) != ganita_mat_cols(m)) { return 0 - 2; }
@@ -1310,7 +1629,8 @@ fn ganita_mat_eigen_sym(m, out_vals, out_vecs): i64 {
     # Against an absolute 1e-12 this converged instantly for any matrix whose
     # entries were below ~1e-6 — which is how svd, rank, condition and
     # pseudo_inv came to report rank 2 and condition 2.0 for a singular matrix.
-    var eig_tol = f64_mul(LINALG_EPS, _linalg_mat_scale(m));
+    var eig_scale = _linalg_mat_scale(m);
+    var eig_tol = f64_mul(LINALG_EPS, eig_scale);
 
     # Initialize out_vecs to identity (accumulates rotations)
     var i = 0;
@@ -1367,74 +1687,22 @@ fn ganita_mat_eigen_sym(m, out_vals, out_vecs): i64 {
             i = i + 1;
         }
 
-        # Converged?
+        # Phase 1 done: every coupling is at most LINALG_EPS·max|a|. Phase 2 then
+        # rotates each pair still coupled against its OWN diagonal (1.3.0), within
+        # what is left of the rotation budget; -3 if that runs out, as below.
         if (f64_le(max_off, eig_tol) == 1) {
+            var r2 = _linalg_eig_relative(a, out_vecs, n, eig_scale, max_iter - iter);
             # Extract eigenvalues from diagonal
             i = 0;
             while (i < n) {
                 store64(out_vals + i * 8, ganita_mat_get(a, i, i));
                 i = i + 1;
             }
-            return iter;
+            if (r2 < 0) { return 0 - 3; }
+            return iter + r2;
         }
 
-        # Compute rotation angle
-        var app = ganita_mat_get(a, p, p);
-        var aqq = ganita_mat_get(a, q, q);
-        var apq = ganita_mat_get(a, p, q);
-
-        var theta = f64_div(f64_sub(aqq, app),
-          f64_mul(f64_from(2), apq));
-        # t = sign(theta) / (|theta| + sqrt(theta^2 + 1))
-        var t = f64_from(0);
-        var abs_theta = f64_abs(theta);
-        var denom = f64_add(abs_theta,
-          f64_sqrt(f64_add(f64_mul(theta, theta), f64_from(1))));
-        if (f64_gt(theta, f64_from(0)) == 1) {
-            t = f64_div(f64_from(1), denom);
-        } else {
-            t = f64_neg(f64_div(f64_from(1), denom));
-        }
-
-        var c = f64_div(f64_from(1),
-          f64_sqrt(f64_add(f64_mul(t, t), f64_from(1))));
-        var s = f64_mul(t, c);
-        var tau = f64_div(s, f64_add(f64_from(1), c));
-
-        # Apply rotation to A
-        # Update rows/cols p and q
-        i = 0;
-        while (i < n) {
-            if (i != p && i != q) {
-                var aip = ganita_mat_get(a, i, p);
-                var aiq = ganita_mat_get(a, i, q);
-                ganita_mat_set(a, i, p, f64_sub(aip, f64_mul(s,
-                      f64_add(aiq, f64_mul(tau, aip)))));
-                ganita_mat_set(a, i, q, f64_add(aiq, f64_mul(s,
-                      f64_sub(aip, f64_mul(tau, aiq)))));
-                ganita_mat_set(a, p, i, ganita_mat_get(a, i, p));
-                ganita_mat_set(a, q, i, ganita_mat_get(a, i, q));
-            }
-            i = i + 1;
-        }
-
-        # Update diagonal
-        ganita_mat_set(a, p, p, f64_sub(app, f64_mul(t, apq)));
-        ganita_mat_set(a, q, q, f64_add(aqq, f64_mul(t, apq)));
-        ganita_mat_set(a, p, q, f64_from(0));
-        ganita_mat_set(a, q, p, f64_from(0));
-
-        # Accumulate rotation into eigenvector matrix
-        i = 0;
-        while (i < n) {
-            var vip = ganita_mat_get(out_vecs, i, p);
-            var viq = ganita_mat_get(out_vecs, i, q);
-            ganita_mat_set(out_vecs, i, p, f64_sub(vip, f64_mul(s,
-                  f64_add(viq, f64_mul(tau, vip)))));
-            ganita_mat_set(out_vecs, i, q, f64_add(viq, f64_mul(s,
-                  f64_sub(vip, f64_mul(tau, viq)))));
-            i = i + 1;
-        }
+        _linalg_eig_rot(a, out_vecs, n, p, q);
 
         # Repair the per-row maxima. Rows p and q changed in many positions and
         # are recomputed in full; every other row saw at most its p and q entries

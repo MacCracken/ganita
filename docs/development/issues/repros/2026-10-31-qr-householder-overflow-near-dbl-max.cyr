@@ -1,0 +1,196 @@
+# ganita_mat_qr and ganita_mat_least_squares return status 0 with wrong factors -- finite and
+# plausible in one band, non-finite in another -- for finite matrices whose exact factors and
+# solution are representable, once a column's norm passes about DBL_MAX/2. The Householder
+# vector is formed unscaled:
+#   - v0 ± ||x|| fits but ||v|| = sqrt(2·||x||·(||x|| + |x0|)) overflows: vnorm is +inf, v/vnorm
+#     is 0, and the reflector H = I - 2vv^T is the identity. qr returns Q = I and R = A, not
+#     triangular, every entry finite (all-equal 2x2 at 1.54·2^1022; G·2^1023);
+#   - v0 ± ||x|| itself overflows: v0 is ±inf, v0/vnorm is NaN, and Q and R come back non-finite
+#     though Q's exact entries are ±1/sqrt(2) (all-equal 1.8·2^1022; [[1.1, 0.3], [0.5, 0.9]]·2^1023);
+#   - the reflector is fine but 2·(v·r_j) overflows for a later column j: R comes back non-finite
+#     (a 2^22 column ratio at 2^1022);
+#   - least_squares carries the same code (src/linalg.cyr, its own copy of the v0 ± norm and
+#     vnorm lines) and returns x = (+inf, -inf) for G·2^1023, whose solution is about (1, -1).
+#
+# Self-proving: the exit code is the number of rows below that come back wrong -- 0 when every
+# row is right. Each witness is its control times 2^s, so its exact Q (and x) is the control's and
+# its exact R is the control's times 2^s; every column norm is at most 0.70·2^1024, so every exact
+# |R_ij| is representable and every exact |Q_ij| is at most 1. A row is right when:
+#   qr             status != 0 (refused, nothing judged), or every Q entry finite with |Q_ij| <= 1,
+#                  every R entry finite, and R_10 zero or at least 2^40 below |R_00| in magnitude
+#   least_squares  status != 0, or x_0 in [1/2, 2] and x_1 in [-2, -1/2]
+# Each control must still be right.
+#
+# Filed with docs/development/issues/2026-10-31-qr-householder-overflow-near-dbl-max.md.
+# Found by hisab 3.3.7 (its lyapunov_max feeds QR a product matrix near DBL_MAX).
+#
+# Build and run from the ganita repo root:
+#   cyrius build docs/development/issues/repros/2026-10-31-qr-householder-overflow-near-dbl-max.cyr /tmp/qrovf
+#   /tmp/qrovf; echo "exit=$?"      # -> 6 on 1.2.5 through 1.2.15
+#
+# Every value is written as a bit pattern, so the program means the same thing on every
+# toolchain. Includes src/ directly rather than lib/ganita.cyr so it exercises the working
+# source; to run it against a stdlib fold, drop the include lines and build from a directory
+# whose cyrius.cyml pins the toolchain and declares stdlib "ganita".
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/math.cyr"
+
+include "src/matrix.cyr"
+include "src/linalg.cyr"
+
+var _bad = 0;
+var _hexd = "0123456789abcdef";
+
+fn out(s) { syscall(1, 1, s, strlen(s)); return 0; }
+
+# 0x + 16 hex digits; local so the repro builds on every fold from cyrius 6.6.1.
+fn hex(v) {
+    var buf[18];
+    store8(&buf, 48);
+    store8(&buf + 1, 120);
+    var i = 0;
+    while (i < 16) {
+        store8(&buf + 2 + i, load8(_hexd + ((v >> ((15 - i) * 4)) & 15)));
+        i = i + 1;
+    }
+    syscall(1, 1, &buf, 18);
+    return 0;
+}
+
+fn finite(v) {
+    if ((v & 0x7FF0000000000000) == 0x7FF0000000000000) { return 0; }
+    return 1;
+}
+
+fn m22(a, b, c, d) {
+    var m = ganita_mat_new(2, 2);
+    ganita_mat_set(m, 0, 0, a);
+    ganita_mat_set(m, 0, 1, b);
+    ganita_mat_set(m, 1, 0, c);
+    ganita_mat_set(m, 1, 1, d);
+    return m;
+}
+
+fn verdict(ok, label) {
+    if (ok == 1) { out("  ok    "); } else {
+        out("  WRONG ");
+        _bad = _bad + 1;
+    }
+    out(label);
+    return 0;
+}
+
+fn qr_row(label, a) {
+    var q = ganita_mat_new(2, 2);
+    var r = ganita_mat_new(2, 2);
+    var rc = ganita_mat_qr(a, q, r);
+    var ok = 1;
+    if (rc == 0) {
+        var i = 0;
+        while (i < 4) {
+            var qv = load64(q + 16 + i * 8);
+            if (finite(qv) == 0 || (qv & 0x7FFFFFFFFFFFFFFF) > 0x3FF0000000000000) { ok = 0; }
+            if (finite(load64(r + 16 + i * 8)) == 0) { ok = 0; }
+            i = i + 1;
+        }
+        # R_10 must be zero or rounding residue: its exponent at least 40 below R_00's.
+        var e00 = (ganita_mat_get(r, 0, 0) >> 52) & 0x7FF;
+        var r10 = ganita_mat_get(r, 1, 0) & 0x7FFFFFFFFFFFFFFF;
+        if (r10 != 0 && ((r10 >> 52) & 0x7FF) + 40 > e00) { ok = 0; }
+    }
+    verdict(ok, label);
+    if (rc != 0) {
+        out("  status ");
+        fmt_int(rc);
+        out("\n");
+        return 0;
+    }
+    out("  Q00 ");
+    hex(ganita_mat_get(q, 0, 0));
+    out("  R00 ");
+    hex(ganita_mat_get(r, 0, 0));
+    out("  R10 ");
+    hex(ganita_mat_get(r, 1, 0));
+    out("\n");
+    return 0;
+}
+
+# least_squares(a, (r0, r1)), where (r0, r1) = A·(1, -1) rounded at the control's scale: the
+# solution is (1, -1) to within the rounding of the right-hand side.
+fn ls_row(label, a, r0, r1) {
+    var bv = alloc(16);
+    store64(bv, r0);
+    store64(bv + 8, r1);
+    var x = alloc(16);
+    var rc = ganita_mat_least_squares(a, bv, x);
+    var ok = 1;
+    if (rc == 0) {
+        # Compared as sign and magnitude bits, which order finite doubles as their values.
+        var x0 = load64(x);
+        var x1 = load64(x + 8);
+        var a1 = x1 & 0x7FFFFFFFFFFFFFFF;
+        if ((x0 >> 63) != 0 || x0 < 0x3FE0000000000000 || x0 > 0x4000000000000000) { ok = 0; }
+        if ((x1 >> 63) == 0 || a1 < 0x3FE0000000000000 || a1 > 0x4000000000000000) { ok = 0; }
+    }
+    verdict(ok, label);
+    if (rc != 0) {
+        out("  status ");
+        fmt_int(rc);
+        out("\n");
+        return 0;
+    }
+    out("  x0 ");
+    hex(load64(x));
+    out("  x1 ");
+    hex(load64(x + 8));
+    out("\n");
+    return 0;
+}
+
+fn main() {
+    # 1. All-equal, c = 1.54·2^1022: ||x|| = 2.18·2^1022 and v0 + ||x|| = 3.72·2^1022 fit, ||v|| =
+    #    4.02·2^1022 does not (the band is 1.531 < c/2^1022 <= 1.657). Exact R_00 = -sqrt(2)·c.
+    qr_row("qr(1.54·[[1, 1], [1, 1]]), control         ", m22(0x3FF8A3D70A3D70A4, 0x3FF8A3D70A3D70A4,
+        0x3FF8A3D70A3D70A4, 0x3FF8A3D70A3D70A4));
+    qr_row("qr(1.54·2^1022·[[1, 1], [1, 1]])           ", m22(0x7FD8A3D70A3D70A4, 0x7FD8A3D70A3D70A4,
+        0x7FD8A3D70A3D70A4, 0x7FD8A3D70A3D70A4));
+    # 2. G = [[0.3141592653589793, 0.7071067811865476], [1.3507, -0.4142135623730951]], full rank;
+    #    at 2^1023 column 0's norm is 0.69·2^1024 and its reflector's 1.08·2^1024.
+    var g = m22(0x3FD41B2F769CF0E0, 0x3FE6A09E667F3BCD, 0x3FF59C779A6B50B1, 0xBFDA827999FCEF33);
+    var gw = m22(0x7FC41B2F769CF0E0, 0x7FD6A09E667F3BCD, 0x7FE59C779A6B50B1, 0xFFCA827999FCEF33);
+    qr_row("qr(G), control                             ", g);
+    qr_row("qr(G·2^1023)                               ", gw);
+    # 3. All-equal, c = 1.8·2^1022: v0 + ||x|| = 4.35·2^1022 overflows; exact R_00 = -2.55·2^1022.
+    qr_row("qr(1.8·[[1, 1], [1, 1]]), control          ", m22(0x3FFCCCCCCCCCCCCD, 0x3FFCCCCCCCCCCCCD,
+        0x3FFCCCCCCCCCCCCD, 0x3FFCCCCCCCCCCCCD));
+    qr_row("qr(1.8·2^1022·[[1, 1], [1, 1]])            ", m22(0x7FDCCCCCCCCCCCCD, 0x7FDCCCCCCCCCCCCD,
+        0x7FDCCCCCCCCCCCCD, 0x7FDCCCCCCCCCCCCD));
+    # 4. [[1.1, 0.3], [0.5, 0.9]]: at 2^1023, v0 + ||x|| = 2.31·2^1023 overflows; column norms
+    #    0.60·2^1024 and 0.47·2^1024.
+    qr_row("qr([[1.1, 0.3], [0.5, 0.9]]), control      ", m22(0x3FF199999999999A, 0x3FD3333333333333,
+        0x3FE0000000000000, 0x3FECCCCCCCCCCCCD));
+    qr_row("qr([[1.1, 0.3], [0.5, 0.9]]·2^1023)        ", m22(0x7FE199999999999A, 0x7FC3333333333333,
+        0x7FD0000000000000, 0x7FDCCCCCCCCCCCCD));
+    # 5. Column 0 = 1.234567·2^-22·(1, 1), column 1 = 1.6·(1, 1): column 0's reflector is
+    #    harmless, and at 2^1022 the update of column 1 forms 2·(v·r_1) = 4.18·2^1022.
+    qr_row("qr([[e, 1.6], [e, 1.6]]), control          ", m22(0x3E93C0C9539B8887, 0x3FF999999999999A,
+        0x3E93C0C9539B8887, 0x3FF999999999999A));
+    qr_row("qr([[e, 1.6], [e, 1.6]]·2^1022)            ", m22(0x7E73C0C9539B8887, 0x7FD999999999999A,
+        0x7E73C0C9539B8887, 0x7FD999999999999A));
+    # 6. least_squares(G, G·(1, -1)) and the same system times 2^1023.
+    ls_row("least_squares(G, G·(1, -1)), control      ", g, 0xBFD9260D566186BA, 0x3FFC3D1600EA8C7E);
+    ls_row("least_squares(G·2^1023, G·(1, -1)·2^1023) ", gw, 0xFFC9260D566186BA, 0x7FEC3D1600EA8C7E);
+    out("rows wrong: ");
+    fmt_int(_bad);
+    out("\n");
+    return _bad;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

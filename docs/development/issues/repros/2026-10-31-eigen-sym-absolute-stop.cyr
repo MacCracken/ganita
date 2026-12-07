@@ -1,0 +1,135 @@
+# ganita_mat_eigen_sym stops when the largest off-diagonal is below LINALG_EPS times the largest
+# |a_ij| of the input, so an eigenvalue is accurate only to about 1e-12·max|a| — absolute, not
+# relative — and the call succeeds. A matrix whose off-diagonal coupling is below that line is
+# returned as its own diagonal after 0 rotations:
+#   - [[1, e], [e, 1]], e = 1e-13: eigenvalues 1 ± e (450 ulp from 1), returned (1, 1);
+#   - diag(1e6) ⊕ [[1, 1e-7], [1e-7, 1]]: eigenvalues 1e6 and 1 ± 1e-7, returned (1e6, 1, 1).
+#
+# Self-proving: the exit code is the number of rows whose eigenvalues are wrong — 0 when every
+# returned eigenvalue is within 4 ulp of the exact one, rounded once (computed with python3
+# Fraction: the exact eigenvalues of these matrices are rational). Eigenvalues are compared as
+# sorted sets (every value here is positive, so bit patterns order as values). The control,
+# [[2, 1], [1, 2]] (eigenvalues 3 and 1), must stay right.
+#
+# Filed with docs/development/issues/2026-10-31-eigen-sym-absolute-stop.md. Found by hisab 3.4.0's
+# audit (its eigen_symmetric wraps this function).
+#
+# Build and run from the ganita repo root:
+#   cyrius build docs/development/issues/repros/2026-10-31-eigen-sym-absolute-stop.cyr /tmp/eigabs
+#   /tmp/eigabs; echo "exit=$?"      # -> 2 on 1.2.15
+#
+# Every value is written as a bit pattern. Includes src/ directly; to run it against a stdlib
+# fold, drop the include lines and build from a directory whose cyrius.cyml pins the toolchain
+# and declares stdlib "ganita".
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/math.cyr"
+
+include "src/matrix.cyr"
+include "src/linalg.cyr"
+
+var _bad = 0;
+var _hexd = "0123456789abcdef";
+
+fn out(s) { syscall(1, 1, s, strlen(s)); return 0; }
+
+fn hex(v) {
+    var buf[18];
+    store8(&buf, 48);
+    store8(&buf + 1, 120);
+    var i = 0;
+    while (i < 16) {
+        store8(&buf + 2 + i, load8(_hexd + ((v >> ((15 - i) * 4)) & 15)));
+        i = i + 1;
+    }
+    syscall(1, 1, &buf, 18);
+    return 0;
+}
+
+# Sort n bit patterns ascending (positive doubles order as their bits).
+fn sort_bits(p, n) {
+    var i = 1;
+    while (i < n) {
+        var k = load64(p + i * 8);
+        var j = i - 1;
+        while (j >= 0 && load64(p + j * 8) > k) {
+            store64(p + (j + 1) * 8, load64(p + j * 8));
+            j = j - 1;
+        }
+        store64(p + (j + 1) * 8, k);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# m: n×n input; want: n exact eigenvalues as bit patterns, ascending.
+fn row(label, m, n, want) {
+    var vals = alloc(n * 8);
+    var vecs = ganita_mat_new(n, n);
+    var rc = ganita_mat_eigen_sym(m, vals, vecs);
+    var ok = 1;
+    if (rc < 0) { ok = 0; }   # rc >= 0 is the number of rotations applied
+    sort_bits(vals, n);
+    var i = 0;
+    while (i < n) {
+        var d = load64(vals + i * 8) - load64(want + i * 8);
+        if (d < 0) { d = 0 - d; }
+        if (d > 4) { ok = 0; }
+        i = i + 1;
+    }
+    if (ok == 1) { out("  ok    "); } else {
+        out("  WRONG ");
+        _bad = _bad + 1;
+    }
+    out(label);
+    out("  rotations ");
+    fmt_int(rc);
+    i = 0;
+    while (i < n) {
+        out("  got ");
+        hex(load64(vals + i * 8));
+        out(" want ");
+        hex(load64(want + i * 8));
+        i = i + 1;
+    }
+    out("\n");
+    return 0;
+}
+
+fn main() {
+    var one = 0x3FF0000000000000;
+    # [[1, e], [e, 1]], e = 1e-13 (0x3D3C25C268497682): exact 1 - e, 1 + e.
+    var a = ganita_mat_new(2, 2);
+    ganita_mat_set(a, 0, 0, one); ganita_mat_set(a, 0, 1, 0x3D3C25C268497682);
+    ganita_mat_set(a, 1, 0, 0x3D3C25C268497682); ganita_mat_set(a, 1, 1, one);
+    var wa = alloc(16);
+    store64(wa, 0x3FEFFFFFFFFFFC7B); store64(wa + 8, 0x3FF00000000001C2);
+    row("[[1, 1e-13], [1e-13, 1]]               ", a, 2, wa);
+    # diag(1e6) + [[1, 1e-7], [1e-7, 1]]: exact 1 - 1e-7, 1 + 1e-7, 1e6.
+    var b = ganita_mat_new(3, 3);
+    ganita_mat_set(b, 0, 0, 0x412E848000000000);
+    ganita_mat_set(b, 1, 1, one); ganita_mat_set(b, 1, 2, 0x3E7AD7F29ABCAF48);
+    ganita_mat_set(b, 2, 1, 0x3E7AD7F29ABCAF48); ganita_mat_set(b, 2, 2, one);
+    var wb = alloc(24);
+    store64(wb, 0x3FEFFFFFCA501ACB); store64(wb + 8, 0x3FF000001AD7F29B); store64(wb + 16, 0x412E848000000000);
+    row("diag(1e6) + [[1, 1e-7], [1e-7, 1]]     ", b, 3, wb);
+    # Control: [[2, 1], [1, 2]] -> 1, 3.
+    var c = ganita_mat_new(2, 2);
+    ganita_mat_set(c, 0, 0, 0x4000000000000000); ganita_mat_set(c, 0, 1, one);
+    ganita_mat_set(c, 1, 0, one); ganita_mat_set(c, 1, 1, 0x4000000000000000);
+    var wc = alloc(16);
+    store64(wc, one); store64(wc + 8, 0x4008000000000000);
+    row("[[2, 1], [1, 2]], control              ", c, 2, wc);
+    out("rows wrong: ");
+    fmt_int(_bad);
+    out("\n");
+    return _bad;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

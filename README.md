@@ -13,14 +13,17 @@ Written in [Cyrius](https://github.com/MacCracken/cyrius).
 
 ## Status
 
-**1.2.14** — toolchain 6.6.18; `dist/` regenerated with a compile-verified requires block, so
-`include "dist/ganita.cyr"` alone compiles, and a three-leaf sidecar (`math alloc fmt`). See
-[`CHANGELOG.md`](CHANGELOG.md) for the full history and
+**1.3.0** — toolchain 6.7.18; every open filing closed; a correctly rounded `_cr` tier in f64 and
+f32 ([ADR 0006](docs/adr/0006-correctly-rounded-tier-is-opt-in.md)); exact `fmod`; an opt-in fast
+tanh ([ADR 0007](docs/adr/0007-tanh-fast-is-opt-in.md)); allocation-free `lu_solve`,
+`cholesky_solve` and `inv_into`. See [`CHANGELOG.md`](CHANGELOG.md) for the full history and
 [`docs/development/state.md`](docs/development/state.md) for the live snapshot.
 Recent releases in brief:
 
 | | |
 |---|---|
+| **1.3.0** | `ganita_f64_*_cr` / `ganita_f32_*_cr` (exp, expm1, ln, log1p, log2, log10, sin, cos, sincos, tan, acos, asin, atan2, hypot, pow, tanh), vendored from kimiya / pramana / ushma / impetus tags (asin ganita's own); `ganita_f64_fmod` / `ganita_f32_fmod` (exact); `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast`; `ganita_mat_inv_into`; `lu_solve` / `cholesky_solve` take no memory; eigen_sym's relative stop; qr / least_squares near DBL_MAX; `pow(-1, huge)`; gaussian_elim judges A alone; toolchain 6.7.18 |
+| **1.2.15** | toolchain 6.7.5 (the W2 stdlib wave) |
 | **1.2.14** | toolchain 6.6.18; `dist/ganita.cyr` carries a compile-verified `# Requires` block (raw-includable); `dist/ganita.deps` 10 leaves → `math alloc fmt` |
 | **1.2.13** | `pseudo_inv` / `condition` work in the SVD's working scale: no NaN entries for a σ below 2^-1024, and condition(DBL_MAX·[[1, 1], [1, −1]]) is 1, not −1.0 |
 | **1.2.12** | SVD rewritten as Jacobi on a column- and row-pivoted QR ([ADR 0005](docs/adr/0005-svd-is-jacobi-on-a-pivoted-qr.md)): no finite input known to reach non-convergence, now `-3`; 2.5–2.8× faster at 20×20 and 40×40; non-finite input refused across linalg ([ADR 0004](docs/adr/0004-non-finite-input.md)); toolchain 6.6.15 |
@@ -45,8 +48,10 @@ Recent releases in brief:
 |--------|---------------|---------|
 | `matrix` | `ganita_mat_*` | dense f64 matrix: new / from / identity / get / set / add / sub / scale / mul / transpose / dot / print |
 | `linalg` | `ganita_mat_*` | copy / neg / row / col / set_row / set_col / submatrix / trace / eq / is_symmetric / frobenius / max_norm · LU / det / inverse / Cholesky / QR / Gaussian-elim / least-squares / eigen-sym / SVD / pseudo-inverse / rank / condition |
-| `math_advanced` | `ganita_f64_*`, `ganita_fibonacci`/`ganita_binomial` | transcendental (sinh/cosh/tanh/pow/cbrt/tan/asin/acos/atan2/asinh/acosh/atanh/hypot) + number theory |
-| `math_f32` | `ganita_f32_*` | single-precision scalar tier: native arithmetic (add/sub/mul/div), comparators (lt/le/gt/ge), shape (abs/neg/sign/min/max/clamp/floor/ceil/trunc/round/lerp), sqrt, and transcendental forwarders |
+| `math_advanced` | `ganita_f64_*`, `ganita_fibonacci`/`ganita_binomial` | transcendental (sinh/cosh/tanh/pow/cbrt/tan/asin/acos/atan2/asinh/acosh/atanh/hypot), exact fmod, number theory |
+| `crmath_data`, `crmath` | private `_gcr_*` | the correctly rounded tier's tables and kernels, vendored by `scripts/vendor_crmath.py` from sibling tags (never edited by hand) |
+| `crmath_api` | `ganita_f64_*_cr`, `ganita_f32_*_cr`, `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast` | the correctly rounded tier: exp / expm1 / ln / log1p / log2 / log10 / sin / cos / sincos / tan / acos / asin / atan2 / hypot / pow / tanh, RN of the exact value, the same bits on every target; and the opt-in fast tanh built on its exp |
+| `math_f32` | `ganita_f32_*` | single-precision scalar tier: native arithmetic (add/sub/mul/div), comparators (lt/le/gt/ge), shape (abs/neg/sign/min/max/clamp/floor/ceil/trunc/round/lerp), sqrt, fmod, and transcendental forwarders |
 
 ### Back-compat aliases
 
@@ -72,10 +77,10 @@ array-returning functions; **negative** for the status ones (`-1` allocation,
 `-2` contract violation, `-3` non-convergence), so `< 0` is a universal failure
 test; and **NaN** for `det` and `condition` — because `0.0` and `-1.0` are real
 answers *about the matrix* there, and overloading either would report an
-invertible matrix as singular. Three functions fail with `0` instead of a
+invertible matrix as singular. Four functions fail with `0` instead of a
 negative: `ganita_mat_lu`, whose successes are the permutation signs `+1`/`-1`,
-and `ganita_mat_cholesky` and `ganita_mat_gaussian_elim`, which return `1` on
-success. A NaN or infinite input is refused by every function that judges a
+and `ganita_mat_cholesky`, `ganita_mat_gaussian_elim` and `ganita_mat_inv_into`,
+which return `1` on success. A NaN or infinite input is refused by every function that judges a
 matrix ([ADR 0004](docs/adr/0004-non-finite-input.md)). The full table is in
 [`docs/examples/README.md`](docs/examples/README.md).
 

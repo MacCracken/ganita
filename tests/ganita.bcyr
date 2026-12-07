@@ -23,6 +23,9 @@ include "src/matrix.cyr"
 include "src/linalg.cyr"
 include "src/math_advanced.cyr"
 include "src/math_f32.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
 
 # Empty call: measures the harness floor, not any ganita work.
 fn bench_noop(): i64 { return 0; }
@@ -192,6 +195,97 @@ fn bench_inv(n, reps, handle): i64 {
     return 0;
 }
 
+# Time `reps` inv_into calls of an n x n matrix into one held result and scratch (1.3.0).
+fn bench_inv_into(n, reps, handle): i64 {
+    var a = bench_sym_matrix(n);
+    var out = ganita_mat_new(n, n);
+    var scr = alloc(ganita_mat_inv_scratch_bytes(n));
+    if (a == 0 || out == 0 || scr == 0) { return 0 - 1; }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < reps) {
+        ganita_mat_inv_into(a, out, scr);
+        i = i + 1;
+    }
+    bench_batch_stop(handle, reps);
+    bench_report(handle);
+    return 0;
+}
+
+# Time `reps` solves from held factors of an n x n system: kind 0 lu_solve, 1 lu_solve in
+# place (out_x == b, b refilled each time), 2 cholesky_solve. A^T·A + n·I is SPD, so both
+# factorisations succeed. 1.3.0: none of them allocates.
+fn bench_solve(kind, n, reps, handle): i64 {
+    var a = bench_sym_matrix(n);
+    var spd = ganita_mat_mul(ganita_mat_transpose(a), a);
+    var k = 0;
+    while (k < n) {
+        ganita_mat_set(spd, k, k, f64_add(ganita_mat_get(spd, k, k), f64_from(n)));
+        k = k + 1;
+    }
+    var f = ganita_mat_new(n, n);
+    var piv = alloc(n * 8);
+    var b = alloc(n * 8);
+    var x = alloc(n * 8);
+    k = 0;
+    while (k < n) {
+        store64(b + k * 8, f64_from(k + 1));
+        k = k + 1;
+    }
+    if (kind == 2) { ganita_mat_cholesky(spd, f); } else { ganita_mat_lu(spd, f, piv); }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < reps) {
+        if (kind == 0) { ganita_mat_lu_solve(f, piv, b, x); }
+        if (kind == 1) {
+            k = 0;
+            while (k < n) {
+                store64(x + k * 8, load64(b + k * 8));
+                k = k + 1;
+            }
+            ganita_mat_lu_solve(f, piv, x, x);
+        }
+        if (kind == 2) { ganita_mat_cholesky_solve(f, b, x); }
+        i = i + 1;
+    }
+    bench_batch_stop(handle, reps);
+    bench_report(handle);
+    return 0;
+}
+
+# Time fmod over 1,024 pairs, x in [-200, 200) and y in [4, 64): pravash's periodic-sampler
+# ranges, where it measured its stand-in (the same algorithm) at 20 ns. kind 0 f64, 1 f32.
+fn bench_fmod(kind, handle): i64 {
+    var xs = alloc(1024 * 8);
+    var ys = alloc(1024 * 8);
+    BSEED = 777;
+    var k = 0;
+    while (k < 1024) {
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        var x = f64_sub(f64_div(f64_from(BSEED % 400000), f64_from(1000)), f64_from(200));
+        BSEED = (BSEED * 1103515245 + 12345) & 0x7FFFFFFF;
+        var y = f64_add(f64_from(4), f64_div(f64_from(BSEED % 60000), f64_from(1000)));
+        if (kind == 1) {
+            x = f32_from(x);
+            y = f32_from(y);
+        }
+        store64(xs + k * 8, x);
+        store64(ys + k * 8, y);
+        k = k + 1;
+    }
+    bench_batch_start(handle);
+    var i = 0;
+    while (i < 1000000) {
+        var j = (i & 1023) * 8;
+        if (kind == 0) { ganita_f64_fmod(load64(xs + j), load64(ys + j)); }
+        if (kind == 1) { ganita_f32_fmod(load64(xs + j), load64(ys + j)); }
+        i = i + 1;
+    }
+    bench_batch_stop(handle, 1000000);
+    bench_report(handle);
+    return 0;
+}
+
 # The cube root a consumer had to write through 1.2.5: sign split around
 # pow(|x|, 1/3). Baseline only — it is neither exact on cubes nor correctly rounded.
 fn bench_cbrt_via_pow(x): i64 {
@@ -280,7 +374,7 @@ fn bench_atan2(use_old, handle): i64 {
 }
 
 # Time 1,000,000 calls of one hyperbolic-family function at x. fid: 1 sinh, 2 tanh,
-# 3 atanh, 4 asinh, 5 acosh, 6 asin.
+# 3 atanh, 4 asinh, 5 acosh, 6 asin, 7 tanh_fast (1.3.0).
 fn bench_hyp(fid, x, handle): i64 {
     bench_batch_start(handle);
     var i = 0;
@@ -291,6 +385,7 @@ fn bench_hyp(fid, x, handle): i64 {
         if (fid == 4) { ganita_f64_asinh(x); }
         if (fid == 5) { ganita_f64_acosh(x); }
         if (fid == 6) { ganita_f64_asin(x); }
+        if (fid == 7) { ganita_f64_tanh_fast(x); }
         i = i + 1;
     }
     bench_batch_stop(handle, 1000000);
@@ -490,6 +585,10 @@ fn main(): i64 {
     bench_hyp(1, 0x4014000000000000, bench_new("f64_sinh(5) (expm1 form above 1)"));
     bench_hyp(2, 0x4014000000000000, bench_new("f64_tanh(5) (expm1 form above 1)"));
     bench_hyp(1, 0x4086300000000000, bench_new("f64_sinh(710) (past exp's overflow)"));
+    # 1.3.0: the opt-in tanh_fast (ADR 0007), the same two arguments as tanh above: the
+    # Cephes rational below 0.625, 1 - 2/(exp_cr(2|x|) + 1) from there to 20.
+    bench_hyp(7, 0x3F50624DD2F1A9FC, bench_new("f64_tanh_fast(1e-3) (rational)"));
+    bench_hyp(7, 0x4014000000000000, bench_new("f64_tanh_fast(5) (exp_cr form)"));
 
     # --- 1.2.11: tan vs the sin/cos quotient it replaces ---
     # ganita_f64_tan reduces once and runs one kernel; f64_sin(x) / f64_cos(x), the
@@ -514,6 +613,17 @@ fn main(): i64 {
     bench_svd(20, 0, 20, bench_new("mat_svd 20x20 (full)"));
     bench_svd(40, 0, 5, bench_new("mat_svd 40x40 (full)"));
     bench_svd(10, 1, 200, bench_new("mat_svd 10x10, row 3 zero (1.2.11: -1)"));
+    # --- 1.3.0: the solvers take no scratch; inv_into; fmod ---
+    # lu_solve and cholesky_solve keep y in out_x (bit-identical; the alloc they made per
+    # call is gone), and inv_into is mat_inv into held memory. fmod is exact integer work,
+    # one shift-subtract per binade of exponent gap.
+    bench_solve(0, 40, 2000, bench_new("lu_solve n=40 (held factors)"));
+    bench_solve(1, 40, 2000, bench_new("lu_solve n=40 in place (out_x == b)"));
+    bench_solve(2, 40, 2000, bench_new("cholesky_solve n=40 (held factor)"));
+    bench_inv_into(3, 100000, bench_new("mat_inv_into 3x3 (held out + scratch)"));
+    bench_inv(3, 100000, bench_new("mat_inv 3x3 (allocates)"));
+    bench_fmod(0, bench_new("f64_fmod (x in [-200,200), y in [4,64))"));
+    bench_fmod(1, bench_new("f32_fmod (same ranges)"));
     return 0;
 }
 

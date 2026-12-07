@@ -105,3 +105,17 @@ header of `src/linalg.cyr` says the same.
 **A NaN or infinite input is a contract violation**, `-2` in a status function and each function's
 own failure shape elsewhere, in every function that judges a matrix. Where that line falls, and
 why the carriers propagate instead, is [ADR 0004](0004-non-finite-input.md).
+
+## Amendment — 1.3.0 (2026-12-07)
+
+**Four exceptions.** `ganita_mat_inv_into(m, out, scratch)` (1.3.0) returns `1` on success and `0`
+on any failure, with `out` untouched. It is `ganita_mat_inv` into caller memory, whose failure is
+null, so `0` keeps the "no inverse" reading, and its requester asked for `1 / 0`
+([`2026-11-11-mat-inv-allocates-per-call`](../development/issues/archived/2026-11-11-mat-inv-allocates-per-call.md)).
+The rule is now: `< 0` on every status function except `lu`, `cholesky`, `gaussian_elim` and
+`inv_into`, and `== 0` on those four.
+
+**`-1` only where memory is taken.** `ganita_mat_lu_solve` and `ganita_mat_cholesky_solve` allocated
+their forward-substitution vector per call, and so could return `-1`. From 1.3.0 they solve in
+`out_x` and take no memory, so `-1` is no longer returned; `-2` is unchanged. A caller testing `< 0`
+or `!= 0` is unaffected.

@@ -188,9 +188,12 @@ jobs:
       # is the number to plan against; the tool's is the number to ratchet.
       # Both must pass. Raise this whenever real coverage lands (88 -> 89 at
       # 1.2.11: 152/170, the new private kernels each called by name; 89 -> 91 at
-      # 1.2.12: 173/190, every new SVD and non-finite helper called by name).
+      # 1.2.12: 173/190, every new SVD and non-finite helper called by name; 91 -> 93
+      # at 1.3.0: 229/246, every new public fn, linalg helper and asin helper called by name).
+      # The vendored correctly rounded kernels (src/crmath.cyr, src/crmath_data.cyr)
+      # are printed but not counted: see the script's header.
       - name: Reference coverage floor (word-boundary)
-        run: ./scripts/coverage-honest.sh 91
+        run: ./scripts/coverage-honest.sh 93
 
       # --- Distribution: ganita's actual product is dist/, not build/ ---------
 

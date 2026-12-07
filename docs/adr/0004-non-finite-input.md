@@ -61,6 +61,13 @@ them, as IEEE arithmetic does.**
   outside [0, n) and a non-square factor, both of which read out of bounds, and `frobenius` no
   longer overflows on finite entries above ~1.3e154. Finite input can still produce non-finite
   output where an intermediate overflows (qr near DBL_MAX); that is visible and stays a known gap.
+  - *Closed at 1.3.0.* That gap was not always visible: between about 1.53·2^1022 and 1.66·2^1022
+    qr returned Q = I and R = A, every entry finite, with status 0
+    ([`2026-10-31-qr-householder-overflow-near-dbl-max`](../development/issues/archived/2026-10-31-qr-householder-overflow-near-dbl-max.md)).
+    qr and least_squares now factor a copy scaled by 2^-64 once the largest entry passes 2^1000,
+    and scale back. Finite input gives a non-finite output only where the EXACT result overflows:
+    an R entry above DBL_MAX (|R_00| = ||a_0|| can reach sqrt(m)·DBL_MAX) is ±∞, as IEEE rounds
+    it, and as `pseudo_inv` settled at 1.2.13.
 
 ## Alternatives considered
 

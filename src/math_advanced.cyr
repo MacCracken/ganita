@@ -672,7 +672,14 @@ fn _gn_pow_exp2(p_h, p_l, z): i64 {
     return f64_mul(((hj & 0xFFFFFFFF) << 32) | (zz & 0xFFFFFFFF), _GP_TWOM54);
 }
 
+# ax^y for a finite ax > 0 and a finite, non-zero y (see the section header).
+# ax == 1 answers 1 first, as fdlibm's special-value block does (`|x| == 1`). Without
+# it, a |y| > 2^64 reached the over/underflow branch below with ix = 0x3FF00000 and
+# returned +inf or +0: ganita_f64_pow(-1, y) calls this with ax = 1 for every even
+# integral y, and each finite |y| > 2^64 is one, so pow(-1, 1e20) was +inf and
+# pow(-1, -1e20) +0 through 1.2.15 (filed 2026-11-08). pow(+1, y) never reaches here.
 fn _gn_pow_pos(ax, y): i64 {
+    if (ax == F64_ONE) { return F64_ONE; }
     var ix = ax >> 32;
     var hy = y >>> 32;
     var iy = hy & 0x7FFFFFFF;
@@ -1323,6 +1330,83 @@ fn ganita_f64_hypot(x, y): i64 {
     var rx = f64_div(ax, mx);
     var ry = f64_div(ay, mx);
     return f64_mul(mx, f64_sqrt(f64_add(f64_mul(rx, rx), f64_mul(ry, ry))));
+}
+
+# fmod(x, y) (1.3.0): C's fmod, Rust's `%` on f64. The remainder of TRUNCATED division,
+# x - n·y with n = trunc(x/y) taken exactly, which is always representable, so the
+# result is EXACT. It carries x's sign, a zero result included: fmod(-6, 3) is -0.
+# IEEE 754's `remainder` rounds the quotient to nearest instead; that is a different
+# operation. C11 F.10.7.1's specials:
+#   fmod(±0, y) = ±0 for y != 0;  fmod(x, ±inf) = x for finite x (|x| < |y| returns x);
+#   fmod(±inf, y) and fmod(x, ±0) = 0xFFF8000000000000, x86-64 glibc's default NaN, the
+#     same bits on every target;
+#   a NaN argument: x's if x is one, else y's, with the quiet bit (bit 51) set and the
+#     sign and payload kept, as glibc returns them.
+# Every result is glibc 2.44's fmod bit for bit: 1,000,000 seeded pairs (random bit
+# patterns and every structured class: exact multiples, wide exponent gaps,
+# subnormals, ±0, ±inf, NaN payloads), checked through ctypes at 1.3.0.
+#
+# The forms people write instead are not fmod: x - trunc(x/y)·y and x - floor(x/y)·y
+# round the quotient (both give 0 for fmod(1, 0.1) = 0.09999999999999995), and the
+# floor form takes the divisor's sign (docs/development/issues/archived/2026-11-11-no-fmod.md).
+#
+# A port of hisab 3.4.1's f64_fmod (same author, same license), itself fdlibm's e_fmod
+# shape: integer bit operations only, so no toolchain, stdlib or target changes a bit.
+# Both magnitudes are unpacked to m·2^(e-1075), m shift-subtracted by y's once per
+# binade of exponent gap (at most 2097), the remainder renormalised. ~20 ns a call.
+fn ganita_f64_fmod(x, y): i64 {
+    var hy = y & 0x7FFFFFFFFFFFFFFF;
+    var sx = x & 0x8000000000000000;
+    var hx = x & 0x7FFFFFFFFFFFFFFF;
+    # y = ±0 first: x - n·0 leaves no remainder below |y| for any n, so it is invalid.
+    # Also keeps the y-normalisation loop below from meeting my = 0.
+    if (hy == 0) {
+        if (hx > 0x7FF0000000000000) { return x | 0x0008000000000000; }
+        return 0xFFF8000000000000;
+    }
+    if (hx >= 0x7FF0000000000000 || hy > 0x7FF0000000000000) {
+        if (hx > 0x7FF0000000000000) { return x | 0x0008000000000000; }
+        if (hy > 0x7FF0000000000000) { return y | 0x0008000000000000; }
+        return 0xFFF8000000000000;                    # x = ±inf
+    }
+    if (hx < hy) { return x; }                        # y = ±inf lands here too
+    # m·2^(e - 1075): a normal mantissa gains its implicit bit, a subnormal takes e = 1
+    # without it. A subnormal x needs nothing more, since |x| >= |y| makes y subnormal
+    # too. y is normalised, so mx < 2·my holds from the start of the loop.
+    var ex = hx >> 52;
+    var mx = hx & 0x000FFFFFFFFFFFFF;
+    if (ex == 0) { ex = 1; } else { mx = mx | 0x0010000000000000; }
+    var ey = hy >> 52;
+    var my = hy & 0x000FFFFFFFFFFFFF;
+    if (ey == 0) {
+        ey = 1;
+        while (my < 0x0010000000000000) {
+            my = my << 1;
+            ey = ey - 1;
+        }
+    } else {
+        my = my | 0x0010000000000000;
+    }
+    # One step per binade of the gap: subtract my where it fits, then double. `>>` is
+    # the logical shift, so 0 - (t >> 63) is all ones exactly when t is negative.
+    var n = ex - ey;
+    var t = 0;
+    while (n > 0) {
+        t = mx - my;
+        mx = (t + (my & (0 - (t >> 63)))) << 1;
+        n = n - 1;
+    }
+    t = mx - my;
+    mx = t + (my & (0 - (t >> 63)));
+    if (mx == 0) { return sx; }                       # an exact multiple: x's signed zero
+    # The remainder is a whole multiple of y's quantum, so shifting it down into the
+    # subnormal range drops only zero bits.
+    while (mx < 0x0010000000000000) {
+        mx = mx << 1;
+        ey = ey - 1;
+    }
+    if (ey >= 1) { return sx | (ey << 52) | (mx & 0x000FFFFFFFFFFFFF); }
+    return sx | (mx >> (1 - ey));
 }
 
 # Fibonacci number (iterative). Returns -1 if n > 92 (overflow).
