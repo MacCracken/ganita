@@ -5125,19 +5125,19 @@ assert_eq(load64(A2_LX) == F64_ONE && load64(A2_LX + 8) == F64_ONE, 1, "  ... x 
 var A2_HV = alloc(24);
 var A2_HZ = ganita_mat_new(3, 2);
 ganita_mat_set(A2_HZ, 0, 0, F64_ONE);
-assert_eq(_linalg_house_step(A2_HZ, 3, 2, 0, A2_HV, 0), 1, "_linalg_house_step: column (1, 0, 0) is reflected (1)");
-assert_eq(_linalg_house_step(A2_HZ, 3, 2, 1, A2_HV, 0), 0, "  ... a zero column is left alone (0)");
-assert_eq(_linalg_house_step(A2_OC, 3, 2, 1, A2_HV, F64_ONE), 1, "  ... a tail above its column's LINALG_EPS: 1");
+assert_eq(_linalg_house_step(A2_HZ, 3, 2, 0, A2_HV, 0, 0), 1, "_linalg_house_step: column (1, 0, 0) is reflected (1)");
+assert_eq(_linalg_house_step(A2_HZ, 3, 2, 1, A2_HV, 0, 0), 0, "  ... a zero column is left alone (0)");
+assert_eq(_linalg_house_step(A2_OC, 3, 2, 1, A2_HV, F64_ONE, 0), 1, "  ... a tail above its LINALG_EPS: 1");
 var A2_H1 = t_m2(F64_ONE, 0, 0, A2_E13);
-assert_eq(_linalg_house_step(A2_H1, 2, 2, 1, A2_HV, F64_ONE), 2, "  ... a lone graded diagonal entry needs no H (2)");
+assert_eq(_linalg_house_step(A2_H1, 2, 2, 1, A2_HV, F64_ONE, 0), 2, "  ... a lone graded diagonal entry: no H (2)");
 # 1.3.0 bit-identity pins below the guards (captured from HEAD): a graded 2x2 near 2^100.
 var A2_GQ = t_m2(0x4630000000000000, 3 << 14, 5 << 14, 0x4620000000000000);
 var A2_GQQ = ganita_mat_new(2, 2);
 var A2_GQR = ganita_mat_new(2, 2);
 ganita_mat_qr(A2_GQ, A2_GQQ, A2_GQR);
 assert_eq(load64(A2_GQR + 16) == 0xC630000000000000 && load64(A2_GQR + 24) == 0x800000000000C000
-  && load64(A2_GQR + 32) == 0x0000000000014000 && load64(A2_GQR + 40) == 0xC620000000000000, 1,
-  "qr([[2^100, 3·2^-1060], [5·2^-1060, 2^99]]): R is 1.3.0's (pin; a 2^64 guard would zero R[0][1])");
+  && load64(A2_GQR + 32) == 0 && load64(A2_GQR + 40) == 0xC620000000000000, 1,
+  "qr([[2^100, 3·2^-1060], [5·2^-1060, 2^99]]): R's upper triangle is 1.3.0's, R[1][0] an exact 0 (1.4.0)");
 assert_eq(ganita_mat_least_squares(A2_GQ, t_arr2(0x4630000000000000, 0x07B0000000000000), A2_LX), 0,
   "  ... least_squares: 0");
 assert_eq(load64(A2_LX) == F64_ONE && load64(A2_LX + 8) == 0x0180000000000000, 1, "  ... x is 1.3.0's (pin)");
@@ -5502,7 +5502,9 @@ assert_eq(t_a3_lu_family(240), 0x89BDCA9B01E1A769,
 assert_eq(t_a3_ge_family(240), 0x52A49CAF733CBF55, "gaussian_elim: 240 [A | b], pinned hash");
 assert_eq(t_a3_chol_family(180), 0xDF7046B77D1F035C,
   "cholesky (both forms), cholesky_solve (both forms): 180 matrices, pinned hash");
-assert_eq(t_a3_qr_family(240), 0x02B75D33B3E8E414,
+# 1.4.0 (G-12) re-pinned this one: qr's R holds exact zeros below the diagonal where it held the
+# residue of applying H, and qr reflects every column with a nonzero tail; least_squares is unchanged.
+assert_eq(t_a3_qr_family(240), 0xEDCAC896EB2EB57A,
   "qr (tall, square, wide), least_squares: 240 shapes up to 12x12, pinned hash");
 assert_eq(t_a3_eig_family(120), 0xFDFDE587ED0FB63C, "eigen_sym: 120 symmetric matrices, pinned hash");
 
@@ -6653,13 +6655,14 @@ assert_eq(t_rv_filled(RV_CXO + 16, 16), 1, "  ... and out untouched (every colum
 assert_eq(RV_CXPR == 0 && t_words_eq(RV_CXP + 16, RV_CX + 16, 16) == 1, 1, "  ... in place: 0, m untouched");
 assert_eq(RV_CYL == 1 && RV_CYI == 0, 1,
   "blockdiag(..., [[2^1000, 2^1023], [0, 2^-77]]): lu 1, inv null, the documented refusal (exact -2^100)");
-# The documented edge of that watch: where the elimination did not overflow, inv keeps 1.3.0's bits,
-# unwatched. diag(2^-1000, 2^-1030) under the default LINALG_EPS, exact inverse diag(2^1000,
-# 2^1030), comes back [[2^1000, NaN], [0, +inf]], the 0·inf of 1.3.0's own solve (a pin).
+# Where the elimination did not overflow, 1.3.1 kept 1.3.0's unwatched solve: diag(2^-1000, 2^-1030)
+# under the default LINALG_EPS, exact inverse diag(2^1000, 2^1030), came back [[2^1000, NaN], [0, +inf]],
+# the 0·inf of that solve. From 1.4.0 (G-10) a column with a ±inf or NaN is solved again, watched:
+# [[2^1000, 0], [0, +inf]], the +inf being the exact 2^1030 past DBL_MAX.
 var RV_NM = ganita_mat_inv(t_m2(0x0170000000000000, 0, 0, 0x0000100000000000));
 assert_eq(RV_NM != 0 && ganita_mat_get(RV_NM, 0, 0) == 0x7E70000000000000
-  && ganita_mat_get(RV_NM, 1, 1) == 0x7FF0000000000000 && _linalg_is_nan(ganita_mat_get(RV_NM, 0, 1)) == 1, 1,
-  "inv(diag(2^-1000, 2^-1030)), not moved: 1.3.0's [[2^1000, NaN], [0, +inf]]");
+  && ganita_mat_get(RV_NM, 1, 1) == 0x7FF0000000000000 && (ganita_mat_get(RV_NM, 0, 1) << 1) == 0
+  && (ganita_mat_get(RV_NM, 1, 0) << 1) == 0, 1, "inv(diag(2^-1000, 2^-1030)), not moved: [[2^1000, 0], [0, +inf]]");
 # (2) _linalg_lu_down scaled the finished rows too, so a finished pivot below 2^-1011 became 0 and
 # lu returned a sign over it (det read it as 2^-1077, inv divided by it); a pivot that rounds to 0
 # at the moved step made a 0/0 NaN refused as an overflow. Both are singular now: lu 0, det 0.0.
@@ -7034,5 +7037,220 @@ assert_eq(ganita_f32_hypot_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 hypot_cr(sNaN,
 assert_eq(ganita_f32_pow_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 pow_cr(sNaN, 1) quiet");
 assert_eq(ganita_f32_pow_cr(QN_ONE32, QN_S32), QN_ONE32, "f32 pow_cr(1, sNaN) = 1 (C99)");
 assert_eq(ganita_f32_tanh_fast(QN_S32), 0x7FC00123, "f32 tanh_fast(sNaN) quiet");
+
+test_group("linalg: lu_solve, cholesky_solve and the unmoved inverse, watched for overflow (1.4.0)");
+# Roadmap G-9 and G-10. Through 1.3.2 these solved unwatched: a product or a component past DBL_MAX
+# became ±inf, and the sums after it turned 0·inf and inf - inf into NaN, all with a success status.
+# Exact expected values throughout (the inputs are powers of two or chosen so the answer is exact).
+var W4_DM = 0x7FEFFFFFFFFFFFFF;
+var W4_X = alloc(32);
+var W4_Y = alloc(32);
+var W4_A = t_m2(0x7FD0000000000000, 0x7FD0000000000000, 0x7FD0000000000000, 0x7FD0000002000000);
+var W4_LU = ganita_mat_new(2, 2);
+var W4_P = alloc(16);
+assert_eq(ganita_mat_lu(W4_A, W4_LU, W4_P) != 0, 1, "lu(2^1022·[[1, 1], [1, 1 + 2^-27]]) factors");
+store64(W4_Y, 0x7E60000000000000);
+store64(W4_Y + 8, 0x7E68000000000000);
+assert_eq(ganita_mat_lu_solve(W4_LU, W4_P, W4_Y, W4_X), 0, "  ... lu_solve with b = (2^999, 1.5·2^999): 0");
+assert_eq(load64(W4_X) == 0xC01FFFFFF8000000 && load64(W4_X + 8) == 0x4020000000000000, 1,
+  "  ... x = RN(exact) = (-7.99999988, 8), where 1.3.2 gave (-inf, 8)");
+assert_eq(ganita_mat_lu_solve(W4_LU, W4_P, W4_Y, W4_Y), 0, "  ... in place: 0");
+assert_eq(t_words_eq(W4_Y, W4_X, 2), 1, "  ... in place: the same bits");
+# A forward-pass overflow whose answer is finite: [[1, 0], [-1, 4]], b = (DBL_MAX, DBL_MAX). y_1 = 2·DBL_MAX,
+# x = (DBL_MAX, DBL_MAX/2) exactly; 1.3.2 gave (NaN, +inf) (x_0 = DBL_MAX - 0·inf).
+var W4_F = t_m2(t_d(1), 0, t_d(0 - 1), t_d(4));
+ganita_mat_lu(W4_F, W4_LU, W4_P);
+store64(W4_Y, W4_DM);
+store64(W4_Y + 8, W4_DM);
+assert_eq(ganita_mat_lu_solve(W4_LU, W4_P, W4_Y, W4_X), 0, "lu_solve([[1, 0], [-1, 4]], (DBL_MAX, DBL_MAX)): 0");
+assert_eq(load64(W4_X) == W4_DM && load64(W4_X + 8) == 0x7FDFFFFFFFFFFFFF, 1, "  ... x = (DBL_MAX, DBL_MAX/2), exact");
+# A component past DBL_MAX is ±inf, the others exact: diag(1, 2^-30), b = (1, 2^1000), exact (1, 2^1030).
+ganita_mat_lu(t_m2(t_d(1), 0, 0, 0x3E10000000000000), W4_LU, W4_P);
+store64(W4_Y, t_d(1));
+store64(W4_Y + 8, 0x7E70000000000000);
+assert_eq(ganita_mat_lu_solve(W4_LU, W4_P, W4_Y, W4_X), 0, "lu_solve(diag(1, 2^-30), (1, 2^1000)): 0");
+assert_eq(load64(W4_X) == t_d(1) && load64(W4_X + 8) == 0x7FF0000000000000, 1,
+  "  ... x = (1, +inf) for an exact (1, 2^1030); 1.3.2 gave (NaN, +inf)");
+# cholesky_solve on L = [[1, 0], [1, 4]] (A = [[1, 1], [1, 17]]), b = (DBL_MAX, -DBL_MAX): exact
+# x = (1.125·DBL_MAX, -DBL_MAX/8), so (+inf, -DBL_MAX/8); 1.3.2 gave (+inf, -inf).
+var W4_L = t_m2(t_d(1), 0, t_d(1), t_d(4));
+store64(W4_Y, W4_DM);
+store64(W4_Y + 8, W4_DM | 0x8000000000000000);
+assert_eq(ganita_mat_cholesky_solve(W4_L, W4_Y, W4_X), 0, "cholesky_solve([[1, 0], [1, 4]], (DBL_MAX, -DBL_MAX)): 0");
+assert_eq(load64(W4_X) == 0x7FF0000000000000 && load64(W4_X + 8) == 0xFFBFFFFFFFFFFFFF, 1,
+  "  ... x = (+inf, -DBL_MAX/8)");
+assert_eq(ganita_mat_cholesky_solve(W4_L, W4_Y, W4_Y), 0, "  ... in place: 0");
+assert_eq(t_words_eq(W4_Y, W4_X, 2), 1, "  ... in place: the same bits");
+# Past the watch's room (32 moves): a caller's factor U = 4x4 with 2^-1000 on the diagonal and 2^1000
+# above it grows x by about 2^2000 a row, past 2^7000: -2 from both solvers.
+var W4_U = ganita_mat_new(4, 4);
+var W4_I = 0;
+while (W4_I < 4) {
+    ganita_mat_set(W4_U, W4_I, W4_I, 0x0170000000000000);
+    if (W4_I < 3) { ganita_mat_set(W4_U, W4_I, W4_I + 1, 0x7E70000000000000); }
+    store64(W4_Y + W4_I * 8, t_d(1));
+    W4_I = W4_I + 1;
+}
+var W4_P4 = alloc(32);
+W4_I = 0;
+while (W4_I < 4) {
+    store64(W4_P4 + W4_I * 8, W4_I);
+    W4_I = W4_I + 1;
+}
+assert_eq(ganita_mat_lu_solve(W4_U, W4_P4, W4_Y, W4_X), 0 - 2, "lu_solve: a solution past 2^3072, -2");
+var W4_LT = ganita_mat_transpose(W4_U);
+assert_eq(ganita_mat_cholesky_solve(W4_LT, W4_Y, W4_X), 0 - 2, "cholesky_solve: a solution past 2^3072, -2");
+# The unmoved inverse (G-10): under LINALG_EPS = 0, [[2^1000, 2^1010], [0, 2^-20]] factors with no
+# elimination; its inverse [[2^-1000, -2^30], [0, 2^20]] forms 2^1010·2^20 on the way, which 1.3.2
+# returned as inv[0][1] = -inf.
+var W4_EPS = LINALG_EPS;
+LINALG_EPS = 0;
+var W4_V = ganita_mat_inv(t_m2(0x7E70000000000000, 0x7F10000000000000, 0, 0x3EB0000000000000));
+LINALG_EPS = W4_EPS;
+assert_eq(W4_V != 0 && ganita_mat_get(W4_V, 0, 0) == 0x0170000000000000
+  && ganita_mat_get(W4_V, 0, 1) == 0xC1D0000000000000 && (ganita_mat_get(W4_V, 1, 0) << 1) == 0
+  && ganita_mat_get(W4_V, 1, 1) == 0x4130000000000000, 1,
+  "inv([[2^1000, 2^1010], [0, 2^-20]]), LINALG_EPS = 0: [[2^-1000, -2^30], [0, 2^20]], exact");
+
+test_group("linalg: qr's minimal top shift, exact skip and triangular R (1.4.0)");
+# G-11: past 2^1000 qr scales by the smallest power of two that brings max|a_ij| to the line (2^-24 here),
+# not 2^-64. [[-6.4e-308, 0], [-1.78e-301, DBL_MAX]] lost its tiny column to underflow in the 2^-64 scale,
+# and 1.3.2 returned R_01 = -inf for an exact -DBL_MAX·(1 - 6.5e-14), with Q·R off A. Now Q·R matches A to
+# 3.3e-16 of max|A| and Q is orthogonal to 4e-16 (checked in exact arithmetic); the bits are pinned.
+var Q4_A = t_m2(0x802702AE4D1FB5D4, 0, 0x817E843D9CCF0CB4, 0x7FEFFFFFFFFFFFFF);
+var Q4_Q = ganita_mat_new(2, 2);
+var Q4_R = ganita_mat_new(2, 2);
+assert_eq(ganita_mat_qr(Q4_A, Q4_Q, Q4_R), 0, "qr([[-6.4e-308, 0], [-1.78e-301, DBL_MAX]]): 0");
+assert_eq(load64(Q4_R + 16) == 0x017E843D9CCF0EE0 && load64(Q4_R + 24) == 0xFFEFFFFFFFFFFDB7 && load64(Q4_R + 32) == 0
+  && load64(Q4_R + 40) == 0xFE98210818200000, 1, "  ... R finite and triangular, R_01 = -DBL_MAX·(1 - 2^-43.2)");
+assert_eq(load64(Q4_Q + 16) == 0xBE98210817C00000 && load64(Q4_Q + 24) == 0x3FEFFFFFFFFFFDB8
+  && load64(Q4_Q + 32) == 0xBFEFFFFFFFFFFDB8 && load64(Q4_Q + 40) == 0xBE98210818200000, 1, "  ... and Q, pinned");
+# G-12: a nearly dependent 3x2, column 2 = column 1 + (0, 2^-50, 2^-49)·4. Its tail after the first reflector
+# is 1e-15 of its norm, below LINALG_EPS: 1.3.2 left it unreflected, so R kept 1.3e-15 at R[2][1] and the
+# residue of the first reflector below R[0][0]. qr now skips only an exactly zero tail and stores the zeros H
+# makes: R = [[-sqrt(3), -sqrt(3)], [0, -1.41e-15], [0, 0]]. least_squares keeps its -2 verdict.
+var Q4_B = ganita_mat_new(3, 2);
+var Q4_I = 0;
+while (Q4_I < 3) {
+    ganita_mat_set(Q4_B, Q4_I, 0, F64_ONE);
+    Q4_I = Q4_I + 1;
+}
+ganita_mat_set(Q4_B, 0, 1, F64_ONE);
+ganita_mat_set(Q4_B, 1, 1, 0x3FF0000000000004);
+ganita_mat_set(Q4_B, 2, 1, 0x3FF0000000000008);
+var Q4_BQ = ganita_mat_new(3, 3);
+var Q4_BR = ganita_mat_new(3, 2);
+assert_eq(ganita_mat_qr(Q4_B, Q4_BQ, Q4_BR), 0, "qr of a nearly dependent 3x2: 0");
+assert_eq(load64(Q4_BR + 32) == 0 && load64(Q4_BR + 48) == 0 && load64(Q4_BR + 56) == 0, 1,
+  "  ... R exactly upper triangular (1.3.2: 3.3e-16 below R[0][0], 1.3e-15 at R[2][1])");
+assert_eq(load64(Q4_BR + 40), 0xBCD94C583ADA5B53, "  ... R[1][1] = -1.41e-15: column 2 reflected");
+var Q4_X = alloc(16);
+assert_eq(ganita_mat_least_squares(Q4_B, t_arr3(F64_ONE, 0x4000000000000000, 0x4008000000000000), Q4_X), 0 - 2,
+  "  ... least_squares: still -2, rank-deficient at LINALG_EPS");
+
+test_group("linalg: the watched triangular passes and their callers, directly (1.4.0)");
+# The private helpers behind G-9 and G-10, each called by name on a case worked by hand.
+var W5_MV = alloc(64);
+store64(W5_MV, 1);
+store64(W5_MV + 8, 3);
+assert_eq(_linalg_tri_level(W5_MV, 2, 5, 0), 5, "_linalg_tri_level(moves at 1 and 3, base 5) at 0: 5");
+assert_eq(_linalg_tri_level(W5_MV, 2, 5, 2), 6, "  ... at 2: 6");
+assert_eq(_linalg_tri_level(W5_MV, 2, 5, 3), 7, "  ... at 3: 7, a move counts at its own position");
+assert_eq(_linalg_tri_level(0, 0, 0, 9), 0, "  ... no moves, base 0: 0");
+# A back pass on diag(1, 2^-30) with x = (1, 2^1000): row 1 overflows (2^1030) and moves at position 0,
+# so the pass ends at level 1 with x' = (2^-64, 2^966); unscaled, (1, +inf).
+var W5_U = t_m2(F64_ONE, 0, 0, 0x3E10000000000000);
+var W5_X = alloc(32);
+store64(W5_X, F64_ONE);
+store64(W5_X + 8, 0x7E70000000000000);
+# room for _LINALG_TRI_CAP moves, as the callers' var fmv[256]
+var W5_M = alloc(256);
+assert_eq(_linalg_tri_pass(W5_X, 8, 2, W5_U + 16, 16, 8, 0, 0, 0, 0, W5_M, 0), 1,
+  "_linalg_tri_pass, back, diag(1, 2^-30), (1, 2^1000): one move");
+assert_eq(load64(W5_M), 0, "  ... at position 0");
+assert_eq(load64(W5_X) == 0x3BF0000000000000 && load64(W5_X + 8) == 0x7C50000000000000, 1,
+  "  ... x = (2^-64, 2^966) at level 1");
+_linalg_tri_unscale(W5_X, 8, 2, W5_M, 1, 0);
+assert_eq(load64(W5_X) == F64_ONE && load64(W5_X + 8) == 0x7FF0000000000000, 1,
+  "_linalg_tri_unscale: (1, +inf), each component times 2^64 once");
+store64(W5_X, F64_ONE);
+_linalg_tri_unscale(W5_X, 8, 1, 0, 0, 2);
+assert_eq(load64(W5_X), 0x47F0000000000000, "  ... base 2, no moves: 1 becomes 2^128");
+store64(W5_X, t_d(3));
+store64(W5_X + 8, t_d(4));
+assert_eq(_linalg_tri_pass(W5_X, 8, 2, W5_U + 16, 16, 8, 0, 0, 0, 0, W5_M, 1), 0,
+  "_linalg_tri_pass from position 1 (row 0), nothing overflows: no moves");
+assert_eq(load64(W5_X) == t_d(3) && load64(W5_X + 8) == t_d(4), 1, "  ... x_0 = 3, x_1 as it was");
+# The 4x4 U of 2^-1000 on the diagonal and 2^1000 above it (see the group before): its back pass needs
+# more than 32 levels, so _linalg_tri_pass gives up (-1) and both solvers' watches refuse (-2).
+var W5_N = ganita_mat_new(4, 4);
+var W5_P = alloc(32);
+var W5_Y = alloc(32);
+var W5_I = 0;
+while (W5_I < 4) {
+    ganita_mat_set(W5_N, W5_I, W5_I, 0x0170000000000000);
+    if (W5_I < 3) { ganita_mat_set(W5_N, W5_I, W5_I + 1, 0x7E70000000000000); }
+    store64(W5_P + W5_I * 8, W5_I);
+    store64(W5_Y + W5_I * 8, F64_ONE);
+    store64(W5_X + W5_I * 8, F64_ONE);
+    W5_I = W5_I + 1;
+}
+assert_eq(_linalg_tri_pass(W5_X, 8, 4, W5_N + 16, 32, 8, 0, 0, 0, 0, W5_M, 0), 0 - 1,
+  "_linalg_tri_pass, back, past 2^3072: -1");
+W5_I = 0;
+while (W5_I < 4) {
+    store64(W5_X + W5_I * 8, F64_ONE);
+    W5_I = W5_I + 1;
+}
+assert_eq(_linalg_lu_solve_watch(W5_N, W5_P, W5_Y, W5_X, 0, 0, 3), 0 - 2,
+  "_linalg_lu_solve_watch, back pass from row 3, past 2^3072: -2");
+var W5_LT = ganita_mat_transpose(W5_N);
+store64(W5_X, 0x7E70000000000000);
+assert_eq(_linalg_chol_solve_watch(W5_LT, W5_Y, W5_X, 1, 1), 0 - 2,
+  "_linalg_chol_solve_watch, forward from row 1, past 2^3072: -2");
+# lu of [[1, 0], [-1, 4]] (either pivot order) and b = (DBL_MAX, DBL_MAX): the forward pass overflows at
+# row 1 (y_1 = 2·DBL_MAX) after y_0 = DBL_MAX; the watch finishes it, exact x = (DBL_MAX, DBL_MAX/2).
+var W5_LU = ganita_mat_new(2, 2);
+var W5_PV = alloc(16);
+ganita_mat_lu(t_m2(F64_ONE, 0, t_d(0 - 1), t_d(4)), W5_LU, W5_PV);
+store64(W5_Y, 0x7FEFFFFFFFFFFFFF);
+store64(W5_Y + 8, 0x7FEFFFFFFFFFFFFF);
+store64(W5_X, 0x7FEFFFFFFFFFFFFF);
+assert_eq(_linalg_lu_solve_watch(W5_LU, W5_PV, W5_Y, W5_X, 0, 1, 1), 0,
+  "_linalg_lu_solve_watch, forward from row 1, (DBL_MAX, DBL_MAX): 0");
+assert_eq(load64(W5_X) == 0x7FEFFFFFFFFFFFFF && load64(W5_X + 8) == 0x7FDFFFFFFFFFFFFF, 1,
+  "  ... x = (DBL_MAX, DBL_MAX/2), exact");
+# cholesky_solve's L = [[1, 0], [1, 4]], b = (DBL_MAX, -DBL_MAX): y_1 = (-DBL_MAX - DBL_MAX)/4 overflows in
+# its sum; exact x = (1.125·DBL_MAX, -DBL_MAX/8), so (+inf, -DBL_MAX/8).
+store64(W5_Y + 8, 0xFFEFFFFFFFFFFFFF);
+store64(W5_X, 0x7FEFFFFFFFFFFFFF);
+assert_eq(_linalg_chol_solve_watch(t_m2(F64_ONE, 0, F64_ONE, t_d(4)), W5_Y, W5_X, 1, 1), 0,
+  "_linalg_chol_solve_watch, forward from row 1, (DBL_MAX, -DBL_MAX): 0");
+assert_eq(load64(W5_X) == 0x7FF0000000000000 && load64(W5_X + 8) == 0xFFBFFFFFFFFFFFFF, 1,
+  "  ... x = (+inf, -DBL_MAX/8)");
+# _linalg_inv_watch on the unmoved factor of [[2^1000, 2^1010], [0, 2^-20]] (LINALG_EPS = 0, no pivoting):
+# column 1 of the inverse, exact (-2^30, 2^20), where the unwatched solve forms 2^1010·2^20.
+var W5_EPS = LINALG_EPS;
+LINALG_EPS = 0;
+var W5_S = alloc(ganita_mat_inv_scratch_bytes(2));
+var W5_DN = 0;
+_linalg_inv_lu(t_m2(0x7E70000000000000, 0x7F10000000000000, 0, 0x3EB0000000000000), 2, W5_S, &W5_DN);
+var W5_O = ganita_mat_new(2, 2);
+assert_eq(W5_DN, 0, "_linalg_inv_lu([[2^1000, 2^1010], [0, 2^-20]]), LINALG_EPS = 0: not moved");
+assert_eq(_linalg_inv_watch(2, W5_S, W5_O, 1, 1), 1, "_linalg_inv_watch, column 1: 1");
+assert_eq(ganita_mat_get(W5_O, 0, 1) == 0xC1D0000000000000 && ganita_mat_get(W5_O, 1, 1) == 0x4130000000000000, 1,
+  "  ... column 1 = (-2^30, 2^20), exact");
+# The 4x4 U above, inverted: column 3 runs past 2^3072, so the watch refuses and so do inv and inv_into.
+var W5_S4 = alloc(ganita_mat_inv_scratch_bytes(4));
+_linalg_inv_lu(W5_N, 4, W5_S4, &W5_DN);
+var W5_O4 = ganita_mat_new(4, 4);
+assert_eq(_linalg_inv_watch(4, W5_S4, W5_O4, 3, 3), 0, "_linalg_inv_watch, a column past 2^3072: 0");
+assert_eq(ganita_mat_inv(W5_N), 0, "  ... inv of that U: null");
+assert_eq(ganita_mat_inv_into(W5_N, W5_O4, W5_S4), 0, "  ... inv_into: 0 (out partly written)");
+LINALG_EPS = W5_EPS;
+assert_eq(_linalg_is_nan(0x7FF8000000000000) == 1 && _linalg_is_nan(0xFFF0000000000001) == 1, 1,
+  "_linalg_is_nan: quiet and negative signalling NaN");
+assert_eq(_linalg_is_nan(0x7FF0000000000000) == 0 && _linalg_is_nan(0x7FEFFFFFFFFFFFFF) == 0, 1,
+  "  ... not +inf, not DBL_MAX");
 
 var r = assert_summary();

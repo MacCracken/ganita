@@ -1,6 +1,6 @@
 # ADR 0001 — One failure vocabulary across the matrix and linalg surface
 
-**Status**: Accepted (amended at 1.2.12, 1.3.0 and 1.3.1, see the end)
+**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1 and 1.4.0, see the end)
 **Date**: 2026-09-07
 **Version**: 1.2.3
 
@@ -178,3 +178,22 @@ target's: `0xFFF8000000000000` on x86_64, `0x7FF8000000000000` on aarch64 (`det_
 `frobenius`, `max_norm` and `dot` dereferenced a null). A NaN that arithmetic makes from the
 caller's values (a NaN entry carried through, inf − inf) is still the target's, so the
 NaN-predicate test above is still how a caller tests.
+
+## Amendment — 1.4.0 (2026-12-07)
+
+The vocabulary stands. Two codes gain a range meaning, found during the call rather than before
+it, so these are the cases where a failure comes after output was written.
+
+**`lu_solve` and `cholesky_solve`'s `-2`** also means the solution is past the watch's room: a
+component past about 2^3072, which their watched substitutions (roadmap G-9,
+[ADR 0004](0004-non-finite-input.md)'s 1.4.0 entry) cannot hold in 32 levels of 2^64. It is found
+during the solve, so `out_x` holds no solution then (and `b` neither, when `out_x` is `b`). Every
+other `-2` is decided before anything is written, as before. Through 1.3.2 such a solve returned
+`0` with ±inf or NaN components.
+
+**`inv`'s null and `inv_into`'s `0`** also mean that a column of an unmoved factor's inverse is
+past the watch's room (roadmap G-10). The columns are solved in order and the refusal comes at the
+first such column, after the earlier ones were written: `inv_into`'s `out` (in place, `m`) is then
+partly written, and `inv` has allocated its result. The moved factor's refusal (1.3.1) still
+checks every column first and writes nothing. Through 1.3.2 the unmoved inverse returned `1` with
+±inf or NaN entries.

@@ -2,11 +2,33 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-07 (1.3.2 — four quick roadmap items: coverage to 277/277, standalone
-> test builds, NaN arguments quieted by the `_cr` tier, `const` vendored constants; toolchain
-> 6.7.18, unchanged).
+> Last refreshed: 2026-12-07 (1.4.0 — the linear-algebra range work, first part: lu_solve,
+> cholesky_solve and the unmoved inverse watched for overflow, qr's minimal top shift and exact
+> triangular R; toolchain 6.7.18, unchanged).
 
 ## Version
+
+**1.4.0** — **the first release of the 1.4.x line** (roadmap G-9, G-10's overflow half, G-11,
+G-12): no linalg function now returns a NaN with a success status for finite input, and qr's Q·R
+matches A to rounding. Toolchain unchanged at 6.7.18. **10,732 assertions** (was 10,683), green on
+x86_64 and aarch64 (qemu), with the same counts in poison and bounds-checked mode. No public
+surface change (137 functions, 55 aliases); word-boundary coverage **283/283**.
+- **Watched triangular passes (G-9, G-10):** `lu_solve`, `cholesky_solve` and the inverse of a
+  factor that never moved run 1.3.2's loops, bit for bit, until a row's result is not finite; the
+  rest goes through `_linalg_tri_pass`, which solves that row again one level (2^-64) down, keeps
+  each component at its own level and scales each back once (`_linalg_tri_unscale`). A component
+  above DBL_MAX is ±inf, correctly signed, and none is NaN. Past 32 levels (about 2^3072) the
+  solve is refused: −2 from the solvers with `out_x` holding no solution, null / 0 from `inv` /
+  `inv_into` with `out` partly written. `cholesky_solve` is 7–10 % slower at 3×3 (a per-row flag);
+  `lu_solve`, `inv_into` and the 40×40 rows are within 1–4 %.
+- **qr to rounding (G-11, G-12):** past 2^1000 qr scales by 2^-(E − 999), 1 to 24 binades, not
+  2^-64 (the DBL_MAX edge's R₀₁ is finite and Q·R matches A); it reflects every column with a
+  nonzero tail, skipping only an exactly zero one as dlarfg does, and stores the zeros its
+  reflectors make, so R is exactly upper triangular. `least_squares` keeps 2^-64 and its
+  LINALG_EPS skip (its −2 rank verdict): bit-identical on a 24,000-matrix differential.
+- **The fuzz harness is tighter:** qr held to rounding and exact triangularity, no NaN with a
+  success from the watched solves and the inverse, and the new range refusals allowed only where
+  they can occur.
 
 **1.3.2** — **four quick items off the 1.3.1 roadmap** (G-4, G-14, G-15, G-17; the roadmap is
 reorganized into release lines 1.4.x to the freeze). Toolchain unchanged at 6.7.18. **10,683
@@ -397,7 +419,7 @@ initial carve out of cyrius stdlib (2026-06-10, cyrius v6.1.26).
 ## Source
 
 Linear-algebra & advanced-math modules carved from cyrius stdlib, public
-functions prefixed `ganita_`. Regenerated from the tree 2026-12-07 (1.3.1):
+functions prefixed `ganita_`. Regenerated from the tree 2026-12-07 (1.4.0):
 
 **Allocation-failure contract (1.2.2).** Every internal `ganita_mat_new` / `alloc`
 is checked, and each function reports in its own return vocabulary: **null** for
@@ -439,13 +461,13 @@ hypot_cr counter (Known gaps).
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
-| `src/linalg.cyr`        | 4150 | 30 | `ganita_mat_*` (extends matrix) |
+| `src/linalg.cyr`        | 4779 | 30 | `ganita_mat_*` (extends matrix) |
 | `src/matrix.cyr`        | 462 | 14 | `ganita_mat_*` |
-| `src/math_advanced.cyr` | 1705 | 16 | `ganita_f64_*` / `ganita_fibonacci` / `ganita_binomial` |
-| `src/math_f32.cyr`      | 595 | 41 | `ganita_f32_*` |
-| `src/crmath_data.cyr`   | 1927 | 0 | generated tables (`_GCR_*`), `scripts/vendor_crmath.py` |
+| `src/math_advanced.cyr` | 1711 | 16 | `ganita_f64_*` / `ganita_fibonacci` / `ganita_binomial` |
+| `src/math_f32.cyr`      | 627 | 41 | `ganita_f32_*` |
+| `src/crmath_data.cyr`   | 1928 | 0 | generated tables (`_GCR_*`), `scripts/vendor_crmath.py` |
 | `src/crmath.cyr`        | 4445 | 0 | 139 vendored kernels (`_gcr_*`), `scripts/vendor_crmath.py` |
-| `src/crmath_api.cyr`    | 722 | 36 | `ganita_f64_*_cr` / `ganita_f32_*_cr` / `*_tanh_fast` |
+| `src/crmath_api.cyr`    | 743 | 36 | `ganita_f64_*_cr` / `ganita_f32_*_cr` / `*_tanh_fast` |
 
 - `src/_compat.cyr` — 55 back-compat aliases (legacy names → `ganita_*`, plus
   `f64_cbrt`, added with its function at 1.2.6 as tanmatra's filing asked, and
@@ -561,8 +583,10 @@ hypot_cr counter (Known gaps).
   on tanh_fast and atan_cr** (351 + 99 + 148 + 36 assertions), then the f32 tier's created NaNs
   (17) and the repros of the second review of the range code (83) + **the 1.3.2 groups: the nine
   helpers reached only through callers, called directly, and NaN arguments quieted by the `_cr`
-  tier and tanh_fast** (30 + 48 assertions). **2,194 assertions.** From 1.3.2 `cyrius test`
-  compiles every suite standalone (`[build] test_standalone = true`), with its own includes alone.
+  tier and tanh_fast** (30 + 48 assertions) + **the 1.4.0 groups: lu_solve, cholesky_solve and the
+  unmoved inverse watched for overflow, qr's minimal shift and exact triangular R, and the watched
+  passes' helpers called directly** (16 + 7 + 26 assertions). **2,243 assertions.** From 1.3.2
+  `cyrius test` compiles every suite standalone (`[build] test_standalone = true`), with its own includes alone.
 - `tests/crmath.tcyr` (1.3.0) — generated by `scripts/oracle/gen_crmath_tests.py`. It holds 3,653
   rows by the generator's count (3,379 at 1.3.0): MPFR's results for every `_cr` function in
   both formats, every binary64 row also through its accurate-path hook, the binary32 midpoints,
@@ -584,9 +608,11 @@ hypot_cr counter (Known gaps).
   bit-identities, fmod against an exact integer reference. CI runs it under `cyrius fuzz --poison`,
   which redzones every `alloc()` block, and the harness sweeps the redzones after every call, so a
   write past a block fails at once with the call's name (exit 86); the run asserts a floor of
-  5,000,000 checks and prints a digest. At 1.3.2, 8 seeds × 15,000 iterations:
-  2,166,538 calls, 9,180,156 checks, digest 0xac102fc8f112e588, 0 failures; 48 seeds (12,998,214
-  calls, 55,077,417 checks, digest 0x4085ff2997886a0c) are clean plain and under `--poison`. Its
+  5,000,000 checks and prints a digest. At 1.4.0, 8 seeds × 15,000 iterations:
+  2,166,538 calls, 9,198,592 checks, digest 0x4c2ca2b19834aec3, 0 failures; 48 seeds (12,998,214
+  calls, 55,186,839 checks, digest 0xcbade3b6cff07d78) are clean plain and under `--poison=ab`.
+  From 1.4.0 it holds qr's residual to rounding and its R to exact triangularity, and a success
+  from lu_solve, cholesky_solve or the inverse to carry no NaN. Its
   first runs found two qr defects in 1.3.0 that 1.3.1's column-relative skip and subnormal lift fixed:
   qr([[1e-13, 1], [1e-13, 1]]) had max|Q·R − A| = 2.0e-13 (now 3.3e-16), and a deep-subnormal 3×2
   had a Q entry of 1.0204 (now every |Q| < 1, and Q·R exact).
@@ -700,7 +726,8 @@ to `91`. At 1.3.0 (6.7.18) the tool reports **180/180** and the word-boundary co
 word-boundary count **267/276 (96 %)**: the audit repairs' new helpers each have direct rows, and
 three dark f32 helpers are gone, inlined. That gate rose to `96`. At 1.3.2 the word-boundary count
 is **277/277 (100 %)**: the last nine dark private helpers have direct rows, and the gate rose to
-`100`, the tool's. The vendored `src/crmath.cyr`
+`100`, the tool's. At 1.4.0 it is **283/283**: the six helpers of the watched passes have direct
+rows. The vendored `src/crmath.cyr`
 (40/139 referenced by name at 1.3.1, 39/139 at 1.3.0) and `src/crmath_data.cyr` are printed but
 not counted: the tests reach them through the 34 public `_cr` names, seventeen functions in both
 formats, which are all called (every helper in `src/crmath_api.cyr` is called by name too), and
@@ -711,13 +738,13 @@ The honest count is the one to plan against. The tool's is kept as a ratchet
 because it sees things a regex does not — but it is not the only gate, because it
 is a number a comment can move.
 
-Per module, honest count at 1.3.2 (the denominator includes private helpers; 1.3.0
+Per module, honest count at 1.4.0 (the denominator includes private helpers; 1.3.0
 figures in brackets; the two entry points, `src/main.cyr` and `src/test.cyr`, are 1/1 each):
 
 | Module | Referenced |
 |---|---|
 | `math_f32.cyr`      | **44/44** (33/36) |
-| `linalg.cyr`        | **78/78** (56/60) |
+| `linalg.cyr`        | **84/84** (56/60) |
 | `matrix.cyr`        | **18/18** (15/16) |
 | `math_advanced.cyr` | **32/32** (23/32) |
 | `crmath_api.cyr`    | **48/48** (45/45) |
@@ -734,7 +761,9 @@ through their callers — the pow core's five pieces (`_gn_pow_log2`, `_gn_pow_l
 the helper's own bits beside the correctly rounded value. `_gn_is_inf` / `_gn_is_nan_pat`
 (`_f64_is_inf` / `_f64_is_nan_pat` through 1.3.0) have direct rows from 1.3.1.
 The 1.2.11 kernels (`_gn_expm1`, `_gn_log1p`, `_gn_exp_half`, `_gn_k_tan`, `_gn_gcd`)
-each have direct rows. History: `_compat.cyr` was published as 40/53 at 1.2.2 and was
+each have direct rows, and from 1.4.0 so do the watched passes' six (`_linalg_tri_level`,
+`_linalg_tri_pass`, `_linalg_tri_unscale`, `_linalg_lu_solve_watch`, `_linalg_chol_solve_watch`,
+`_linalg_inv_watch`). History: `_compat.cyr` was published as 40/53 at 1.2.2 and was
 really 5/53, so the substring counter credited aliases nobody called.
 
 ## CI
@@ -826,8 +855,8 @@ Outside the gate:
 - **`.github/workflows/aarch64.yml`** (1.3.1) cross-builds every suite with the pinned
   toolchain's aarch64 backend and runs it under qemu-user, weekly (Mondays 05:23 UTC)
   and on demand. It is not a merge or release gate: `release.yml` does not wait for it.
-  For 1.3.2 the three suites were cross-built and run under qemu-aarch64 locally: 8,488,
-  2,194 and 1 passed, 0 failed.
+  For 1.4.0 the three suites were cross-built and run under qemu-aarch64 locally
+  (`cyrius test --aarch64`): 8,488, 2,243 and 1 passed, 0 failed.
 - **Releases** (`release.yml`) publish `dist/ganita.cyr`, `dist/ganita.deps` and their
   `SHA256SUMS` once the CI job passes and the tag matches `VERSION`, the CHANGELOG and
   the bundle's `# Version:` header; the release job needs no toolchain. Through 1.3.0
@@ -977,24 +1006,22 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
    cholesky and gaussian_elim carry that precision, as LAPACK's dgetrf does; qr and
    least_squares lift such a matrix by 2^960 (1.3.1). Likewise an inverse entry that falls below
    2^-1022 carries subnormal rounding, as dgetri's does. An output lift for inv is left for
-   later.
-10. **`lu_solve` and `cholesky_solve` do not watch their substitutions** (documented 1.3.1).
-    Their factor comes in A's own scale, so near DBL_MAX a product u_ij·x_j can pass DBL_MAX
-    although x is representable, and b need not be near DBL_MAX for it:
-    2^1022·[[1, 1], [1, 1 + 2^-27]] with b = (2^999, 1.5·2^999) gives x = (−inf, 8) for an exact
-    (−7.99999988, 8). Once one component overflows, 0·inf and inf − inf can turn others NaN, all
-    with status 0. `gaussian_elim` and `least_squares` watch theirs (1.3.1). Each call also
-    re-scans the whole held factor for non-finite words, about a third of a solve at n = 10 to
-    100: ADR 0004's price, with no validate-once entry point.
-11. **qr's R is triangular only up to rounding, and a negligible column is left as it is**
-    (documented 1.3.1 at `ganita_mat_qr`). A reflector leaves rounding residue below the
-    diagonal, a few ulps of the column's norm, stored as computed rather than as +0.0. And qr
-    skips the reflector of a column whose part on and below the diagonal is at most
-    LINALG_EPS·min(max|a_ij|, ||a_k||) when its turn comes (numerically dependent on the earlier
-    columns, or zero): its entries there stay, and Q·R matches A in that column only to within
-    that bound. Through 1.3.0 the test was against max|a_ij| alone and skipped full-rank columns
-    far below it; the column-relative test never skips a column 1.3.0 reflected. The fuzz
-    harness's qr residual and least_squares bounds keep a LINALG_EPS term for this.
+   1.4.x (G-10's second half).
+10. **`lu_solve` and `cholesky_solve` re-scan the held factor on every call** (documented 1.3.1;
+    the overflow half closed at 1.4.0). Each call re-scans the whole held factor for non-finite
+    words, about a third of a solve at n = 10 to 100: ADR 0004's price, with no validate-once entry
+    point. From 1.4.0 their substitutions are watched (G-9): a component above DBL_MAX is ±inf,
+    correctly signed, none is NaN, and a solution past about 2^3072 is refused (−2, `out_x`
+    holding no solution). What the watch's moves take into the subnormals is rounded once there
+    (Known gap 19).
+11. **least_squares skips a column negligible at LINALG_EPS** (documented 1.3.1; qr's half closed
+    at 1.4.0). least_squares leaves unreflected a column whose part on and below the diagonal is at
+    most LINALG_EPS·min(max|a_ij|, ||a_k||) when its turn comes, and that test is its −2 rank
+    verdict, so it stays; the fuzz harness's least_squares bound keeps a LINALG_EPS term for it.
+    From 1.4.0 qr skips only an exactly zero tail, as LAPACK's dlarfg does, and stores the zeros
+    its reflectors make (G-12): Q·R matches A to rounding and R is exactly upper triangular, where
+    through 1.3.2 R kept a reflector's rounding residue below the diagonal and a skipped column
+    matched A only to that bound.
 12. **Only inv and det have allocation-free forms.** Of the decompositions and solvers,
     eigen_sym, qr, least_squares, svd, singular_values, rank, condition and pseudo_inv allocate
     their working memory on each call, which the bump heap never gets back; 1.3.1 documents each
@@ -1037,7 +1064,8 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
     widening, or a warning, is cyrius's to add. The rules are the CALLING CONVENTION in
     `src/crmath_api.cyr`'s header and [ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md).
 18. **Two outcomes of the column-relative skip that the repairs did not foresee** (found after the
-    merge by the 1.3.1 audit report's whole-API differential; not fixed). Reflecting a column 1.3.0
+    merge by the 1.3.1 audit report's whole-API differential; qr's fixed at 1.4.0, least_squares'
+    kept). Reflecting a column 1.3.0
     skipped (F017) is normwise backward stable, but not always closer:
     - on a row-graded, ill-conditioned design `least_squares` can lose a component 1.3.0 solved
       exactly: A = [[1, 0], [2^-100, 2^200]] with b = (1, 2^300) gave x = (1, 2^100), the rounded
@@ -1047,11 +1075,14 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
     - `qr` of a matrix with an entry near DBL_MAX beside a column tiny against it can return ±inf
       in R where the exact entry is finite, and a Q·R that no longer matches A. In the 2^-64
       working scale that column has lost bits to underflow, and 1.3.1 reflects it:
-      [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gives R_01 = −inf for about −DBL_MAX·(1 − 6.5e-14),
+      [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gave R_01 = −inf for about −DBL_MAX·(1 − 6.5e-14),
       against [ADR 0004](../adr/0004-non-finite-input.md)'s rule that a non-finite R entry means
-      an exact one above DBL_MAX.
+      an exact one above DBL_MAX. Fixed at 1.4.0 (G-11): qr scales by 2^-(E − 999), 1 to 24
+      binades, and that R_01 is finite with Q·R matching A. least_squares keeps the 2^-64 scale
+      and its skip, and so the first outcome.
 19. **What a back-substitution move rounds, and inverses that overflow** (found by the second review
-    of the range code, 1.3.1; G-18, G-10). After a move, gaussian_elim and least_squares solve the
+    of the range code, 1.3.1; G-18, G-10). After a move, gaussian_elim and least_squares (and from
+    1.4.0 the watched passes of lu_solve, cholesky_solve and the unmoved inverse) solve the
     rest 2^64 down and round once what that takes into the subnormals (a later row's b entry, an
     earlier component's product, and during gaussian_elim's elimination b's column), so a component
     solved after the move carries an absolute error a large coefficient can amplify: under
@@ -1062,9 +1093,11 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
     [[2^984, 2^1023, 0], [0, 2^984, 2^1023], [0, 0, 2^984]] with b = (0, 0, 2^1023), x = (2^117,
     −2^78, 2^39), though lu factors U. After a move, inv and inv_into refuse an inverse with a
     column that overflows even in A's own scale, where lu factors the matrix (an entry above
-    DBL_MAX, or a product past about 2^1088). The inverse of a factor that never moved is 1.3.0's
-    unwatched solve: an entry above DBL_MAX is ±inf and can turn others in its column NaN
-    (diag(2^-1000, 2^-1030) gives [[2^1000, NaN], [0, +inf]]).
+    DBL_MAX, or a product past about 2^1088). The inverse of a factor that never moved was 1.3.0's
+    unwatched solve through 1.3.2, where an entry above DBL_MAX was ±inf and could turn others in
+    its column NaN (diag(2^-1000, 2^-1030) gave [[2^1000, NaN], [0, +inf]]); from 1.4.0 such a
+    column is solved again watched (G-10), giving [[2^1000, 0], [0, +inf]], and one past about
+    2^3072 refuses the inverse with `out` partly written.
 
 ## Dependencies
 
@@ -1115,7 +1148,8 @@ the hash of every vendored `lib/` file (re-locked at each pin bump; unchanged at
 ## Next
 
 See [`roadmap.md`](roadmap.md), reorganized at 1.3.2 into release lines: 1.4.x finishes the
-linear-algebra range work (G-9, G-10, G-11, G-12, G-16, G-18 — Known gaps 9, 10, 18 and 19), 1.5.x
+linear-algebra range work (1.4.0 shipped G-9, G-10's overflow half, G-11 and G-12; G-18, G-10's
+output lift and G-16 are left, Known gaps 9 and 19), 1.5.x
 adds an allocation-free form for everything that allocates (G-8), 1.6.x settles the typed idioms
 and the bit-changing decisions (G-13, G-7), 1.7.x grows the correctly rounded tier (G-6), and the
 last 1.x line is the freeze (G-2, G-3, the re-fold). bayan

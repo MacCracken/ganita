@@ -33,10 +33,13 @@
 # below 2^-900, F014); pow is held to 1 ulp of pow_cr for every y (F022 closed the |y| > 2^31 band near x = 1)
 # and hypot to 2 ulp everywhere (F023: no +inf just below DBL_MAX; DBL_MAX for a correctly rounded +inf is
 # one step); rank(A, +inf) is -2 (F015); a success from gaussian_elim or least_squares never carries a NaN
-# (their back substitutions are watched, F010/F014). STILL LOOSE, by design: qr's residual and R's
-# sub-diagonal allow 2·sqrt(m)·LINALG_EPS·max|a| and least_squares' bound 4·n·sqrt(m)·LINALG_EPS, since qr
-# skips a reflector whose sub-column is negligible at LINALG_EPS against its own column (F017 made that test
-# column-relative; 1.3.0 judged it against max|a|, so qr([[1e-13, 1], [1e-13, 1]]) gave (Q·R)[1][0] = -1e-13).
+# (their back substitutions are watched, F010/F014). TIGHTENED AT 1.4.0: qr's residual is held to rounding
+# and its R to exact triangularity (qr reflects every nonzero tail and stores the zeros it makes, G-12); a
+# success from lu_solve, cholesky_solve or the inverse never carries a NaN (G-9, G-10); and cholesky_solve
+# may refuse (-2) only where the solution is past the watch's room, which only a factor or b outside
+# [2^-60, 2^60] reaches. STILL LOOSE, by design: least_squares' bound 4·n·sqrt(m)·LINALG_EPS, since it
+# still skips a column negligible at LINALG_EPS against its own (its -2 rank verdict; F017 made that test
+# column-relative, where 1.3.0 judged it against max|a|).
 # The residual bounds apply only where every entry's largest magnitude is in [2^-60, 2^60]. gaussian_elim's
 # verdict is lu's, except that from 1.3.1 it may also refuse a system whose solution overflows past about
 # 2^1088, which lu cannot see; that refusal is checked through lu_solve of the same b.
@@ -755,6 +758,7 @@ fn t_e_fam_lu(n): i64 {
         if (bfin == 1 && md == 1) { t_e_ok(st == 0, "lu_solve: refused lu's own factors and a finite b"); }
         if (st == 0) {
             t_e_mixw(x, n);
+            t_e_ok(t_e_nonan(x, n), "lu_solve: status 0 with a NaN in x");
             if (md == 1 && t_e_moderate(b, n) == 1) {
                 t_e_check_solve(a, lu, piv, x, b, n, "lu_solve: |b - A·x| above its bound");
             }
@@ -764,7 +768,8 @@ fn t_e_fam_lu(n): i64 {
         t_e_after("lu_solve in place");
         t_e_ok(st2 == st, "lu_solve: in place, a different status");
         if (st == 0) { t_e_ok(t_e_same(b2, x, n), "lu_solve: in place, different bits"); }
-        if (st != 0) { t_e_ok(t_e_same(b2, b, n), "lu_solve: in place, wrote on a refusal"); }
+        # 1.4.0: a range refusal (-2 for a finite b, past the watch's room) leaves out_x without a solution
+        if (st != 0 && bfin == 0) { t_e_ok(t_e_same(b2, b, n), "lu_solve: in place, wrote on a refusal"); }
     }
 
     var out = ganita_mat_new(n, n);
@@ -775,6 +780,9 @@ fn t_e_fam_lu(n): i64 {
     t_e_mix(ri);
     t_e_ok(ri == 0 || ri == 1, "inv_into: status outside {0, 1}");
     if (fin == 0) { t_e_ok(ri == 0, "inv_into: accepted a non-finite entry"); }
+    # 1.4.0: a range refusal of an unmoved factor (a column past the watch's room) comes after the
+    # columns before it were written; every other refusal writes nothing.
+    var part = 0;
     if (fin == 1) {
         var lv = 0;
         if (s != 0) { lv = 1; }
@@ -800,12 +808,18 @@ fn t_e_fam_lu(n): i64 {
                 k = k + 1;
             }
             t_e_ok(big == 1, "inv_into: refused an inverse lu factors and solves in range");
+            var dn = 0;
+            _linalg_inv_lu(a, n, alloc(sb), &dn);
+            if (dn == 0) { part = 1; }
         } else {
             t_e_ok(ri == lv, "inv_into: verdict differs from lu's");
         }
     }
-    if (ri == 0) { t_e_ok(t_e_untouched(out + 16, nn), "inv_into: wrote on a refusal"); }
-    if (ri == 1) { t_e_mixw(out + 16, nn); }
+    if (ri == 0 && part == 0) { t_e_ok(t_e_untouched(out + 16, nn), "inv_into: wrote on a refusal"); }
+    if (ri == 1) {
+        t_e_mixw(out + 16, nn);
+        t_e_ok(t_e_nonan(out + 16, nn), "inv_into: 1 with a NaN in out");
+    }
     var iv = ganita_mat_inv(a);
     t_e_after("inv");
     if (ri == 0) { t_e_ok(iv == 0, "inv: a matrix where inv_into refused"); }
@@ -820,7 +834,7 @@ fn t_e_fam_lu(n): i64 {
     t_e_after("inv_into in place");
     t_e_ok(ri2 == ri, "inv_into: in place, a different status");
     if (ri == 1) { t_e_ok(t_e_same(a2 + 16, out + 16, nn), "inv_into: in place, different bits"); }
-    if (ri == 0) { t_e_ok(t_e_same(a2 + 16, a + 16, nn), "inv_into: in place, wrote on a refusal"); }
+    if (ri == 0 && part == 0) { t_e_ok(t_e_same(a2 + 16, a + 16, nn), "inv_into: in place, wrote on a refusal"); }
     if (ri == 1 && md == 1) {
         # each column of the inverse solves A·x = e_j
         var col = alloc(n * 8);
@@ -932,7 +946,12 @@ fn t_e_fam_chol(n): i64 {
         t_e_ok(st == 0 - 2, "cholesky_solve: accepted a non-finite b");
         t_e_ok(t_e_untouched(x, n), "cholesky_solve: wrote on -2");
     }
-    if (bfin == 1 && t_e_allfin(l + 16, nn) == 1) { t_e_ok(st == 0, "cholesky_solve: refused cholesky's own L"); }
+    if (bfin == 1 && t_e_allfin(l + 16, nn) == 1) {
+        # 1.4.0: -2 also past the watch's room (a solution past about 2^3072), reachable only off [2^-60, 2^60]
+        if (md == 1 && t_e_moderate(b, n) == 1) { t_e_ok(st == 0, "cholesky_solve: refused cholesky's own L"); }
+        t_e_ok(st == 0 || st == 0 - 2, "cholesky_solve: status outside {0, -2} on its own L");
+    }
+    if (st == 0) { t_e_ok(t_e_nonan(x, n), "cholesky_solve: status 0 with a NaN in x"); }
     if (st == 0 && md == 1 && t_e_moderate(b, n) == 1 && t_e_allfin(x, n) == 1) {
         # |b - A·x|_i <= 8(n+2)u·((|L||L^T||x|)_i + (|A||x|)_i + |b_i|), A the mirrored lower triangle
         t_e_mixw(x, n);
@@ -978,7 +997,7 @@ fn t_e_fam_chol(n): i64 {
     t_e_after("cholesky_solve in place");
     t_e_ok(st2 == st, "cholesky_solve: in place, a different status");
     if (st == 0) { t_e_ok(t_e_same(b2, x, n), "cholesky_solve: in place, different bits"); }
-    if (st != 0) { t_e_ok(t_e_same(b2, b, n), "cholesky_solve: in place, wrote on a refusal"); }
+    if (st != 0 && bfin == 0) { t_e_ok(t_e_same(b2, b, n), "cholesky_solve: in place, wrote on a refusal"); }
     # a caller-built factor with a zero on its diagonal or a non-finite entry: -2, nothing written
     if (bfin == 1) {
         var l2 = ganita_mat_copy(l);
@@ -1079,14 +1098,12 @@ fn t_e_fam_qr(n): i64 {
         }
         i = i + 1;
     }
-    # A = Q·R, column by column; R below its diagonal within the skip tolerance
-    var amax = t_e_maxabs(a + 16, rc);
-    var skip = f64_mul(f64_mul(f64_from(2), f64_sqrt(f64_from(r))), f64_mul(LINALG_EPS, amax));
+    # A = Q·R, column by column, to rounding (1.4.0: qr reflects every column with a nonzero tail, G-12),
+    # and R exactly upper triangular (the zeros the reflectors make are stored).
     var j2 = 0;
     while (j2 < c) {
         var cn = t_e_colnorm(a, r, j2);
-        # a skipped reflector leaves its sub-column out of R but not out of Q: up to 2x that sub-column
-        var tol = f64_add(f64_add(f64_mul(cq, cn), skip), t_e_slack(r));
+        var tol = f64_add(f64_mul(cq, cn), t_e_slack(r));
         var i2 = 0;
         while (i2 < r) {
             var s3 = f64_from(0);
@@ -1100,8 +1117,7 @@ fn t_e_fam_qr(n): i64 {
                 j2 = c;
             }
             if (i2 > j2 && i2 < r) {
-                var sub = f64_abs(ganita_mat_get(rr, i2, j2));
-                t_e_ok(f64_le(sub, tol), "qr: R not upper triangular to the skip tolerance");
+                t_e_ok((ganita_mat_get(rr, i2, j2) << 1) == 0, "qr: R not exactly upper triangular");
             }
             i2 = i2 + 1;
         }

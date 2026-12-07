@@ -1,6 +1,6 @@
 # ADR 0004 — NaN and infinite input: refuse where a function judges the matrix, propagate where it carries values
 
-**Status**: Accepted (amended at 1.3.0 and 1.3.1; each change names its release where it is made)
+**Status**: Accepted (amended at 1.3.0, 1.3.1 and 1.4.0; each change names its release where it is made)
 **Date**: 2026-10-03
 **Version**: 1.2.12
 
@@ -130,6 +130,26 @@ them, as IEEE arithmetic does.**
       scale that column has lost bits to underflow, and 1.3.1's column-relative skip test reflects
       it where 1.3.0 skipped it: [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gives R_01 = −∞ for an
       exact R_01 of about −DBL_MAX·(1 − 6.5e-14), status 0. Not fixed in 1.3.1.
+  - *Closed at 1.4.0* (roadmap G-9 to G-12). The rule holds without the exceptions above: finite
+    input gives a non-finite output only where the exact result overflows, and never a NaN with a
+    success status.
+    - `lu_solve`, `cholesky_solve` and the inverse of a factor that never moved run their 1.3.0
+      loops, with the same bits, until a row's result is not finite; the rest of the solve goes
+      through a watched pass that solves that row again 2^-64 further down, keeps each component
+      at the level it was solved at and scales each back once. A component above DBL_MAX is ±∞,
+      correctly signed, and none is NaN: diag(2^-1000, 2^-1030) inverts to [[2^1000, 0], [0, +∞]].
+      Past 32 levels (a component past about 2^3072) the solve is refused: `lu_solve` and
+      `cholesky_solve` −2, `inv` null, `inv_into` 0 ([ADR 0001](0001-failure-vocabulary.md)'s
+      1.4.0 amendment says what each writes first).
+    - qr scales a matrix past 2^1000 by 2^-(E − 999), E the exponent of its largest entry (1 to 24
+      binades, where 2^-64 took an entry below about 2^-958 into the subnormals), and skips only an
+      exactly zero tail: [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gives a finite R_01, and Q·R
+      matches A to rounding. `least_squares` keeps the 2^-64 scale and its LINALG_EPS skip, which
+      is its rank verdict.
+    - What a move takes into the subnormals is still rounded there once, in the moved scale (an
+      absolute error a large coefficient can amplify; roadmap G-18), and an inverse entry below
+      2^-1022 carries subnormal rounding (G-10's output lift). Both are precision at the
+      subnormal end, not non-finite output.
 
 ## Alternatives considered
 

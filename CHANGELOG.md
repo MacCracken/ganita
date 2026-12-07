@@ -4,6 +4,93 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-07 — linear algebra range work: lu_solve, cholesky_solve and the inverse watched; qr to rounding
+
+The first release of the 1.4.x line: four of its six items, G-9, G-10's overflow half, G-11 and G-12. No linalg
+function now returns a NaN with a success status for finite input, and qr's Q·R matches A to rounding in every
+column. G-18, G-10's output lift and G-16 stay in the 1.4.x line.
+- **Assertions:** **10,732** (was 10,683): 2,243 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64 and on aarch64 (qemu), and the same counts pass in poison and bounds-checked mode.
+- **Public functions:** 137, unchanged, plus the 55 aliases (`cyrius coverage` 192/192). Word-boundary coverage
+  **283/283** (six new private helpers, each called by name; the floor stays 100).
+- **Bits:** `lu_solve`, `cholesky_solve`, `inv` and `inv_into` keep 1.3.2's bits wherever 1.3.2 returned a
+  finite result; they change only where 1.3.2 returned a ±inf or NaN with success. `qr` stores +0.0 below R's
+  diagonal (1.3.2 stored a reflector's rounding residue there), reflects the columns 1.3.2 skipped as negligible,
+  and past 2^1000 scales by 2^-1 to 2^-24 instead of 2^-64, which moves bits only where the 2^-64 scale took an
+  entry into the subnormals. `least_squares` is unchanged: bit-identical, status and x, on the differential corpus
+  below.
+- **Toolchain:** pin unchanged at cyrius 6.7.18; `lib/` and `cyrius.lock` unchanged.
+
+### Fixed
+
+- **`lu_solve` and `cholesky_solve` watch their substitutions** (roadmap G-9, the remainder of the 1.3.1 audit's
+  F010). Through 1.3.2 they solved with the caller's factor unwatched: near DBL_MAX a product u_ij·x_j could
+  overflow although x is representable, and 0·inf and inf − inf then turned other components NaN, all with status
+  0 (lu's factor of 2^1022·[[1, 1], [1, 1 + 2^-27]] with b = (2^999, 1.5·2^999) gave x = (−inf, 8) for an exact
+  (−7.99999988, 8); [[1, 0], [−1, 4]] with b = (DBL_MAX, DBL_MAX) gave (NaN, +inf) for (DBL_MAX, DBL_MAX/2)). Both
+  now run 1.3.2's loops, operation for operation, until a row's result is not finite; the rest of that pass, and
+  the next, run through a new private watched pass (`_linalg_tri_pass`), which solves the overflowing row again
+  one level, 2^-64, further down, keeps each component at the level it was solved at, and applies each
+  component's 2^(64·level) once at the end. A component whose exact value is above DBL_MAX is ±inf, correctly
+  signed, and none is NaN; the others are exact or rounded once (once more where a move takes a term into the
+  subnormals, as in gaussian_elim, G-18). Past 32 levels (a component past about 2^3072) the solve is refused:
+  −2, with `out_x` holding no solution (and `b` too when solved in place).
+- **The inverse of a factor that never moved is watched** (G-10, its overflow half). The unmoved inverse kept
+  1.3.0's unwatched solve: an entry above DBL_MAX was ±inf and could turn others in its column NaN
+  (diag(2^-1000, 2^-1030) gave [[2^1000, NaN], [0, +inf]], now [[2^1000, 0], [0, +inf]]). A column that comes
+  out with a ±inf or NaN is now solved again through the same watched passes; the others keep 1.3.0's loop and
+  bits, inline (a per-column check flag, not a scan). A column past the watch's room refuses the inverse: `inv`
+  null, `inv_into` 0, with the earlier columns of `out` already written (the moved factor's refusal, 1.3.1,
+  still writes nothing).
+- **qr near DBL_MAX: the smallest top shift** (G-11, F014). Past 2^1000 qr factored A·2^-64, which took an entry
+  below about 2^-958 into the subnormals: [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] lost its small column and
+  returned R_01 = −inf for an exact −DBL_MAX·(1 − 6.5e-14), with Q·R off A. It now scales by 2^-(E − 999), E the
+  exponent of max|a_ij| (1 to 24 binades): R_01 is finite, Q·R matches A to 3.3e-16 of max|A| and Q is
+  orthogonal to 4e-16 (checked in exact arithmetic). `least_squares` keeps 2^-64.
+- **qr reflects every column with a nonzero tail, and R is exactly upper triangular** (G-12, F017). qr skipped
+  the reflector of a column whose tail was negligible at LINALG_EPS against its own column, so Q·R matched A
+  there only to 1e-12 relative, not to rounding, and it stored a reflector's rounding residue below the
+  diagonal. It now skips only an exactly zero tail, as LAPACK's dlarfg does, and stores the zeros each reflector
+  makes. `least_squares` shares the step but keeps its LINALG_EPS skip, which is its −2 rank verdict. A
+  differential against 1.3.2 (6 seeds × 4,000 random 1×1 to 8×8 matrices: moderate, integer, near DBL_MAX, near
+  the subnormals, nearly dependent columns; LINALG_EPS at its default and 0, checked in exact arithmetic) found
+  R's lower triangle all zero in every case and least_squares identical; of the 24,000, 5,446 keep 1.3.2's Q and
+  R exactly, 16,281 change only below R's diagonal, and in the 2,273 others Q·R − A is within 2.6e-15 of max|A|
+  (1.3.2: up to 1.4e-12 on the same matrices) and Q^T·Q − I within 2.5e-15 (1.3.2: 2.5e-15).
+
+### Changed
+
+- **`lu_solve` and `cholesky_solve`'s −2** also means a solution past the watch's room, found during the solve:
+  out_x then holds no solution. Every other −2 still writes nothing.
+- **`inv`'s null and `inv_into`'s 0** also mean an unmoved factor's column past the watch's room, the one
+  refusal that comes with `out` partly written (in place, `m` partly overwritten).
+
+### Added
+
+- Three test groups (49 rows): the watched solves and inverse against exact answers, including in place and the
+  refusals past 2^3072; qr's minimal shift and exact triangular R, with the DBL_MAX edge's Q and R pinned; and the
+  six new private helpers called by name (`_linalg_tri_level`, `_linalg_tri_pass`, `_linalg_tri_unscale`,
+  `_linalg_lu_solve_watch`, `_linalg_chol_solve_watch`, `_linalg_inv_watch`) on hand-worked cases.
+- **The fuzz harness is tighter.** qr's residual is held to rounding (its LINALG_EPS skip allowance is gone) and
+  its R to exact triangularity; a success from `lu_solve`, `cholesky_solve` and the inverse must carry no NaN;
+  `cholesky_solve` may refuse its own L only off [2^-60, 2^60], and a range refusal may write `out_x`, `out`
+  only for an unmoved factor's inverse. 8 seeds: 2,166,538 calls, 9,198,592 checks, digest 0x4c2ca2b19834aec3;
+  48 seeds (12,998,214 calls, 55,186,839 checks, digest 0xcbade3b6cff07d78) are clean plain and under
+  `--poison=ab`.
+
+### Performance
+
+- The watch costs a check per row where 1.3.2 had none (best of 7 against 1.3.2, x86_64): `lu_solve` and
+  `inv_into` within 1–4 % at 3×3, `cholesky_solve` 7–10 % slower at 3×3 (114 ns against 107), and all three
+  within 2 % at 40×40.
+
+### Documentation
+
+- [ADR 0001](docs/adr/0001-failure-vocabulary.md) and [ADR 0004](docs/adr/0004-non-finite-input.md) gain 1.4.0
+  amendments: the refusals above, and ADR 0004's two open exceptions (the unwatched solves and the unmoved
+  inverse; qr's ±inf for a finite R entry) closed. `state.md`'s Known gaps 9, 10, 11, 18 and 19 and the roadmap
+  follow.
+
 ## [1.3.2] — 2026-12-07 — quick roadmap items: coverage to 277/277, standalone tests, quiet NaNs from the `_cr` tier
 
 Four small, self-contained items off the 1.3.1 roadmap, none changing a result except to quiet a signalling NaN, and

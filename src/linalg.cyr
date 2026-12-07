@@ -97,7 +97,8 @@
 #     with cond somewhat below 1/LINALG_EPS can be. Also singular (1.3.1): a pivot that the
 #     overflow watch's move into the working scale rounds to 0 (see _linalg_lu_core).
 #     inv and inv_into can refuse where lu factors: after that move, an inverse column that
-#     overflows even in A's own scale (see ganita_mat_inv_into).
+#     overflows even in A's own scale, and (1.4.0) a column past about 2^3072 on any factor
+#     (see ganita_mat_inv_into).
 #   - condition (-1.0) and pseudo_inv (truncation): sigma_min <= LINALG_EPS·sigma_1.
 #   - rank: the caller's absolute tolerance (LINALG_EPS·sigma_1 matches condition).
 #   - cholesky: a computed pivot <= 0, or NaN — exact, no tolerance; it can factor
@@ -254,8 +255,10 @@ fn _linalg_overlap(p, pb, q, qb): i64 {
 # of length L forms v = x + sign(x0)·||x||·e1 and ||v|| <= 2·||x|| <= 2·sqrt(L)·max|x|, and every
 # later column keeps its norm, so a matrix whose largest entry is at most 2^1000 never
 # overflows inside qr or least_squares (sqrt(L) < 2^13 under GANITA_MAT_MAX_ELEMS).
-# Above that line the working copy is multiplied by 2^-64, exactly, and the result
-# scaled back (see ganita_mat_qr).
+# Above that line the working copy is multiplied by a power of two, exactly, and the result
+# scaled back: qr by the smallest one that brings it back to the line (2^-1 to 2^-24, 1.4.0;
+# see ganita_mat_qr), least_squares by 2^-64, which its back substitution's moves are counted
+# against.
 const _LINALG_QR_BIG = 0x7E70000000000000;     # 2^1000
 const _LINALG_2M64 = 0x3BF0000000000000;       # 2^-64
 const _LINALG_2P64 = 0x43F0000000000000;       # 2^64
@@ -972,13 +975,143 @@ fn _linalg_permute_in_place(v, piv, n): i64 {
     return 0;
 }
 
+# ================================================================
+# Watched triangular passes (1.4.0, roadmap G-9 and G-10)
+# ================================================================
+# lu_solve, cholesky_solve and a column of an unmoved inverse each solve two triangular systems
+# in place. Near DBL_MAX a product c·x_j, or a component itself, can pass DBL_MAX although the
+# solution is representable, and through 1.3.2 the sums after it turned 0·inf and inf - inf into
+# NaN under a success status. _linalg_tri_pass runs one pass watched as gaussian_elim's back
+# substitution is (1.3.1). Until a result is not finite it is exactly the unwatched loop, bit for
+# bit. A row whose result is not finite raises the pass's LEVEL by one, so the rest of the pass
+# runs at x' = x·2^(-64·level), and is solved again. A component keeps the level it was solved at
+# (the pass's base plus its moves at or before the component's position), so the components solved
+# before a move keep the unwatched loop's bits. Each enters a later sum as its product with the
+# coefficient, formed at its own level and then taken down whole: one rounding of the product, and
+# an absolute one where that leaves the normal range. Only a product that overflows takes the
+# component down first (it is then not small). The right-hand side enters the same way, from the
+# level the previous pass left it at. _linalg_tri_unscale applies each component's 2^(64·level)
+# once at the end, so a component above DBL_MAX is ±inf, correctly signed, and never NaN. Moves
+# are positions kept in the caller's stack arrays; past _LINALG_TRI_CAP levels (2^(64·32) of
+# room, a component past about 2^3072) the pass gives up and the caller refuses.
+# What a move takes into the subnormals is rounded once there (an absolute error of 2^-1074 in
+# the moved scale), as in gaussian_elim (roadmap G-18).
+const _LINALG_TRI_CAP = 32;
+
+# The level of the component a pass solved at position p: base plus the pass's moves at
+# positions <= p (mv holds nm of them).
+fn _linalg_tri_level(mv, nm, base, p): i64 {
+    var l = base;
+    var t = 0;
+    while (t < nm) {
+        if (load64(mv + t * 8) <= p) { l = l + 1; }
+        t = t + 1;
+    }
+    return l;
+}
+
+# One watched pass in place over the n components at x, stride xs (see the section header).
+# Row k runs k = 0..n-1 (position k) when fwd is 1 and k = n-1..0 (position n-1-k) when fwd is 0.
+# Its terms are the components already solved, in increasing j, each with the coefficient
+# load64(cb + k·ck + j·cj); its diagonal is load64(cb + k·(ck + cj)), or none when unit is 1. The
+# right-hand side x_k is at the level a previous FORWARD pass left it (rmv holds its rnm moves;
+# none before the first pass), and this pass starts at level rnm. This pass's moves go into mv.
+# It starts at position pos0: the rows before it are solved already, unwatched (level 0, so rnm is
+# then 0); the callers' own loops run the rows up to the first one that overflows, at no cost.
+# Returns the number of moves, or -1 past _LINALG_TRI_CAP levels.
+fn _linalg_tri_pass(x, xs, n, cb, ck, cj, unit, fwd, rmv, rnm, mv, pos0): i64 {
+    var base = rnm;
+    var m = 0;
+    var k = pos0;
+    var step = 1;
+    if (fwd == 0) {
+        k = n - 1 - pos0;
+        step = 0 - 1;
+    }
+    var pos = pos0;
+    while (pos < n) {
+        var px = x + k * xs;
+        var rowc = cb + k * ck;
+        var ja = 0;
+        var jb = k;
+        if (fwd == 0) {
+            ja = k + 1;
+            jb = n;
+        }
+        var sum = load64(px);
+        var pc = rowc + ja * cj;
+        var pj = x + ja * xs;
+        var pje = x + jb * xs;
+        if (base + m == 0) {
+            # The unwatched loop, operation for operation.
+            while (pj < pje) {
+                sum = f64_sub(sum, f64_mul(load64(pc), load64(pj)));
+                pc = pc + cj;
+                pj = pj + xs;
+            }
+        } else {
+            var lvl = base + m;
+            var tr = lvl - _linalg_tri_level(rmv, rnm, 0, k);
+            if (tr > 0) { sum = _linalg_ldexp_any(sum, 0 - 64 * tr); }
+            var j = ja;
+            while (pj < pje) {
+                var pp = j;
+                if (fwd == 0) { pp = n - 1 - j; }
+                var t = lvl - _linalg_tri_level(mv, m, base, pp);
+                var c = load64(pc);
+                var xj = load64(pj);
+                var p = f64_mul(c, xj);
+                if (t > 0) {
+                    if ((p & 0x7FF0000000000000) != 0x7FF0000000000000) {
+                        p = _linalg_ldexp_any(p, 0 - 64 * t);
+                    } else {
+                        p = f64_mul(c, _linalg_ldexp_any(xj, 0 - 64 * t));
+                    }
+                }
+                sum = f64_sub(sum, p);
+                pc = pc + cj;
+                pj = pj + xs;
+                j = j + 1;
+            }
+        }
+        var xk = sum;
+        if (unit == 0) { xk = f64_div(sum, load64(rowc + k * cj)); }
+        if ((xk & 0x7FF0000000000000) == 0x7FF0000000000000) {
+            # Solve row k again one level down; its right-hand side is still in its slot.
+            if (base + m + 1 > _LINALG_TRI_CAP) { return 0 - 1; }
+            store64(mv + m * 8, pos);
+            m = m + 1;
+        } else {
+            store64(px, xk);
+            pos = pos + 1;
+            k = k + step;
+        }
+    }
+    return m;
+}
+
+# A finished backward pass's components times 2^(64·level), each once (component k at position
+# n-1-k; mv holds the pass's nm moves, base its starting level): above DBL_MAX ±inf, correctly
+# signed.
+fn _linalg_tri_unscale(x, xs, n, mv, nm, base): i64 {
+    var k = 0;
+    while (k < n) {
+        var lv = _linalg_tri_level(mv, nm, base, n - 1 - k);
+        if (lv > 0) { store64(x + k * xs, _linalg_ldexp_any(load64(x + k * xs), 64 * lv)); }
+        k = k + 1;
+    }
+    return 0;
+}
+
 # Solve Ax=b from LU factors (from ganita_mat_lu).
 # lu: packed L\U matrix. piv: pivot vector. b: flat f64 array of length n.
 # out_x: flat f64 array of length n (caller allocates). Receives solution. It may be
 # b itself, which solves in place; a partial overlap of the two is not supported.
 # Returns 0 on success and -2 for a null argument, a non-square lu, a pivot outside
 # [0, n), a zero on U's diagonal, a NaN or infinite entry in lu or b, or (when out_x
-# is b) a piv that is not a permutation of 0..n-1. On -2 nothing is written.
+# is b) a piv that is not a permutation of 0..n-1: on those -2 nothing is written. -2
+# also for a solution past the watch's room (1.4.0, see RANGE), found during the solve:
+# out_x then holds no solution, and b too when out_x is b.
 # Takes no memory (1.3.0); -1, the scratch-allocation failure of 1.2.2 – 1.2.15, is
 # no longer returned.
 #
@@ -1005,12 +1138,16 @@ fn _linalg_permute_in_place(v, piv, n): i64 {
 # 1.3.1 pointer walks halved the solve itself). That is the price of ADR 0004's rule that a
 # success status is about finite input; there is no validate-once entry point.
 #
-# RANGE: NOT WATCHED. The factor comes in A's own scale, so near DBL_MAX a product u_ij·x_j
-# can overflow although x is representable (2^1022·[[1, 1], [1, 1 + 2^-27]] with
-# b = (2^999, 1.5·2^999) gives x = (-inf, 8) for an exact (-7.99999988, 8)), and once one
-# component overflows, 0·inf and inf - inf can turn the others NaN, all with status 0.
-# ganita_mat_gaussian_elim and ganita_mat_least_squares watch their substitutions (1.3.1);
-# this and ganita_mat_cholesky_solve do not.
+# RANGE: WATCHED (1.4.0, roadmap G-9). The factor comes in A's own scale, so near DBL_MAX a
+# product u_ij·x_j, or a component itself, can pass DBL_MAX although x is representable, and
+# through 1.3.2 the sums after it turned 0·inf and inf - inf into NaN with status 0:
+# 2^1022·[[1, 1], [1, 1 + 2^-27]] with b = (2^999, 1.5·2^999) gave x = (-inf, 8) for an exact
+# (-7.99999988, 8). Both substitutions now run through _linalg_tri_pass (see that section): a
+# row whose result is not finite moves the rest of its pass down by 2^-64 and is solved again,
+# so that system gives x correctly rounded, a component above DBL_MAX is ±inf, correctly signed, and none
+# is NaN. Until a row overflows the loops are 1.3.0's, bit for bit, and the components solved
+# before a move keep their bits; what a move takes into the subnormals is rounded once there
+# (roadmap G-18). Past 32 moves (a component past about 2^3072) it returns -2.
 #
 # b and out_x hold n words and piv n entries (the caller guarantees those lengths; a
 # flat array carries none), and out_x must not overlap lu or piv.
@@ -1040,7 +1177,8 @@ fn ganita_mat_lu_solve(lu, piv, b, out_x): i64 {
         inplace = 1;
     }
 
-    # Forward substitution: L·y = P·b, y written into out_x.
+    # Forward substitution: L·y = P·b, y written into out_x. The first y_i that is not finite
+    # hands the rest of the solve to _linalg_lu_solve_watch (1.4.0, see RANGE).
     var rowi = lb;
     var i = 0;
     while (i < n) {
@@ -1058,12 +1196,15 @@ fn ganita_mat_lu_solve(lu, piv, b, out_x): i64 {
             pl = pl + 8;
             px = px + 8;
         }
+        if ((sum & 0x7FF0000000000000) == 0x7FF0000000000000) {
+            return _linalg_lu_solve_watch(lu, piv, b, out_x, inplace, 1, i);
+        }
         store64(out_x + i * 8, sum);
         rowi = rowi + rs;
         i = i + 1;
     }
 
-    # Back substitution: U·x = y, in place.
+    # Back substitution: U·x = y, in place; likewise watched from its first x_i not finite.
     i = n - 1;
     rowi = lb + i * rs;
     while (i >= 0) {
@@ -1076,10 +1217,45 @@ fn ganita_mat_lu_solve(lu, piv, b, out_x): i64 {
             pl2 = pl2 + 8;
             px2 = px2 + 8;
         }
-        store64(out_x + i * 8, f64_div(sum, load64(rowi + i * 8)));
+        var xi = f64_div(sum, load64(rowi + i * 8));
+        if ((xi & 0x7FF0000000000000) == 0x7FF0000000000000) {
+            return _linalg_lu_solve_watch(lu, piv, b, out_x, inplace, 0, i);
+        }
+        store64(out_x + i * 8, xi);
         rowi = rowi - rs;
         i = i - 1;
     }
+    return 0;
+}
+
+# The rest of a ganita_mat_lu_solve whose row i overflowed, in the forward pass (fwd = 1) or the
+# back pass (fwd = 0), through _linalg_tri_pass (1.4.0, roadmap G-9). The rows before it are solved
+# in out_x, unwatched. A forward pass that is not in place reads b through piv, so the right-hand
+# sides of rows i.. go into out_x first. Returns lu_solve's status: 0, or -2 past the watch's room.
+fn _linalg_lu_solve_watch(lu, piv, b, out_x, inplace, fwd, i): i64 {
+    var n = ganita_mat_rows(lu);
+    var lb = lu + 16;
+    var rs = n * 8;
+    var fmv[256];
+    var bmv[256];
+    var nf = 0;
+    var bpos = 0;
+    if (fwd == 1) {
+        if (inplace == 0) {
+            var r = i;
+            while (r < n) {
+                store64(out_x + r * 8, load64(b + load64(piv + r * 8) * 8));
+                r = r + 1;
+            }
+        }
+        nf = _linalg_tri_pass(out_x, 8, n, lb, rs, 8, 1, 1, 0, 0, &fmv, i);
+        if (nf < 0) { return 0 - 2; }
+    } else {
+        bpos = n - 1 - i;
+    }
+    var nb = _linalg_tri_pass(out_x, 8, n, lb, rs, 8, 0, 0, &fmv, nf, &bmv, bpos);
+    if (nb < 0) { return 0 - 2; }
+    _linalg_tri_unscale(out_x, 8, n, &bmv, nb, nf);
     return 0;
 }
 
@@ -1238,7 +1414,9 @@ fn ganita_mat_inv_scratch_bytes(n): i64 {
 # LINALG_EPS is outside its valid range (1.3.1), m holds a NaN or infinite entry, m
 # is singular by ganita_mat_lu's relative test, the elimination overflows even in the
 # working scale (1.3.1; see ganita_mat_lu), or, after it moved there, a column of the
-# inverse overflows even in m's own scale (1.3.1, below).
+# inverse overflows even in m's own scale (1.3.1, below). Also 0 for a column past the watch's
+# room on an unmoved factor (1.4.0, an entry past about 2^3072), the one 0 that comes with out
+# partly written (below).
 #
 # RANGE (1.3.1). Where the elimination would overflow, m is factored in the working scale
 # m·2^-64 (see ganita_mat_lu), and each column is solved from that factor as 2^64·m^-1·e_k
@@ -1257,11 +1435,16 @@ fn ganita_mat_inv_scratch_bytes(n): i64 {
 # Through 1.3.0 [[1e308, -1e308], [1e308, 1e308]] got 1 and [[1e-308, 0], [-0, 0]] for an exact
 # 5e-309·[[1, 1], [-1, 1]]; and through the first 1.3.1 draft LINALG_EPS = 0 with
 # blockdiag(2^1023·[[1, 1], [1, -1]], 2^-1000) got 1 and a last column (NaN, NaN, +inf) for the
-# exact (0, 0, 2^1000). Wherever 1.3.0's elimination did not overflow, 1.3.0's bits: the
-# inverse is then solved in m's own scale, unwatched, so an entry that falls below 2^-1022 on
-# the way carries subnormal arithmetic's absolute rounding, as LAPACK's dgetri does, and an
-# entry above DBL_MAX comes back ±inf and can turn others in its column NaN (0·inf), as
-# through 1.3.0 (LINALG_EPS = 0 or a matrix below about 2^-1000: diag(2^-1000, 2^-1030)).
+# exact (0, 0, 2^1000). Wherever 1.3.0's elimination did not overflow, the inverse is solved in
+# m's own scale with 1.3.0's loop, so an entry that falls below 2^-1022 on the way carries
+# subnormal arithmetic's absolute rounding, as LAPACK's dgetri does. A column of it that comes out
+# with a ±inf or NaN is solved again through the watched passes of ganita_mat_lu_solve (1.4.0,
+# roadmap G-10): an entry above DBL_MAX is ±inf, correctly signed, and none is NaN, where through
+# 1.3.2 0·inf and inf - inf spread NaN with a 1 (diag(2^-1000, 2^-1030) gave
+# [[2^1000, NaN], [0, +inf]], now [[2^1000, 0], [0, +inf]]). Every other column keeps 1.3.0's
+# bits. A column past the watch's room (an entry past about 2^3072) refuses the inverse, and on
+# this unmoved path that refusal comes after the columns before it were written: out then holds
+# no inverse (inv returns null; inv_into's out is partly written).
 #
 # ⚠ THE SCRATCH MUST NOT OVERLAP out OR m (refused as of 1.3.1). Through 1.3.0
 # inv_into(A, B, B) returned 1 with a wrong B: the solve writes out while it still reads
@@ -1292,7 +1475,8 @@ fn ganita_mat_inv_into(m, out, scratch): i64 {
     if (sg != 1 && sg != 0 - 1) { return 0; }
     # A moved factor's columns are all checked first, so a refusal writes nothing (see RANGE).
     if (dn == 1 && _linalg_inv_solve(n, scratch, 0, 1) == 0) { return 0; }
-    _linalg_inv_solve(n, scratch, out, dn);
+    # An unmoved factor's refusal (1.4.0) comes during the solve, with out partly written.
+    if (_linalg_inv_solve(n, scratch, out, dn) == 0) { return 0; }
     return 1;
 }
 
@@ -1301,10 +1485,11 @@ fn ganita_mat_inv_into(m, out, scratch): i64 {
 # non-square, if it is singular (by ganita_mat_lu's relative pivot test), if it holds a
 # NaN or infinite entry (1.2.12), if LINALG_EPS is outside its valid range (1.3.1), if
 # the elimination overflows even in the working scale, or a column of the inverse after it
-# (1.3.1; see ganita_mat_inv_into for the range), or if any working allocation fails. It
+# (1.3.1; see ganita_mat_inv_into for the range), if an unmoved factor's column is past the
+# watch's room (1.4.0, an entry past about 2^3072), or if any working allocation fails. It
 # allocates ganita_mat_inv_scratch_bytes(n) = 16 + 8n(n+3) bytes of scratch and the 16 + 8n²
-# of the result on every call that gets that far (the result after the checks); a caller that
-# inverts repeatedly should hold
+# of the result on every call that gets that far (the result after the checks, the 1.4.0
+# refusal after it); a caller that inverts repeatedly should hold
 # both and call ganita_mat_inv_into (1.3.0). A non-finite entry or an invalid LINALG_EPS
 # is refused before anything is allocated (1.3.1: the scratch was taken first, and the
 # bump heap never got it back — 720 B for each refused 8x8).
@@ -1321,10 +1506,11 @@ fn ganita_mat_inv(m): i64 {
     if (sg != 1 && sg != 0 - 1) { return 0; }
     # inv_into's order, so the two agree bit for bit and on every refusal (1.3.1).
     if (dn == 1 && _linalg_inv_solve(n, s, 0, 1) == 0) { return 0; }
-    # Every element is written by _linalg_inv_solve — column k in full on pass k.
+    # Every element is written by _linalg_inv_solve — column k in full on pass k — unless an unmoved
+    # factor's column is past the watch's room (1.4.0), which refuses after the result was allocated.
     var inv = _ganita_mat_new_raw(n, n);
     if (inv == 0) { return 0; }
-    _linalg_inv_solve(n, s, inv, dn);
+    if (_linalg_inv_solve(n, s, inv, dn) == 0) { return 0; }
     return inv;
 }
 
@@ -1410,10 +1596,12 @@ fn _linalg_inv_solve(n, s, out, dn): i64 {
             rowi = rowi + rs;
             i = i + 1;
         }
-        # Back: U·x = y, in place, straight into column k.
+        # Back: U·x = y, in place, straight into column k. An entry that is not finite marks the
+        # column (1.4.0, roadmap G-10): it is solved again, watched, below.
         i = n - 1;
         rowi = lb + i * rs;
         var po = out + 16 + i * rs + k * 8;
+        var bad = 0;
         while (i >= 0) {
             var bsum = load64(w + i * 8);
             var pl2 = rowi + (i + 1) * 8;
@@ -1425,13 +1613,48 @@ fn _linalg_inv_solve(n, s, out, dn): i64 {
                 pw2 = pw2 + 8;
             }
             var xi = f64_div(bsum, load64(rowi + i * 8));
+            if ((xi & 0x7FF0000000000000) == 0x7FF0000000000000) { bad = 1; }
             store64(w + i * 8, xi);
             store64(po, xi);
             po = po - rs;
             rowi = rowi - rs;
             i = i - 1;
         }
+        if (bad == 1 && _linalg_inv_watch(n, s, out, k, r) == 0) { return 0; }
         k = k + 1;
+    }
+    return 1;
+}
+
+# Column k of an UNMOVED factor's inverse, solved again watched (1.4.0, roadmap G-10), after the
+# unwatched solve left a ±inf or NaN in it: P·e_k (its 1 at row r) through _linalg_tri_pass, forward
+# then back, in the working vector w, then into out's column k. An entry above DBL_MAX is ±inf,
+# correctly signed, and none is NaN, where the unwatched solve's 0·inf and inf - inf spread NaN
+# (diag(2^-1000, 2^-1030) gave [[2^1000, NaN], [0, +inf]] through 1.3.2). Returns 0 past the watch's
+# room (an entry past about 2^3072), the column left as the unwatched solve wrote it; 1 otherwise.
+fn _linalg_inv_watch(n, s, out, k, r): i64 {
+    var lb = s + 16;
+    var rs = n * 8;
+    var w = s + 16 + 8 * n * n + 8 * n;
+    var i = 0;
+    while (i < n) {
+        store64(w + i * 8, f64_from(0));
+        i = i + 1;
+    }
+    store64(w + r * 8, f64_from(1));
+    var fmv[256];
+    var bmv[256];
+    var nf = _linalg_tri_pass(w, 8, n, lb, rs, 8, 1, 1, 0, 0, &fmv, 0);
+    if (nf < 0) { return 0; }
+    var nb = _linalg_tri_pass(w, 8, n, lb, rs, 8, 0, 0, &fmv, nf, &bmv, 0);
+    if (nb < 0) { return 0; }
+    _linalg_tri_unscale(w, 8, n, &bmv, nb, nf);
+    var po = out + 16 + k * 8;
+    i = 0;
+    while (i < n) {
+        store64(po, load64(w + i * 8));
+        po = po + rs;
+        i = i + 1;
     }
     return 1;
 }
@@ -1642,9 +1865,10 @@ fn ganita_mat_cholesky(m, out_l): i64 {
 # l: lower triangular. b: flat f64 array. out_x: flat f64 array; it may be b itself,
 # which solves in place (a partial overlap is not supported).
 # Returns 0 on success and -2 for a null argument, a non-square l, a zero on L's
-# diagonal, or a NaN or infinite entry in l or b. On -2 nothing is written. Takes no
-# memory (1.3.0); -1, the scratch-allocation failure of 1.2.2 – 1.2.15, is no longer
-# returned.
+# diagonal, or a NaN or infinite entry in l or b: on those -2 nothing is written. -2 also
+# for a solution past the watch's room, found during the solve (1.4.0; out_x then holds no
+# solution, and b too when out_x is b). Takes no memory (1.3.0); -1, the
+# scratch-allocation failure of 1.2.2 – 1.2.15, is no longer returned.
 #
 # ⚠ NO SCRATCH (1.3.0). Through 1.2.15 y went into an n-word buffer allocated on every
 # call and never returned (64 B a solve at n = 8): a statistics library solving once
@@ -1660,8 +1884,9 @@ fn ganita_mat_cholesky(m, out_l): i64 {
 # and out_x must not overlap l. Every call scans all n² words of l for a NaN or an
 # infinity, the never-read upper triangle included (ADR 0004; a held factor is
 # re-scanned on each solve, about a third of the solve's time at n = 10 to 100 — see
-# ganita_mat_lu_solve). Like lu_solve, the substitutions are not watched for overflow: a
-# product past DBL_MAX gives ±inf or NaN in x with status 0 (see ganita_mat_lu_solve).
+# ganita_mat_lu_solve). Like lu_solve's, the substitutions are watched for overflow from
+# 1.4.0 (roadmap G-9): a component above DBL_MAX is ±inf, correctly signed, none is NaN, and
+# until a row overflows they are 1.3.0's loops, bit for bit (see ganita_mat_lu_solve).
 fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
     if (l == 0 || b == 0 || out_x == 0) { return 0 - 2; }
     var n = ganita_mat_rows(l);
@@ -1687,8 +1912,10 @@ fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
     if (_linalg_all_finite(l + 16, n * n) == 0) { return 0 - 2; }
     if (_linalg_all_finite(b, n) == 0) { return 0 - 2; }
 
-    # Forward: L·y = b, y written into out_x.
+    # Forward: L·y = b, y written into out_x. The first y_i that is not finite hands the rest of
+    # the solve to _linalg_chol_solve_watch (1.4.0, see ganita_mat_lu_solve's RANGE), its row in bad.
     var rowi = lb;
+    var bad = 0 - 1;
     var i = 0;
     while (i < n) {
         var sum = load64(b + i * 8);
@@ -1700,12 +1927,19 @@ fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
             pl = pl + 8;
             px = px + 8;
         }
-        store64(out_x + i * 8, f64_div(sum, load64(ple)));
-        rowi = rowi + rs;
-        i = i + 1;
+        sum = f64_div(sum, load64(ple));
+        if ((sum & 0x7FF0000000000000) == 0x7FF0000000000000) {
+            bad = i;
+            i = n;
+        } else {
+            store64(out_x + i * 8, sum);
+            rowi = rowi + rs;
+            i = i + 1;
+        }
     }
+    if (bad >= 0) { return _linalg_chol_solve_watch(l, b, out_x, 1, bad); }
 
-    # Backward: L^T·x = y, in place.
+    # Backward: L^T·x = y, in place; likewise watched from its first x_i not finite.
     var pxe = out_x + n * 8;
     i = n - 1;
     while (i >= 0) {
@@ -1717,9 +1951,48 @@ fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
             pc = pc + rs;
             px2 = px2 + 8;
         }
-        store64(out_x + i * 8, f64_div(sum, load64(lb + i * (rs + 8))));
-        i = i - 1;
+        sum = f64_div(sum, load64(lb + i * (rs + 8)));
+        if ((sum & 0x7FF0000000000000) == 0x7FF0000000000000) {
+            bad = i;
+            i = 0 - 1;
+        } else {
+            store64(out_x + i * 8, sum);
+            i = i - 1;
+        }
     }
+    if (bad >= 0) { return _linalg_chol_solve_watch(l, b, out_x, 0, bad); }
+    return 0;
+}
+
+# The rest of a ganita_mat_cholesky_solve whose row i overflowed, in the forward pass (fwd = 1,
+# L·y = b by rows) or the backward one (fwd = 0, L^T·x = y down L's columns: row k's coefficient
+# for x_j is L[j][k]), through _linalg_tri_pass (1.4.0, roadmap G-9). The rows before it are
+# solved in out_x; the forward pass's right-hand sides from row i on go into out_x first when it is
+# not b. Returns cholesky_solve's status: 0, or -2 past the watch's room.
+fn _linalg_chol_solve_watch(l, b, out_x, fwd, i): i64 {
+    var n = ganita_mat_rows(l);
+    var lb = l + 16;
+    var rs = n * 8;
+    var fmv[256];
+    var bmv[256];
+    var nf = 0;
+    var bpos = 0;
+    if (fwd == 1) {
+        if (out_x != b) {
+            var r = i;
+            while (r < n) {
+                store64(out_x + r * 8, load64(b + r * 8));
+                r = r + 1;
+            }
+        }
+        nf = _linalg_tri_pass(out_x, 8, n, lb, rs, 8, 0, 1, 0, 0, &fmv, i);
+        if (nf < 0) { return 0 - 2; }
+    } else {
+        bpos = n - 1 - i;
+    }
+    var nb = _linalg_tri_pass(out_x, 8, n, lb, 8, rs, 0, 0, &fmv, nf, &bmv, bpos);
+    if (nb < 0) { return 0 - 2; }
+    _linalg_tri_unscale(out_x, 8, n, &bmv, nb, nf);
     return 0;
 }
 
@@ -1728,8 +2001,12 @@ fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
 # rows×cols working matrix r below its diagonal and apply the reflector to r's columns k..cols-1.
 # v is the rows-word reflector scratch, tol the matrix-relative threshold LINALG_EPS·max|r|.
 # Returns 1 with v[0..rows-k) the unit v of H = I - 2·v·v^T, for the caller to apply to Q or to
-# b; 2 when column k needed no reflection (H = I); 0 when column k is left as it is, its tail
-# being negligible against its own column (below).
+# b; 2 when column k needed no reflection (H = I); 0 when column k is left as it is: with
+# exact = 0 (least_squares, whose -2 rank verdict this is) its tail being negligible against its
+# own column (below), with exact = 1 (qr, 1.4.0, roadmap G-12) only an exactly zero tail, as
+# LAPACK's dlarfg skips, so that Q·R matches A to rounding in every column. Below the diagonal,
+# column k is left holding the exact zeros H makes (1.4.0; through 1.3.2 the rounding residue of
+# applying H, a few ulps of the column's norm, was stored there, and qr returned it in R).
 #
 # THE SKIP TEST IS COLUMN-RELATIVE (1.3.1). The tail x = r[k..rows-1][k] is reflected when
 # ||x|| > tol — 1.3.0's test, and then 1.3.0's arithmetic, operation for operation (its guard
@@ -1751,7 +2028,7 @@ fn ganita_mat_cholesky_solve(l, b, out_x): i64 {
 # ⚡ Column pointers (1.3.1; see POINTER POLICY in matrix.cyr): r is rows×cols, so column j
 # from row k down starts at top + j·8 (top = row k) and steps rs = 8·cols. The extraction and
 # the reflector's dot and update walk it in the get/set form's order.
-fn _linalg_house_step(r, rows, cols, k, v, tol): i64 {
+fn _linalg_house_step(r, rows, cols, k, v, tol, exact): i64 {
     var len = rows - k;
     var rs = cols * 8;
     var top = r + 16 + k * rs;
@@ -1796,7 +2073,8 @@ fn _linalg_house_step(r, rows, cols, k, v, tol): i64 {
             store64(v + i * 8, ganita_mat_get(r, i, k));
             i = i + 1;
         }
-        if (f64_le(norm, f64_mul(LINALG_EPS, _linalg_norm2(v, rows))) == 1) { return 0; }
+        if ((norm & 0x7FFFFFFFFFFFFFFF) == 0) { return 0; }
+        if (exact == 0 && f64_le(norm, f64_mul(LINALG_EPS, _linalg_norm2(v, rows))) == 1) { return 0; }
         var mx = 0;
         i = 0;
         while (i < len) {
@@ -1836,17 +2114,27 @@ fn _linalg_house_step(r, rows, cols, k, v, tol): i64 {
         }
         j = j + 1;
     }
+    # Column k below the diagonal: the zeros H makes, not the residue of applying it (1.4.0).
+    pc = top + rs + k * 8;
+    i = 1;
+    while (i < len) {
+        store64(pc, 0);
+        pc = pc + rs;
+        i = i + 1;
+    }
     return 1;
 }
 
 # QR decomposition via Householder reflections.
 # out_q: m×m matrix (caller allocates). Receives orthogonal Q.
-# out_r: m×n matrix (caller allocates). Receives R: upper triangular, up to the rounding residue
-# a reflector leaves below the diagonal (a few ulps of the column's norm), except in a column
-# whose part on and below the diagonal is at most LINALG_EPS·min(max|a_ij|, ||a_k||) when its
-# turn comes — numerically dependent on the earlier columns, or zero — which no reflector
-# touches (1.3.1; see _linalg_house_step): its entries there stay, and Q·R matches A in that
-# column to within that same bound.
+# out_r: m×n matrix (caller allocates). Receives R: upper triangular, exactly — below the diagonal
+# it holds the zeros the reflectors make (1.4.0, roadmap G-12; through 1.3.2 the rounding residue
+# of applying them, a few ulps of the column's norm). Every column with a nonzero part on and
+# below the diagonal is reflected, as LAPACK's dlarfg reflects it, so Q·R matches A to rounding in
+# every column: through 1.3.2 a column whose part there was at most
+# LINALG_EPS·min(max|a_ij|, ||a_k||) when its turn came (numerically dependent on the earlier
+# columns) was left as it was, and Q·R matched A in it only to that bound (9e-13 of max|a_ij|
+# measured). A column numerically dependent on the earlier ones now shows as a tiny R_kk.
 # Either may be m itself (A is read in full before either is written); they must not
 # overlap each other, and a partial overlap with m is not supported.
 # Returns 0 on success, -1 if a working allocation fails, -2 if any argument is
@@ -1896,16 +2184,24 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
         store64(out_r + 16 + i * 8, load64(m + 16 + i * 8));
         i = i + 1;
     }
-    # OVERFLOW (1.3.0): past 2^1000 the factorisation runs on R·2^-64 (see
-    # _LINALG_QR_BIG) and R is scaled back at the end. UNDERFLOW (1.3.1): below 2^-900
+    # OVERFLOW (1.3.0): past 2^1000 the factorisation runs on R·2^-qs (see _LINALG_QR_BIG) and
+    # R is scaled back at the end. From 1.4.0 (roadmap G-11) qs is the smallest shift that
+    # brings the largest entry back to the line, E - 999 for 2^E <= max|a_ij| < 2^(E+1), so 1 to
+    # 24 binades where 1.3.0 – 1.3.2 took 64: an entry a factor 2^-958 below the largest is
+    # rounded into the subnormals only that much less often. Near DBL_MAX that mattered: a tiny
+    # column beside DBL_MAX lost its bits in the 2^-64 scale, 1.3.1's column-relative test then
+    # reflected what was left, and [[-6.4e-308, 0], [-1.78e-301, DBL_MAX]] gave R_01 = -inf for
+    # an exact -DBL_MAX·(1 - 6.5e-14), with Q·R off A. UNDERFLOW (1.3.1): below 2^-900
     # it runs on R·2^960, exactly, and R is scaled back with one rounding per entry; Q is
     # scale-free. Through 1.3.0 the reflectors of such a matrix were formed in subnormal
     # arithmetic, whose rounding is absolute: qr([[3e-320, 1e-320], [4e-320, 2e-320]]) had
     # max|Q^T·Q - I| = 7.3e-5, and Q of a matrix near 1e-322 was not orthogonal at all.
     var qr_down = 0;
+    var qr_qs = 0;
     var qr_sc0 = _linalg_mat_scale(m);
     if (f64_gt(qr_sc0, _LINALG_QR_BIG) == 1) {
-        _linalg_scale_words(out_r + 16, rows * cols, _LINALG_2M64);
+        qr_qs = ((qr_sc0 >> 52) & 0x7FF) - 1023 - 999;
+        _linalg_scale_words(out_r + 16, rows * cols, (1023 - qr_qs) << 52);
         qr_down = 1;
     } elif (qr_sc0 != 0 && f64_lt(qr_sc0, _LINALG_QR_SMALL) == 1) {
         _linalg_scale_words(out_r + 16, rows * cols, _LINALG_2P960);
@@ -1930,7 +2226,7 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
     var k = 0;
     while (k < min) {
         # Reduce column k (_linalg_house_step); a reflector it formed goes to Q as well.
-        if (_linalg_house_step(out_r, rows, cols, k, v, qr_tol) == 1) {
+        if (_linalg_house_step(out_r, rows, cols, k, v, qr_tol, 1) == 1) {
             # Apply H to Q (columns)
             var qtop = out_q + 16 + k * qs;
             var ve = v + (rows - k) * 8;
@@ -1958,9 +2254,9 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
         k = k + 1;
     }
 
-    # Undo the overflow guard's 2^-64. An entry whose exact value is above DBL_MAX
+    # Undo the overflow guard's 2^-qs. An entry whose exact value is above DBL_MAX
     # (|R_00| = ||a_0|| can reach sqrt(m)·DBL_MAX) becomes ±inf, as IEEE rounds it.
-    if (qr_down == 1) { _linalg_scale_words(out_r + 16, rows * cols, _LINALG_2P64); }
+    if (qr_down == 1) { _linalg_scale_words(out_r + 16, rows * cols, (1023 + qr_qs) << 52); }
     if (qr_down == 2) { _linalg_scale_words(out_r + 16, rows * cols, _LINALG_2M960); }
 
     # Q accumulated H_k...H_1 — transpose to get Q where A = QR.
@@ -2410,8 +2706,10 @@ fn ganita_mat_least_squares(a, b, out_x): i64 {
         store64(qtb + i * 8, load64(b + i * 8));
         i = i + 1;
     }
-    # OVERFLOW (1.3.0), as in ganita_mat_qr: A past 2^1000 is factored as A·2^-64, and
-    # b past 2^1000 enters as b·2^-64 (reflecting b forms 2·(v·b), as large as ||b||).
+    # OVERFLOW (1.3.0): A past 2^1000 is factored as A·2^-64, and b past 2^1000 enters as
+    # b·2^-64 (reflecting b forms 2·(v·b), as large as ||b||). ganita_mat_qr shifts by less from
+    # 1.4.0; least_squares keeps 2^-64, the unit its back substitution's moves are counted in
+    # (roadmap G-18).
     # UNDERFLOW (1.3.1): A below 2^-900 is factored as A·2^960, and b enters as b·2^960
     # when it is below 2^-900; when A was lifted, b enters as b·2^e, e the largest exponent
     # <= 960 that keeps it at or below 2^1000 (e = 960, x' = x, for max|b| <= 2^40), and after
@@ -2464,7 +2762,7 @@ fn ganita_mat_least_squares(a, b, out_x): i64 {
     while (k < cols) {
         # Reduce column k (_linalg_house_step). A column it leaves alone is numerically a
         # combination of the earlier ones: refused (1.3.1), before out_x is written.
-        var hs = _linalg_house_step(r, rows, cols, k, v, ls_tol);
+        var hs = _linalg_house_step(r, rows, cols, k, v, ls_tol, 0);
         if (hs == 0) { return 0 - 2; }
         if (hs == 1) {
             var len = rows - k;

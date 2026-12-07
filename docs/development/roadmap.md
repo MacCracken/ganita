@@ -35,7 +35,7 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
       and names the call.
 - [x] **Test coverage adequate for the surface area** (1.3.2) — `cyrius coverage` reports 100 %
       (192/192), and counted on word boundaries with every private helper included the repo is at
-      100 % too (277/277 at 1.3.2; CI's floor is 100). The last nine helpers reached only through
+      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0; CI's floor is 100). The last nine helpers reached only through
       their callers (the pow core's five pieces, three older linalg helpers and
       `_ganita_mat_new_raw`) have direct rows from 1.3.2. The vendored crmath kernels are reported,
       not counted: the tests reach them through the 34 public `_cr` names, and their evidence is
@@ -101,6 +101,22 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   - **G-14 — `const` for the vendored constants** ✅: `scripts/vendor_crmath.py` writes the 57
     untyped scalars of `src/crmath_data.cyr` as `const`; every `_cr` result is unchanged (a hash
     over a million arguments per function, both data files).
+- **1.4.0 — The linear-algebra range work, first part (2026-12-07).** Toolchain 6.7.18, unchanged.
+  Four items of the 1.4.x line below; no linalg function now returns a NaN with a success status
+  for finite input:
+  - **G-9 — `lu_solve` and `cholesky_solve` watch their substitutions** ✅: a row whose result is
+    not finite moves the rest of the pass 2^-64 further down (a private watched pass, up to 32
+    levels), each component keeps the level it was solved at and is scaled back once, so a
+    component above DBL_MAX is ±∞, correctly signed, and none is NaN. 1.3.2's loops and bits stand
+    until a row overflows; past 2^3072 the solve is refused (−2).
+  - **G-10, its overflow half — the unmoved inverse is watched** ✅: a column that comes out with a
+    ±∞ or NaN is solved again through the same passes (diag(2^-1000, 2^-1030) gives
+    [[2^1000, 0], [0, +∞]], not [[2^1000, NaN], [0, +∞]]); the output lift is still open, below.
+  - **G-11 — qr's minimal top shift** ✅: past 2^1000 qr scales by 2^-(E − 999), 1 to 24 binades;
+    the DBL_MAX edge's R₀₁ is finite and Q·R matches A. least_squares keeps 2^-64.
+  - **G-12 — qr skips only an exactly zero tail** ✅, as dlarfg, and stores the zeros its
+    reflectors make: Q·R matches A to rounding and R is exactly upper triangular. least_squares
+    keeps its LINALG_EPS skip, its −2 rank verdict.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -108,25 +124,17 @@ _Gate: nothing external._ The 1.3.1 range work left a known exception or a docum
 each item below; this line removes them. Exit criteria: no linalg function returns a NaN, or a
 non-finite entry whose exact value is finite, with a success status (ADR 0004's last exception
 gone); qr's result near DBL_MAX matches A to rounding; the Known gaps 9, 10, 18 and 19 of
-[`state.md`](state.md) closed or narrowed to what IEEE arithmetic forces.
+[`state.md`](state.md) closed or narrowed to what IEEE arithmetic forces. 1.4.0 shipped G-9, G-10's
+overflow half, G-11 and G-12 (*Shipped* above), which meets the first two; what is left is the
+rounding into the subnormals (G-18, G-10's lift) and G-16, for 1.4.1.
 
-- **G-9 — an overflow watch for `lu_solve` and `cholesky_solve`** (F010's remainder). From 1.3.1
-  gaussian_elim and least_squares watch their substitutions: a component that comes out non-finite
-  moves the right-hand side down by 2^-64 and is solved again. These two solve with the caller's
-  factor as it comes and do not, so near DBL_MAX a substitution product can overflow although x is
-  representable, and the other components can then turn NaN, all with status 0: lu_solve, on lu's
-  factor of 2^1022·[[1, 1], [1, 1 + 2^-27]] with b = (2^999, 1.5·2^999), gives x = (−inf, 8) for an
-  exact (−7.99999988, 8). Both docs state the gap.
-- **G-10 — an overflow check and an output lift for `inv` / `inv_into` on an unmoved factor.**
-  That solve is 1.3.0's, unwatched: an entry above DBL_MAX is ±∞ and can turn others in its column
-  NaN (diag(2^-1000, 2^-1030) gives [[2^1000, NaN], [0, +∞]]). 1.3.1 checks and re-solves the
-  columns of a MOVED factor's inverse (solved again in A's own scale, or refused); the same
-  per-column check on an unmoved factor costs a scan of each column. And an inverse entry that
-  falls below 2^-1022 (in the inverse of a matrix near DBL_MAX, say) is solved in m's own scale and
-  carries subnormal arithmetic's absolute rounding, as LAPACK's dgetri does; solving 2^64 up and
-  scaling back would round it once.
+- **G-10's other half — an output lift for the inverse.** An inverse entry that falls below
+  2^-1022 (in the inverse of a matrix near DBL_MAX, say) is solved in m's own scale and carries
+  subnormal arithmetic's absolute rounding, as LAPACK's dgetri does; solving 2^64 up and scaling
+  back would round it once. The overflow half shipped in 1.4.0.
 - **G-18 — per-row scales for the watched back substitutions.** After a move, gaussian_elim and
-  least_squares solve the remaining rows 2^64 down, rounding once what that takes into the
+  least_squares (and from 1.4.0 the watched passes of lu_solve, cholesky_solve and the unmoved
+  inverse) solve the remaining rows 2^64 down, rounding once what that takes into the
   subnormals: a later row's b entry, an earlier component's product, and during gaussian_elim's
   elimination b's column. A component solved after the move then carries an absolute error a
   large coefficient can amplify (under LINALG_EPS = 0, U = [[1, 2^1023, 0], [0, 1, 0],
@@ -134,21 +142,6 @@ gone); qr's result near DBL_MAX matches A to rounding; the Known gaps 9, 10, 18 
   A scale per row would remove it; least_squares has spare scratch for the exponents, gaussian_elim
   none. The refusal with a representable solution (a strongly graded U) is the same limit seen from
   the other side: more moves while every x' stays normal would solve more of those.
-- **G-11 — a minimal top shift for `qr` and `least_squares`** (F014). Past 2^1000 they factor
-  A·2^-64, which rounds an entry below about 2^-958 into the subnormal range: normwise negligible,
-  componentwise lossy, and near DBL_MAX the cause of qr's ±∞ in R for a finite exact entry
-  ([`state.md`](state.md) Known gap 18: [[−6.4e-308, 0], [−1.78e-301, DBL_MAX]] gives R₀₁ = −∞).
-  The smallest shift that restores the headroom, 2^-(E − 999) for E the exponent of max|a_ij|
-  (1 to 24 binades, not 64), would lose less; norms computed without a global prescale would lose
-  nothing.
-- **G-12 — `qr`'s reflector-skip tolerance** (F017). A column whose part on and below the diagonal
-  is at most LINALG_EPS·min(max|a_ij|, ||a_k||) is left unreflected, so Q·R matches A in that
-  column only to that bound (1e-12 relative at the default LINALG_EPS), not to rounding. Consider
-  skipping only an exactly zero sub-column, as LAPACK's dlarfg does, so that the backward error
-  stays at rounding level. least_squares shares the step, and its −2 rank verdict is that same test,
-  which it would keep. The 1.3.1 whole-API differential found the column-relative test's two costs
-  (Known gap 18): row-graded, ill-conditioned least_squares designs that lose a component 1.3.0
-  solved exactly, and the qr edge G-11 addresses.
 - **G-16 — two eigen_sym paths the suite cannot reach** (deferred from 1.3.1's linalg review). On −1
   nothing is written, because the per-row maxima are allocated before out_vecs is first written
   (F081); but ALLOC_MAX caps one allocation, and that array (8n bytes) is always smaller than the
