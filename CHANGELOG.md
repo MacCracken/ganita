@@ -4,6 +4,71 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-07 — an allocation-free form for everything that allocates
+
+The 1.5.x line, roadmap G-8 (F048): every linalg function that took working memory on each call, and `mul`, now
+has an `_into` form that runs the same code on caller-held memory and takes 0 bytes per call. The bump heap never
+gets a block back, so a solver that diagonalises, decomposes or multiplies once per step no longer grows it
+without bound. A size function per family says how much scratch to hold. The 1.5.x line is done.
+- **Assertions:** **10,829** (was 10,764): 2,340 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64 and on aarch64 (qemu), and the same counts pass in poison and bounds-checked mode.
+- **Public functions:** 137 → **151**, plus the 55 aliases (`cyrius coverage` 206/206). Word-boundary coverage
+  **307/307**.
+- **Bits:** none change. Each allocating function now calls a private core with scratch 0 (it allocates as
+  before), and its `_into` twin calls the same core with the caller's scratch.
+- **Toolchain:** pin unchanged at cyrius 6.7.18; `lib/` and `cyrius.lock` unchanged.
+
+### Added
+
+- **Nine `_into` forms**, each returning its twin's result bit for bit and never `-1`:
+  - `ganita_mat_eigen_sym_into(m, out_vals, out_vecs, scratch)`;
+  - `ganita_mat_svd_into(m, out_u, out_sigma, out_vt, scratch)`;
+  - `ganita_mat_singular_values_into(m, out_sigma, scratch)`;
+  - `ganita_mat_rank_into(m, tol, scratch)`;
+  - `ganita_mat_condition_into(m, scratch)`;
+  - `ganita_mat_pseudo_inv_into(m, out, scratch)`: out is n×m and may be m itself (square);
+  - `ganita_mat_qr_into(m, out_q, out_r, scratch)`;
+  - `ganita_mat_least_squares_into(a, b, out_x, scratch)`: out_x may still be b;
+  - `ganita_mat_mul_into(a, b, out)`, the public face of the private `_ganita_mat_mul_into` kernel, which
+    checks nothing; mul_into checks the shapes and refuses an out over a or b.
+
+  Each refuses a null scratch, or one that overlaps an input or an out-param, in its own failure shape, before
+  anything is written. `mul_into` and `pseudo_inv_into` return a status (0, −2, and −3 for an SVD that does not
+  converge) where `mul` and `pseudo_inv` return a matrix or null ([ADR 0001](docs/adr/0001-failure-vocabulary.md)'s
+  1.5.0 amendment).
+- **Five size functions**, each 0 for a shape no call can have, as `inv_scratch_bytes`:
+  - `ganita_mat_eigen_sym_scratch_bytes(n)`: 16 + 8n² + 8n;
+  - `ganita_mat_svd_scratch_bytes(m, n, want_uv)`: with p = max(m, n) and q = min(m, n), want_uv = 1 for
+    svd_into, 8(2pq + 3q² + 8q); want_uv = 0 for singular_values_into, rank_into and condition_into,
+    8(pq + 2q² + 8q) + 8q;
+  - `ganita_mat_pseudo_inv_scratch_bytes(m, n)`: the SVD's, plus U, sigma and V^T;
+  - `ganita_mat_qr_scratch_bytes(m)`: 8m;
+  - `ganita_mat_least_squares_scratch_bytes(m, n)`: 16 + 8mn + 16m.
+- **Tests.** A group of 65 rows: every size, every `_into` form against its twin's bits, 100 calls of each
+  taking 0 bytes (`alloc_used`), the in-place forms, each refusal leaving its out-params untouched, and the
+  seven private cores called by name. The fuzz harness runs every `_into` form beside its twin, each from a
+  scratch allocated at exactly its documented size, so under `--poison` a write past that size fails at once.
+  8 seeds: 2,236,163 calls, 9,311,752 checks, digest 0xac13c72f1048557f (unchanged: the new calls draw no random
+  numbers); 48 seeds (13,416,254 calls, 55,866,572 checks, digest 0x2928aab79a648762) are clean under
+  `--poison=ab`.
+- **Bench rows.** Each pair of allocating form and `_into` twin at 3×3 (and the SVD at 20×20). The time is the
+  same within noise, since a bump allocation is cheap; mul_into is about 8 % faster at 3×3. What changes is the
+  memory: 0 bytes a call where the suite's cases (a 3×3 S and a 4×3 A) take 112 (eigen_sym), 600 (svd), 32 (qr),
+  176 (least_squares) and 144 (A·A^T) bytes.
+
+### Changed
+
+- `eigen_sym`, the SVD family, `qr`, `least_squares` and `pseudo_inv` are each a thin wrapper over a private core
+  that takes the scratch (`_linalg_eigen_sym`, `_linalg_svd_impl`, `_linalg_rank`, `_linalg_condition`,
+  `_linalg_pinv`, `_linalg_qr`, `_linalg_least_squares`); `svd`'s argument checks are `_linalg_svd_checks`,
+  shared with svd_into. No result, status or allocation of theirs changes.
+
+### Documentation
+
+- Every allocating function's MEMORY line names its `_into` twin; SECURITY.md lists the new scratch and overlap
+  contracts and the one-call-at-a-time rule for every held scratch; `state.md`'s Known gap 12 is closed; the
+  roadmap records 1.5.0 and closes the 1.5.x line.
+
 ## [1.4.1] — 2026-12-07 — the range work finished: a level per row, the inverse lifted, eigen_sym's exits pinned
 
 The rest of the 1.4.x line: G-18, G-10's output lift and G-16. Every watched substitution now solves each row at

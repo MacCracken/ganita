@@ -131,6 +131,13 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   - **G-16 — eigen_sym's −1 and −3 pinned** ✅: the smaller allocation is taken first, so
     `ALLOC_MAX` reaches the second-allocation −1, and a private rotation budget reaches both −3
     exits near DBL_MAX.
+- **1.5.0 — An allocation-free form for everything that allocates (2026-12-07).** Toolchain
+  6.7.18, unchanged. The 1.5.x line:
+  - **G-8 — the remaining `_into` forms** ✅: `eigen_sym_into`, `svd_into`,
+    `singular_values_into`, `rank_into`, `condition_into`, `pseudo_inv_into`, `qr_into`,
+    `least_squares_into` and a public `mul_into`, each with its twin's bits and 0 bytes a call,
+    and a size function per family (`eigen_sym_`, `svd_`, `pseudo_inv_`, `qr_` and
+    `least_squares_scratch_bytes`). Public functions 137 → 151.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -152,17 +159,14 @@ documented, not scheduled:
 
 ## 1.5.x — An allocation-free form for everything that allocates
 
-_Gate: nothing external._ Exit criterion: every allocating public function has a held-scratch
-form that takes 0 bytes per call, as `lu_solve`, `cholesky_solve`, `inv_into` and `det_into` do,
-each doc's MEMORY line giving the scratch size.
-
-- **G-8 — the remaining `_into` forms** (F048). eigen_sym, the SVD family, qr, least_squares and
-  pseudo_inv still take their working memory on every call, and the bump heap never gets it back
-  (each doc's MEMORY line gives the bytes). To add, each with a held scratch: `eigen_sym_into`
-  (16 + 8n² + 8n bytes), a `ganita_mat_svd_scratch_bytes(m, n, want_uv)` with `_into` forms of
-  svd, singular_values, rank and condition, `qr_into` (8m), `least_squares_into`
-  (16 + 8mn + 16m) and `pseudo_inv_into`; and a public `mul_into` writing a held product
-  (`_ganita_mat_mul_into` does, but it is private and checks nothing).
+_Gate: nothing external._ **Done at 1.5.0** (*Shipped* above). Exit criterion, met: every allocating
+linalg function has a held-scratch form that takes 0 bytes per call, as `lu_solve`,
+`cholesky_solve`, `inv_into` and `det_into` did, each doc's MEMORY line naming it and a
+`_scratch_bytes` function giving its size; `mul` has `mul_into`. The constructors that return a new
+matrix by design (`new`, `identity`, `from`, `copy`, `add`, `sub`, `scale`, `neg`, `transpose`,
+`submatrix`, `row`, `col`) keep only their allocating form: a caller who wants to reuse memory
+writes into a matrix it holds with `set_row`, `set_col` and `mul_into`, or asks for an `_into`
+form as a filing.
 
 ## 1.6.x — Typed idioms and the decisions that change bits
 

@@ -2,11 +2,27 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-07 (1.4.1 — the linear-algebra range work, finished: a level per row in
-> every watched substitution, gaussian_elim and least_squares on the shared pass, the unmoved
-> inverse lifted where it needs it, eigen_sym's -1 and -3 pinned; toolchain 6.7.18, unchanged).
+> Last refreshed: 2026-12-07 (1.5.0 — an allocation-free `_into` form for everything that
+> allocates, with a scratch-size function per family; toolchain 6.7.18, unchanged).
 
 ## Version
+
+**1.5.0** — **the 1.5.x line: an allocation-free form for everything that allocates** (roadmap
+G-8). Toolchain unchanged at 6.7.18. **10,829 assertions** (was 10,764), green on x86_64 and
+aarch64 (qemu), with the same counts in poison and bounds-checked mode. Public functions
+137 → **151** (55 aliases; `cyrius coverage` 206/206), word-boundary coverage **307/307**. No
+result's bits change.
+- **Nine `_into` forms**, each its twin's bits on caller-held memory, 0 bytes a call, never -1:
+  `eigen_sym_into`, `svd_into`, `singular_values_into`, `rank_into`, `condition_into`,
+  `pseudo_inv_into`, `qr_into`, `least_squares_into` and a checked public `mul_into`. Each refuses
+  a null scratch or one that overlaps an input or out-param, before writing; `mul_into` and
+  `pseudo_inv_into` return a status (0, -2, -3) where their twins return a matrix or null.
+- **Five size functions**, 0 for a shape no call can have: `eigen_sym_scratch_bytes(n)`,
+  `svd_scratch_bytes(m, n, want_uv)`, `pseudo_inv_scratch_bytes(m, n)`, `qr_scratch_bytes(m)`,
+  `least_squares_scratch_bytes(m, n)`.
+- **One code path per family:** each allocating function wraps a private core that takes the
+  scratch (0 to allocate as before). The fuzz harness runs every `_into` form beside its twin from a
+  scratch of exactly its documented size, under `--poison`, so a size too small fails at once.
 
 **1.4.1** — **the 1.4.x line finished** (roadmap G-18, G-10's lift, G-16). Toolchain unchanged at
 6.7.18. **10,764 assertions** (was 10,732), green on x86_64 and aarch64 (qemu), with the same counts
@@ -444,7 +460,7 @@ initial carve out of cyrius stdlib (2026-06-10, cyrius v6.1.26).
 ## Source
 
 Linear-algebra & advanced-math modules carved from cyrius stdlib, public
-functions prefixed `ganita_`. Regenerated from the tree 2026-12-07 (1.4.1):
+functions prefixed `ganita_`. Regenerated from the tree 2026-12-07 (1.5.0):
 
 **Allocation-failure contract (1.2.2).** Every internal `ganita_mat_new` / `alloc`
 is checked, and each function reports in its own return vocabulary: **null** for
@@ -455,13 +471,16 @@ the *matrix* and must not be overloaded to mean the run failed. Failures are
 reachable with legal inputs whenever the result or a working factor is larger than
 the operands: `mat_mul` of an N × 1 by a 1 × N is 2N elements of input for an N²
 result (refused past the cap, but about 200 MB at N = 5000). Each linalg function that
-takes working memory documents its bytes per call (1.3.1), which the bump heap never gets back;
-`inv_into` (1.3.0) and `det_into` (1.3.1) work in a held scratch instead.
+takes working memory documents its bytes per call (1.3.1), which the bump heap never gets back,
+and has an `_into` form that works in a held scratch instead: `inv_into` (1.3.0), `det_into`
+(1.3.1), and from 1.5.0 `eigen_sym_into`, `svd_into`, `singular_values_into`, `rank_into`,
+`condition_into`, `pseudo_inv_into`, `qr_into` and `least_squares_into`, with `mul_into` for
+`mat_mul`; each family's `_scratch_bytes` function gives the size.
 
 **Out-params (1.3.1).** A matrix out-param carries its `{rows, cols}` header, and
 every function that writes one checks it against the shape it needs before writing
 (through 1.3.0 `lu` and `cholesky` did not). A flat array — `out_piv`, `b`, `out_x`,
-`out_vals`, `out_sigma`, the `inv_into` / `det_into` scratch, the `data` of `from` /
+`out_vals`, `out_sigma`, every `_into` form's scratch, the `data` of `from` /
 `set_row` / `set_col`, `dot`'s arrays — carries no length: the caller guarantees the
 length its doc states. Out-params must not overlap one another or a scratch, and every
 function that takes two refuses an overlap it can see. The documented in-place forms
@@ -486,8 +505,8 @@ hypot_cr counter (Known gaps).
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
-| `src/linalg.cyr`        | 4846 | 30 | `ganita_mat_*` (extends matrix) |
-| `src/matrix.cyr`        | 462 | 14 | `ganita_mat_*` |
+| `src/linalg.cyr`        | 5182 | 43 | `ganita_mat_*` (extends matrix) |
+| `src/matrix.cyr`        | 481 | 15 | `ganita_mat_*` |
 | `src/math_advanced.cyr` | 1711 | 16 | `ganita_f64_*` / `ganita_fibonacci` / `ganita_binomial` |
 | `src/math_f32.cyr`      | 627 | 41 | `ganita_f32_*` |
 | `src/crmath_data.cyr`   | 1928 | 0 | generated tables (`_GCR_*`), `scripts/vendor_crmath.py` |
@@ -496,7 +515,7 @@ hypot_cr counter (Known gaps).
 
 - `src/_compat.cyr` — 55 back-compat aliases (legacy names → `ganita_*`, plus
   `f64_cbrt`, added with its function at 1.2.6 as tanmatra's filing asked, and
-  `f64_tan`, likewise at 1.2.11 for abaco). 137 public fns + 55 aliases = the tool's 192.
+  `f64_tan`, likewise at 1.2.11 for abaco). 151 public fns + 55 aliases = the tool's 206.
 - **The correctly rounded tier (1.3.0)** is generated, not edited. `python3 -I -B
   scripts/vendor_crmath.py . --check` first checks `src/crmath_data.cyr` and `src/crmath.cyr`
   against the sha256 record the script keeps (1.3.1), so a hand edit fails everywhere; where the
@@ -617,7 +636,8 @@ hypot_cr counter (Known gaps).
   tier and tanh_fast** (30 + 48 assertions) + **the 1.4.0 groups: lu_solve, cholesky_solve and the
   unmoved inverse watched for overflow, qr's minimal shift and exact triangular R, and the watched
   passes' helpers called directly** (16 + 7 + 26 assertions) + **the 1.4.1 group: per-row levels,
-  the inverse's lift, eigen_sym's -1 and -3** (33 assertions). **2,275 assertions.** From 1.3.2
+  the inverse's lift, eigen_sym's -1 and -3** (33 assertions) + **the 1.5.0 group: every `_into`
+  form and size function** (65 assertions). **2,340 assertions.** From 1.3.2
   `cyrius test` compiles every suite standalone (`[build] test_standalone = true`), with its own includes alone.
 - `tests/crmath.tcyr` (1.3.0) — generated by `scripts/oracle/gen_crmath_tests.py`. It holds 3,653
   rows by the generator's count (3,379 at 1.3.0): MPFR's results for every `_cr` function in
@@ -640,9 +660,11 @@ hypot_cr counter (Known gaps).
   bit-identities, fmod against an exact integer reference. CI runs it under `cyrius fuzz --poison`,
   which redzones every `alloc()` block, and the harness sweeps the redzones after every call, so a
   write past a block fails at once with the call's name (exit 86); the run asserts a floor of
-  5,000,000 checks and prints a digest. At 1.4.1, 8 seeds × 15,000 iterations:
-  2,166,537 calls, 9,198,607 checks, digest 0xac13c72f1048557f, 0 failures; 48 seeds (12,998,196
-  calls, 55,186,971 checks, digest 0x2928aab79a648762) are clean plain and under `--poison=ab`.
+  5,000,000 checks and prints a digest. At 1.5.0, 8 seeds × 15,000 iterations:
+  2,236,163 calls, 9,311,752 checks, digest 0xac13c72f1048557f, 0 failures; 48 seeds (13,416,254
+  calls, 55,866,572 checks, digest 0x2928aab79a648762) are clean plain and under `--poison=ab`.
+  From 1.5.0 every `_into` form runs beside its twin, from a scratch of exactly its documented
+  size, held to the twin's bits (the digest is unchanged: those calls draw no random numbers).
   From 1.4.0 it holds qr's residual to rounding and its R to exact triangularity, and a success
   from lu_solve, cholesky_solve or the inverse to carry no NaN; from 1.4.1, gaussian_elim to lu's
   verdict wherever A is moderate. Its
@@ -761,7 +783,10 @@ three dark f32 helpers are gone, inlined. That gate rose to `96`. At 1.3.2 the w
 is **277/277 (100 %)**: the last nine dark private helpers have direct rows, and the gate rose to
 `100`, the tool's. At 1.4.0 it is **283/283**: the six helpers of the watched passes have direct
 rows. At 1.4.1 it is **286/286**: the per-row level work's four new helpers have direct rows, and
-`_linalg_ls_level` is gone. The vendored `src/crmath.cyr`
+`_linalg_ls_level` is gone. At 1.5.0 it is **307/307**: the fourteen new public functions and the
+seven private cores behind them (`_linalg_qr`, `_linalg_least_squares`, `_linalg_pinv`,
+`_linalg_rank`, `_linalg_condition`, `_linalg_svd_checks`, `_linalg_svd_core_bytes`) are each
+called by name. The vendored `src/crmath.cyr`
 (40/139 referenced by name at 1.3.1, 39/139 at 1.3.0) and `src/crmath_data.cyr` are printed but
 not counted: the tests reach them through the 34 public `_cr` names, seventeen functions in both
 formats, which are all called (every helper in `src/crmath_api.cyr` is called by name too), and
@@ -772,14 +797,14 @@ The honest count is the one to plan against. The tool's is kept as a ratchet
 because it sees things a regex does not — but it is not the only gate, because it
 is a number a comment can move.
 
-Per module, honest count at 1.4.1 (the denominator includes private helpers; 1.3.0
+Per module, honest count at 1.5.0 (the denominator includes private helpers; 1.3.0
 figures in brackets; the two entry points, `src/main.cyr` and `src/test.cyr`, are 1/1 each):
 
 | Module | Referenced |
 |---|---|
 | `math_f32.cyr`      | **44/44** (33/36) |
-| `linalg.cyr`        | **87/87** (56/60) |
-| `matrix.cyr`        | **18/18** (15/16) |
+| `linalg.cyr`        | **107/107** (56/60) |
+| `matrix.cyr`        | **19/19** (15/16) |
 | `math_advanced.cyr` | **32/32** (23/32) |
 | `crmath_api.cyr`    | **48/48** (45/45) |
 | `_compat.cyr`       | **55/55** (55/55) |
@@ -890,8 +915,8 @@ Outside the gate:
 - **`.github/workflows/aarch64.yml`** (1.3.1) cross-builds every suite with the pinned
   toolchain's aarch64 backend and runs it under qemu-user, weekly (Mondays 05:23 UTC)
   and on demand. It is not a merge or release gate: `release.yml` does not wait for it.
-  For 1.4.1 the three suites were cross-built and run under qemu-aarch64 locally
-  (`cyrius test --aarch64`): 8,488, 2,275 and 1 passed, 0 failed.
+  For 1.5.0 the three suites were cross-built and run under qemu-aarch64 locally
+  (`cyrius test --aarch64`): 8,488, 2,340 and 1 passed, 0 failed.
 - **Releases** (`release.yml`) publish `dist/ganita.cyr`, `dist/ganita.deps` and their
   `SHA256SUMS` once the CI job passes and the tag matches `VERSION`, the CHANGELOG and
   the bundle's `# Version:` header; the release job needs no toolchain. Through 1.3.0
@@ -1059,12 +1084,13 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
     its reflectors make (G-12): Q·R matches A to rounding and R is exactly upper triangular, where
     through 1.3.2 R kept a reflector's rounding residue below the diagonal and a skipped column
     matched A only to that bound.
-12. **Only inv and det have allocation-free forms.** Of the decompositions and solvers,
-    eigen_sym, qr, least_squares, svd, singular_values, rank, condition and pseudo_inv allocate
-    their working memory on each call, which the bump heap never gets back; 1.3.1 documents each
-    one's bytes per call. `mat_mul` allocates its product; its kernel, `_ganita_mat_mul_into`, is
-    private and checks nothing. Held-scratch forms like `inv_into` (1.3.0) and `det_into` (1.3.1)
-    are left for later.
+12. **The constructors have no `_into` form** (closed for the linalg functions at 1.5.0). From
+    1.5.0 every linalg function that took working memory has an allocation-free `_into` form
+    (`eigen_sym`, the SVD family, `qr`, `least_squares`, `pseudo_inv`, beside `inv_into` and
+    `det_into`), and `mat_mul` has `mul_into`. The functions that return a new matrix by design
+    (`new`, `identity`, `from`, `copy`, `add`, `sub`, `scale`, `neg`, `transpose`, `submatrix`,
+    `row`, `col`) keep only their allocating form; through 1.4.1 every decomposition but inv and
+    det allocated on each call, which the bump heap never gets back.
 13. **Some SVD figures are not reproduced by `scripts/svdh`.** It rebuilds the corpus, the
     adversarial sets, the hunts and the d1hunt families with every status, PASS count and metric,
     but the sweep and branch counts in `ganita_mat_svd`'s comment came from temporary counters in
@@ -1187,8 +1213,8 @@ the hash of every vendored `lib/` file (re-locked at each pin bump; unchanged at
 
 See [`roadmap.md`](roadmap.md), reorganized at 1.3.2 into release lines: 1.4.x finished the
 linear-algebra range work (1.4.0: G-9, G-10's overflow half, G-11, G-12; 1.4.1: G-18, G-10's
-lift, G-16), 1.5.x
-adds an allocation-free form for everything that allocates (G-8), 1.6.x settles the typed idioms
+lift, G-16), 1.5.x added an allocation-free form for everything that allocates (1.5.0: G-8),
+1.6.x settles the typed idioms
 and the bit-changing decisions (G-13, G-7), 1.7.x grows the correctly rounded tier (G-6), and the
 last 1.x line is the freeze (G-2, G-3, the re-fold). bayan
 (data formats) is the sibling carve, folded at **1.11.1** in cyrius 6.7.18; Phase E (the

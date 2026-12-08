@@ -19,8 +19,11 @@
 #
 # NO MEMORY PER CALL. ganita_mat_inv_into inverts into caller memory with caller
 # scratch, and ganita_mat_lu_solve can solve in place in the right-hand side.
-# Neither allocates, so a loop that factors or inverts many times does not grow
-# the bump heap; alloc_used() below proves it.
+# From 1.5.0 every linalg function that takes working memory has such a form
+# (eigen_sym_into below; svd_into, qr_into, least_squares_into, pseudo_inv_into, ...),
+# sized by its family's _scratch_bytes function, and mat_mul has mul_into. None of
+# them allocates, so a loop that factors, inverts, diagonalises or multiplies many
+# times does not grow the bump heap; alloc_used() below proves it.
 #
 # Every value printed is also CHECKED, and main returns 1 if any check fails,
 # so the CI step that runs the examples fails on a wrong answer, not only on a
@@ -372,6 +375,40 @@ fn main(): i64 {
     syscall(1, 1, "inv_into of a singular matrix -> ", 33); fmt_int(rc); println("   (0, out untouched)");
     expect(rc == 0, "inv_into refuses a singular matrix with 0");
     expect(ganita_mat_eq(out, keep, f64_from(0)), "out is untouched on failure");
+
+    # --- diagonalising and multiplying into held memory (1.5.0) ------------------
+    # eigen_sym_into(m, vals, vecs, scratch) returns what eigen_sym returns (the
+    # rotation count, or < 0) with the same bits, from a scratch of
+    # ganita_mat_eigen_sym_scratch_bytes(n) bytes; mul_into(a, b, out) returns 0 or -2.
+    var ebytes = ganita_mat_eigen_sym_scratch_bytes(n);
+    var escr = alloc(ebytes);
+    var vals = alloc(n * 8);
+    var vecs = ganita_mat_new(n, n);
+    var prod = ganita_mat_new(n, n);
+    if (escr == 0 || vals == 0 || vecs == 0 || prod == 0) { println("allocation refused"); return 1; }
+    syscall(1, 1, "eigen_sym_into scratch for 3x3: ", 32); fmt_int(ebytes); println(" bytes");
+    expect(ebytes == 16 + 8 * n * n + 8 * n, "eigen_sym_scratch_bytes(3) is 16 + 8n^2 + 8n");
+    used = alloc_used();
+    bad = 0;
+    k = 0;
+    while (k < 100) {
+        fill(mk, k);
+        if (ganita_mat_eigen_sym_into(mk, vals, vecs, escr) < 0) { bad = bad + 1; }
+        # the eigenvalues of A + kI sum to its trace, 12 + 3k
+        var tr = f64_add(f64_add(load64(vals), load64(vals + 8)), load64(vals + 16));
+        if (close(tr, f64_from(12 + 3 * k)) == 0) { bad = bad + 1; }
+        if (ganita_mat_mul_into(mk, mk, prod) != 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    grew = alloc_used() - used;
+    syscall(1, 1, "100 eigen_sym_into + mul_into on A + kI: wrong answers ", 55); fmt_int(bad);
+    syscall(1, 1, ", heap growth ", 14); fmt_int(grew); println(" bytes");
+    expect(bad == 0, "each eigen_sym_into succeeds with sum(vals) = trace, each mul_into returns 0");
+    expect(grew == 0, "eigen_sym_into and mul_into take no memory");
+    var sq = ganita_mat_mul(mk, mk);
+    expect(sq != 0, "mul(A + 99I, A + 99I) exists");
+    if (sq != 0) { expect(ganita_mat_eq(prod, sq, f64_from(0)), "mul_into's bits are mul's"); }
+    expect(ganita_mat_mul_into(mk, mk, mk) == 0 - 2, "mul_into refuses an out over its operands with -2");
 
     return verdict();
 }

@@ -31,13 +31,14 @@ Concretely:
 - **Pointers** — the out-params and input arrays are raw heap pointers the caller
   allocates.
   - A **matrix** out-param (`out_lu`, `out_l`, `out_q`, `out_r`, `out_vecs`, `out_u`,
-    `out_vt`, `ganita_mat_inv_into`'s `out`) carries its `{rows, cols}` header, and every
+    `out_vt`, the `out` of `ganita_mat_inv_into`, `ganita_mat_pseudo_inv_into` and
+    `ganita_mat_mul_into`) carries its `{rows, cols}` header, and every
     function that writes one checks that header against the shape it needs before it
     writes anything (as of 1.3.1: through 1.3.0 `ganita_mat_lu` and `ganita_mat_cholesky`
     did not, and an undersized `out_lu` / `out_l` was a heap overwrite returned as
     success).
-  - A **flat** array — `out_piv`, `b`, `out_x`, `out_vals`, `out_sigma`,
-    `ganita_mat_inv_into`'s and `ganita_mat_det_into`'s `scratch`, the `data` of
+  - A **flat** array — `out_piv`, `b`, `out_x`, `out_vals`, `out_sigma`, the `scratch` of
+    every `_into` form (sized by its `_scratch_bytes` function, 1.5.0), the `data` of
     `ganita_mat_from` / `ganita_mat_set_row` / `ganita_mat_set_col`, and
     `ganita_mat_dot`'s arrays — carries no length. ganita writes or reads the number of
     elements its doc comment states and cannot tell whether the buffer is that large:
@@ -48,11 +49,14 @@ Concretely:
     `out_vt`, `ganita_mat_eigen_sym` with `out_vals` over `out_vecs`, `ganita_mat_lu`
     with `out_piv` over `out_lu`, `ganita_mat_inv_into` with `scratch` over `out` or
     `m`, `ganita_mat_det_into` (1.3.1) with `scratch` over `m`, `ganita_mat_cholesky`
-    with `out_l` partly over `m`). The exceptions are the documented in-place forms,
+    with `out_l` partly over `m`; from 1.5.0 every `_into` form with its `scratch` over an
+    input or an out-param, and `ganita_mat_mul_into` with `out` over `a` or `b`). The
+    exceptions are the documented in-place forms,
     where an out-param may be the input itself: `ganita_mat_lu`'s `out_lu`,
     `ganita_mat_cholesky`'s `out_l`, `ganita_mat_inv_into`'s `out`, `ganita_mat_qr`'s
     `out_q` or `out_r`, `ganita_mat_eigen_sym`'s `out_vecs`, `ganita_mat_svd`'s `out_u`
-    (or `out_vt` for a square input), and the solvers' `out_x` == `b`. Any other partial
+    (or `out_vt` for a square input), `ganita_mat_pseudo_inv_into`'s `out` (1.5.0), and the
+    solvers' `out_x` == `b` (the `_into` forms keep each of these). Any other partial
     overlap with an input is not supported.
 - **Global tunables** — `LINALG_EPS` (src/linalg.cyr) is the one writable public global.
   Its valid range is finite, `>= 0` and `< 1`; every function that reads it refuses a
@@ -69,8 +73,8 @@ on its own arguments and its own allocations (the stdlib allocator serialises
   write it while another thread may be inside ganita: a thread that saves, changes and
   restores it changes the singularity verdicts of every other thread's calls in between.
 - **A scratch buffer or an out-param belongs to one call at a time.** Two threads that
-  share a held `ganita_mat_inv_into` scratch, or one out matrix, get wrong answers with
-  a success status.
+  share a held scratch (`ganita_mat_inv_into`'s, or any 1.5.0 `_into` form's), or one out
+  matrix, get wrong answers with a success status. Each thread holds its own.
 - **Matrices are not internally locked.** A thread must not write a matrix another
   thread is reading.
 

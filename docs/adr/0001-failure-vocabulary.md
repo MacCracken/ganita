@@ -1,6 +1,6 @@
 # ADR 0001 — One failure vocabulary across the matrix and linalg surface
 
-**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0 and 1.4.1, see the end)
+**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0, 1.4.1 and 1.5.0, see the end)
 **Date**: 2026-09-07
 **Version**: 1.2.3
 
@@ -210,3 +210,23 @@ representable; those systems now solve, a component above DBL_MAX as ±inf. gaus
 range `0`s stand: an elimination that overflows even in the working scale, and b's column
 overflowing again after its move. As before, `least_squares` writes nothing to `out_x` on `-2`,
 and `gaussian_elim`'s b column is unspecified on a range `0`.
+
+## Amendment — 1.5.0 (2026-12-07)
+
+Roadmap G-8 adds an allocation-free `_into` form for every linalg function that took working
+memory, and for `mul`. The vocabulary stands, and they follow it:
+
+- **Each `_into` form returns what its allocating twin returns, never `-1`.** `eigen_sym_into`,
+  `svd_into`, `singular_values_into`, `rank_into`, `qr_into` and `least_squares_into` are status
+  functions (`-2`, `-3` where the twin has it); `condition_into` returns the value or
+  `_GANITA_MAT_QNAN`. Each also refuses a null `scratch`, or one that overlaps an input or an
+  out-param, in that same shape (`-2`, or NaN), before writing anything.
+- **`mul_into` and `pseudo_inv_into` are status functions** where their twins return a matrix or
+  null: `0` on success, `-2` for a contract violation (null argument, mismatched or mis-shaped
+  operands, an overlap, and for `pseudo_inv_into` an invalid `LINALG_EPS` or a non-finite entry),
+  and `pseudo_inv_into`'s `-3` for an SVD that does not converge. A status says which failure it
+  was, where `pseudo_inv`'s null also stood for an allocation failure. So `< 0` is the failure
+  test for both; `inv_into` (`1` / `0`, 1.3.0) stays the one `_into` exception.
+- **The `_scratch_bytes` functions return `0` for a shape no call can have** (a dimension <= 0,
+  an element count past `GANITA_MAT_MAX_ELEMS`, `least_squares`' m < n, a `want_uv` other than
+  0 or 1), as `inv_scratch_bytes` does: a size, never a status, and `0` is never a valid one.

@@ -257,8 +257,8 @@ fn _linalg_overlap(p, pb, q, qb): i64 {
 # overflows inside qr or least_squares (sqrt(L) < 2^13 under GANITA_MAT_MAX_ELEMS).
 # Above that line the working copy is multiplied by a power of two, exactly, and the result
 # scaled back: qr by the smallest one that brings it back to the line (2^-1 to 2^-24, 1.4.0;
-# see ganita_mat_qr), least_squares by 2^-64, which its back substitution's moves are counted
-# against.
+# see ganita_mat_qr), least_squares by 2^-64 (its 1.3.0 bits; its back substitution's levels,
+# 1.4.1, work from any scale).
 const _LINALG_QR_BIG = 0x7E70000000000000;     # 2^1000
 const _LINALG_2M64 = 0x3BF0000000000000;       # 2^-64
 const _LINALG_2P64 = 0x43F0000000000000;       # 2^64
@@ -2342,13 +2342,45 @@ fn _linalg_house_step(r, rows, cols, k, v, tol, exact): i64 {
 # never looks. A NaN made its column's norm NaN, which skipped that reflector the
 # same way.
 #
-# MEMORY: 8m bytes per call (the reflector buffer), which the bump heap never gets back.
+# MEMORY: 8m bytes per call (the reflector buffer), which the bump heap never gets back;
+# ganita_mat_qr_into (1.5.0) takes it from a held scratch.
 #
 # ⚠ The m×m out_q is this function's CONTRACT, and it bounds m at
 # sqrt(GANITA_MAT_MAX_ELEMS) ≈ 5792 for any caller that wants an explicit Q.
 # If you only need to SOLVE, ganita_mat_least_squares no longer comes through
 # here — it applies the reflectors to b directly and is O(m·n).
 fn ganita_mat_qr(m, out_q, out_r): i64 {
+    return _linalg_qr(m, out_q, out_r, 0);
+}
+
+# Bytes of scratch ganita_mat_qr_into needs for an A of m rows (1.5.0): the reflector buffer, 8m.
+# 0 for m <= 0 or m past GANITA_MAT_MAX_ELEMS.
+fn ganita_mat_qr_scratch_bytes(m): i64 {
+    if (m <= 0 || m > GANITA_MAT_MAX_ELEMS) { return 0; }
+    return 8 * m;
+}
+
+# ganita_mat_qr into caller memory, with no allocation (1.5.0, roadmap G-8): the same status and
+# the same out_q and out_r bits. scratch: at least ganita_mat_qr_scratch_bytes(m) bytes for an A
+# of m rows, 8-byte aligned (the caller guarantees that length; its contents are ignored and
+# overwritten), not overlapping m, out_q or out_r. Returns what ganita_mat_qr returns, never -1,
+# and -2 also for a null scratch or one that overlaps, with nothing written on any -2.
+fn ganita_mat_qr_into(m, out_q, out_r, scratch): i64 {
+    if (m == 0 || out_q == 0 || out_r == 0 || scratch == 0) { return 0 - 2; }
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
+    if (ganita_mat_rows(out_q) != rows || ganita_mat_cols(out_q) != rows) { return 0 - 2; }
+    if (ganita_mat_rows(out_r) != rows || ganita_mat_cols(out_r) != cols) { return 0 - 2; }
+    var sb = rows * 8;
+    if (_linalg_overlap(scratch, sb, m, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_q, 16 + rows * rows * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_r, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    return _linalg_qr(m, out_q, out_r, scratch);
+}
+
+# ganita_mat_qr's body (1.5.0): scratch 0 to allocate the reflector buffer, else a checked one of
+# 8m bytes.
+fn _linalg_qr(m, out_q, out_r, scratch): i64 {
     if (m == 0 || out_q == 0 || out_r == 0) { return 0 - 2; }
     var rows = ganita_mat_rows(m);
     var cols = ganita_mat_cols(m);
@@ -2363,8 +2395,11 @@ fn ganita_mat_qr(m, out_q, out_r): i64 {
     # allocator is a bump allocator with no free — so a factorisation leaked
     # O(m*n) bytes of scratch it never reused. Taken before anything is written
     # (1.3.1), so a -1 leaves both out-params as the caller had them.
-    var v = alloc(rows * 8);
-    if (v == 0) { return 0 - 1; }
+    var v = scratch;
+    if (v == 0) {
+        v = alloc(rows * 8);
+        if (v == 0) { return 0 - 1; }
+    }
 
     # Copy m into R
     var i = 0;
@@ -2780,7 +2815,8 @@ fn _linalg_ge_unscale(aug, n, ea, eb): i64 {
 # -2^78, 2^39), now solved exactly).
 #
 # MEMORY: 16 + 8mn + 16m bytes per call (the m×n working copy and two m-word vectors), which
-# the bump heap never gets back.
+# the bump heap never gets back; ganita_mat_least_squares_into (1.5.0) takes them from a held
+# scratch.
 #
 # ⚠ Through 1.2.11 such input came back as SUCCESS with a finite x. An infinity in
 # A made ls_tol +inf, so no reflector was applied and the top n×n triangle of the
@@ -2823,6 +2859,41 @@ fn _linalg_ge_unscale(aug, n, ea, eb): i64 {
 # well inside the suite's 1e-9 tolerance, and are strictly more accurate: the
 # reflectors now reach b directly rather than through a materialised Q.
 fn ganita_mat_least_squares(a, b, out_x): i64 {
+    return _linalg_least_squares(a, b, out_x, 0);
+}
+
+# Bytes of scratch ganita_mat_least_squares_into needs for an m×n design (1.5.0): the m×n working
+# copy with its 16-byte header, then two m-word vectors (Q^T·b and the reflector), 16 + 8mn + 16m
+# in all. 0 for a shape least_squares refuses or no matrix can have (n <= 0, m < n, m·n past
+# GANITA_MAT_MAX_ELEMS).
+fn ganita_mat_least_squares_scratch_bytes(m, n): i64 {
+    if (n <= 0 || m < n) { return 0; }
+    if (m > GANITA_MAT_MAX_ELEMS / n) { return 0; }
+    return 16 + 8 * m * n + 16 * m;
+}
+
+# ganita_mat_least_squares into caller memory, with no allocation (1.5.0, roadmap G-8): the same
+# status and the same x, bit for bit. scratch: at least ganita_mat_least_squares_scratch_bytes(m,
+# n) bytes, 8-byte aligned (the caller guarantees that length; its contents are ignored and
+# overwritten), not overlapping a, b or out_x; out_x may still be b. Returns what
+# ganita_mat_least_squares returns, never -1, and -2 also for a null scratch or one that
+# overlaps, with out_x untouched on any -2 (the scratch is written only after the argument checks,
+# and a rank or range -2 leaves it holding the partial work).
+fn ganita_mat_least_squares_into(a, b, out_x, scratch): i64 {
+    if (a == 0 || b == 0 || out_x == 0 || scratch == 0) { return 0 - 2; }
+    var rows = ganita_mat_rows(a);
+    var cols = ganita_mat_cols(a);
+    if (rows < cols) { return 0 - 2; }
+    var sb = 16 + 8 * rows * cols + 16 * rows;
+    if (_linalg_overlap(scratch, sb, a, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, b, rows * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_x, cols * 8) == 1) { return 0 - 2; }
+    return _linalg_least_squares(a, b, out_x, scratch);
+}
+
+# ganita_mat_least_squares' body (1.5.0): scratch 0 to allocate the working copy and the two
+# vectors, else a checked one laid out as ganita_mat_least_squares_scratch_bytes says.
+fn _linalg_least_squares(a, b, out_x, scratch): i64 {
     if (a == 0 || b == 0 || out_x == 0) { return 0 - 2; }
     var rows = ganita_mat_rows(a);
     var cols = ganita_mat_cols(a);
@@ -2831,17 +2902,32 @@ fn ganita_mat_least_squares(a, b, out_x): i64 {
     if (_linalg_all_finite(a + 16, rows * cols) == 0) { return 0 - 2; }
     if (_linalg_all_finite(b, rows) == 0) { return 0 - 2; }
 
-    # Working copy of A, reduced to R in place.
-    var r = ganita_mat_copy(a);
-    if (r == 0) { return 0 - 1; }
-    # Q^T·b, accumulated reflector by reflector. Starts as a copy of b.
-    var qtb = alloc(rows * 8);
-    if (qtb == 0) { return 0 - 1; }
-    # Reflector scratch, sized once for the longest column (k = 0).
-    var v = alloc(rows * 8);
-    if (v == 0) { return 0 - 1; }
-
+    # Working copy of A, reduced to R in place; Q^T·b, accumulated reflector by reflector, which
+    # starts as a copy of b; and the reflector scratch, sized once for the longest column (k = 0).
+    var r = 0;
+    var qtb = 0;
+    var v = 0;
     var i = 0;
+    if (scratch == 0) {
+        r = ganita_mat_copy(a);
+        if (r == 0) { return 0 - 1; }
+        qtb = alloc(rows * 8);
+        if (qtb == 0) { return 0 - 1; }
+        v = alloc(rows * 8);
+        if (v == 0) { return 0 - 1; }
+    } else {
+        r = scratch;
+        store64(r, rows);
+        store64(r + 8, cols);
+        while (i < rows * cols) {
+            store64(r + 16 + i * 8, load64(a + 16 + i * 8));
+            i = i + 1;
+        }
+        qtb = r + 16 + rows * cols * 8;
+        v = qtb + rows * 8;
+    }
+
+    i = 0;
     while (i < rows) {
         store64(qtb + i * 8, load64(b + i * 8));
         i = i + 1;
@@ -3141,9 +3227,10 @@ fn _linalg_eig_relative(a, vecs, n, scale, budget): i64 {
 # On -3 out_vals holds the unconverged diagonal, in m's own scale, and out_vecs the
 # rotations made so far.
 # MEMORY: 16 + 8n² + 8n bytes per call (the per-row maxima, then the working copy), which the
-# bump heap never gets back. The smaller is taken first (1.4.1), so an ALLOC_MAX between the
-# two sizes fails the second, after the first was had: both -1 paths are reachable, and the
-# suite pins that each writes nothing (roadmap G-16).
+# bump heap never gets back; ganita_mat_eigen_sym_into (1.5.0) takes them from a held scratch.
+# The smaller is taken first (1.4.1), so an ALLOC_MAX between the two sizes fails the second,
+# after the first was had: both -1 paths are reachable, and the suite pins that each writes
+# nothing (roadmap G-16).
 #
 # THE OUTPUT (documented 1.3.1). Column j of out_vecs is a unit eigenvector for
 # out_vals[j] (A·v_j = out_vals[j]·v_j to rounding); the columns are orthonormal and
@@ -3196,14 +3283,45 @@ fn _linalg_eig_relative(a, vecs, n, scale, budget): i64 {
 # rotation and its 1.2.15 bits; elsewhere the eigenvalues change by the small
 # couplings phase 1 left, and the vectors gain the accuracy those couplings cost.
 fn ganita_mat_eigen_sym(m, out_vals, out_vecs): i64 {
-    return _linalg_eigen_sym(m, out_vals, out_vecs, 0 - 1);
+    return _linalg_eigen_sym(m, out_vals, out_vecs, 0 - 1, 0);
+}
+
+# Bytes of scratch ganita_mat_eigen_sym_into needs for an n×n matrix (1.5.0): the n×n working copy
+# with its 16-byte header, then the n per-row maxima, 16 + 8n² + 8n in all. 0 for n <= 0 or an n×n
+# past GANITA_MAT_MAX_ELEMS (the cap of ganita_mat_new), sizes no n×n matrix can have.
+fn ganita_mat_eigen_sym_scratch_bytes(n): i64 {
+    if (n <= 0) { return 0; }
+    if (n > GANITA_MAT_MAX_ELEMS / n) { return 0; }
+    return 16 + 8 * n * n + 8 * n;
+}
+
+# ganita_mat_eigen_sym into caller memory, with no allocation (1.5.0, roadmap G-8): the same
+# rotations, the same out_vals and out_vecs bits and the same count, for a caller that
+# diagonalises once per step. scratch: at least ganita_mat_eigen_sym_scratch_bytes(n) bytes,
+# 8-byte aligned — the caller guarantees that length, which a flat buffer cannot carry; its
+# contents are ignored and overwritten. It must not overlap m, out_vals or out_vecs. Returns what
+# ganita_mat_eigen_sym returns, never -1, and -2 also for a null scratch or one that overlaps
+# (with nothing written, to scratch or the out-params, on any -2). out_vecs may be m itself, as
+# for ganita_mat_eigen_sym. A held scratch belongs to one call at a time (see LINALG_EPS).
+fn ganita_mat_eigen_sym_into(m, out_vals, out_vecs, scratch): i64 {
+    if (m == 0 || out_vals == 0 || out_vecs == 0 || scratch == 0) { return 0 - 2; }
+    if (ganita_mat_rows(m) != ganita_mat_cols(m)) { return 0 - 2; }
+    var n = ganita_mat_rows(m);
+    if (ganita_mat_rows(out_vecs) != n || ganita_mat_cols(out_vecs) != n) { return 0 - 2; }
+    var sb = 16 + 8 * n * n + 8 * n;
+    if (_linalg_overlap(scratch, sb, m, 16 + 8 * n * n) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_vals, 8 * n) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_vecs, 16 + 8 * n * n) == 1) { return 0 - 2; }
+    return _linalg_eigen_sym(m, out_vals, out_vecs, 0 - 1, scratch);
 }
 
 # ganita_mat_eigen_sym with its rotation budget as a parameter (1.4.1, roadmap G-16): budget < 0
 # is the documented 100·n², and any budget >= 0 replaces it, so the suite can reach both -3
 # exits, which no finite input reaches within 100·n² (the end of phase 1, and phase 2's), and pin
-# that each scales out_vals back from the working scale near DBL_MAX.
-fn _linalg_eigen_sym(m, out_vals, out_vecs, budget): i64 {
+# that each scales out_vals back from the working scale near DBL_MAX. scratch (1.5.0): 0 to
+# allocate as ganita_mat_eigen_sym does, else ganita_mat_eigen_sym_into's, which holds the working
+# copy and then the per-row maxima (the caller has checked it).
+fn _linalg_eigen_sym(m, out_vals, out_vecs, budget, scratch): i64 {
     if (m == 0 || out_vals == 0 || out_vecs == 0) { return 0 - 2; }
     if (ganita_mat_rows(m) != ganita_mat_cols(m)) { return 0 - 2; }
     var n = ganita_mat_rows(m);
@@ -3216,12 +3334,26 @@ fn _linalg_eigen_sym(m, out_vals, out_vecs, budget): i64 {
     # written, so that a -1 writes nothing (1.3.1), and before the working copy, the larger
     # (1.4.1): ALLOC_MAX caps one allocation, so the copy's failure after this one succeeded is
     # reachable (see MEMORY).
-    var rmax = alloc(n * 8);
-    if (rmax == 0) { return 0 - 1; }
-    # Copy m into working matrix A (will be diagonalized in place). A failed copy is
-    # an allocation failure, -1; through 1.2.11 it returned -2, against this doc.
-    var a = ganita_mat_copy(m);
-    if (a == 0) { return 0 - 1; }
+    var rmax = 0;
+    var a = 0;
+    if (scratch == 0) {
+        rmax = alloc(n * 8);
+        if (rmax == 0) { return 0 - 1; }
+        # Copy m into working matrix A (will be diagonalized in place). A failed copy is
+        # an allocation failure, -1; through 1.2.11 it returned -2, against this doc.
+        a = ganita_mat_copy(m);
+        if (a == 0) { return 0 - 1; }
+    } else {
+        a = scratch;
+        store64(a, n);
+        store64(a + 8, n);
+        var ci = 0;
+        while (ci < n * n) {
+            store64(a + 16 + ci * 8, load64(m + 16 + ci * 8));
+            ci = ci + 1;
+        }
+        rmax = scratch + 16 + 8 * n * n;
+    }
     # Convergence threshold, RELATIVE to the input (1.2.4). Taken from the
     # original, not from `a`, whose magnitude shrinks as it diagonalises.
     # Against an absolute 1e-12 this converged instantly for any matrix whose
@@ -3539,7 +3671,8 @@ fn _linalg_eigen_sym(m, out_vals, out_vecs, budget): i64 {
 #
 # MEMORY: 8(2mn + 3n² + 8n) bytes per call (none for the zero matrix), the one working
 # allocation below, which the bump heap never gets back. ganita_mat_singular_values (1.3.1)
-# takes 8(mn + 2n² + 8n) for the values alone.
+# takes 8(mn + 2n² + 8n) for the values alone. ganita_mat_svd_into (1.5.0) takes them from a
+# held scratch (ganita_mat_svd_scratch_bytes).
 #
 # OUT-PARAMS (1.3.1). out_sigma holds n words (the caller guarantees that length; a flat
 # array carries none). out_u, out_sigma and out_vt must not overlap one another: that is
@@ -3548,6 +3681,56 @@ fn _linalg_eigen_sym(m, out_vals, out_vecs, budget): i64 {
 # write then indexed by (SIGSEGV). out_u, or out_vt when A is square, may be m itself:
 # A is read in full into the scratch before any out-param is written.
 fn ganita_mat_svd(m, out_u, out_sigma, out_vt): i64 {
+    var st = _linalg_svd_checks(m, out_u, out_sigma, out_vt);
+    if (st != 0) { return st; }
+    return _linalg_svd_impl(m, out_u, out_sigma, out_vt, 1, 0, 0);
+}
+
+# Bytes of scratch the SVD family's _into forms need for an m×n A (1.5.0, roadmap G-8), with
+# p = max(m, n) and q = min(m, n): want_uv = 1 for ganita_mat_svd_into, 8(2pq + 3q² + 8q) (the
+# working copy, the second QR, the Jacobi's matrix and eight q-vectors, then Z and U); want_uv = 0
+# for ganita_mat_singular_values_into, ganita_mat_rank_into and ganita_mat_condition_into,
+# 8(pq + 2q² + 8q) + 8q (the last 8q holds rank's and condition's sigma). 0 for a shape no matrix
+# can have (m or n <= 0, m·n past GANITA_MAT_MAX_ELEMS) or a want_uv other than 0 or 1.
+# ganita_mat_pseudo_inv_scratch_bytes gives pseudo_inv_into's.
+fn ganita_mat_svd_scratch_bytes(m, n, want_uv): i64 {
+    if (m <= 0 || n <= 0) { return 0; }
+    if (want_uv != 0 && want_uv != 1) { return 0; }
+    if (m > GANITA_MAT_MAX_ELEMS / n) { return 0; }
+    var p = m;
+    var q = n;
+    if (m < n) {
+        p = n;
+        q = m;
+    }
+    var sb = _linalg_svd_core_bytes(p, q, want_uv);
+    if (want_uv == 0) { sb = sb + 8 * q; }
+    return sb;
+}
+
+# ganita_mat_svd into caller memory, with no allocation (1.5.0, roadmap G-8): the same status and
+# the same out_u, out_sigma and out_vt bits. scratch: at least ganita_mat_svd_scratch_bytes(m, n, 1)
+# bytes, 8-byte aligned — the caller guarantees that length; its contents are ignored and
+# overwritten. It must not overlap m or an out-param. Returns what ganita_mat_svd returns, never
+# -1, and -2 also for a null scratch or one that overlaps, with nothing written on any -2.
+fn ganita_mat_svd_into(m, out_u, out_sigma, out_vt, scratch): i64 {
+    var st = _linalg_svd_checks(m, out_u, out_sigma, out_vt);
+    if (st != 0) { return st; }
+    if (m == 0 || out_sigma == 0 || scratch == 0) { return 0 - 2; }
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
+    var sb = _linalg_svd_core_bytes(rows, cols, 1);
+    if (_linalg_overlap(scratch, sb, m, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_u, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_sigma, cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_vt, 16 + cols * cols * 8) == 1) { return 0 - 2; }
+    return _linalg_svd_impl(m, out_u, out_sigma, out_vt, 1, 0, scratch);
+}
+
+# ganita_mat_svd's argument checks (1.3.1; shared with svd_into, 1.5.0): 0, or -2 for a null
+# out_u or out_vt, a wide A, a mis-shaped out-param or two out-params that overlap. A null m or
+# out_sigma is left to _linalg_svd_impl (-2).
+fn _linalg_svd_checks(m, out_u, out_sigma, out_vt): i64 {
     if (out_u == 0 || out_vt == 0) { return 0 - 2; }
     if (m != 0) {
         var rows = ganita_mat_rows(m);
@@ -3566,7 +3749,7 @@ fn ganita_mat_svd(m, out_u, out_sigma, out_vt): i64 {
         if (_linalg_overlap(out_sigma, cols * 8, out_u, ub) == 1) { return 0 - 2; }
         if (_linalg_overlap(out_sigma, cols * 8, out_vt, vb) == 1) { return 0 - 2; }
     }
-    return _linalg_svd_impl(m, out_u, out_sigma, out_vt, 1, 0);
+    return 0;
 }
 
 # 2^j for -1074 <= j <= 1023, as its exact bit pattern (a subnormal below -1022).
@@ -4260,6 +4443,14 @@ fn _linalg_svd_reorth(y, rows, cols, r, st): i64 {
     return 0;
 }
 
+# Bytes of _linalg_svd_impl's working memory for a p×q problem, p >= q (A's shape, or A^T's for
+# a wide A): 8(pq + 2q² + 8q), and with want_uv 8(pq + q²) more (1.2.12's layout, below).
+fn _linalg_svd_core_bytes(p, q, want_uv): i64 {
+    var nw = p * q + 2 * q * q + 8 * q;
+    if (want_uv == 1) { nw = nw + p * q + q * q; }
+    return nw * 8;
+}
+
 # The implementation. `want_uv` = 0 computes ONLY the singular values: no reflector is applied
 # to anything but R, Z is not accumulated and U is not built — exactly what ganita_mat_rank and
 # ganita_mat_condition need. The arithmetic that produces sigma is the same either way, so the
@@ -4273,7 +4464,11 @@ fn _linalg_svd_reorth(y, rows, cols, r, st): i64 {
 # unscaled to A's magnitude can underflow to a reciprocal of +inf, or overflow to a +inf that
 # makes every relative tolerance +inf. Where no unscaled sigma under- or overflows the two forms
 # differ by exactly 2^sh, so everything derived from them is bit-identical to 1.2.12's.
-fn _linalg_svd_impl(m, out_u, out_sigma, out_vt, want_uv, out_sh): i64 {
+#
+# `scratch` (1.5.0): 0 to take the one working allocation below, else a caller's, of at least
+# _linalg_svd_core_bytes(rows, cols, want_uv) bytes and checked by the caller; the arithmetic is
+# the same either way.
+fn _linalg_svd_impl(m, out_u, out_sigma, out_vt, want_uv, out_sh, scratch): i64 {
     if (m == 0 || out_sigma == 0) { return 0 - 2; }
     var rows = ganita_mat_rows(m);
     var cols = ganita_mat_cols(m);
@@ -4335,10 +4530,11 @@ fn _linalg_svd_impl(m, out_u, out_sigma, out_vt, want_uv, out_sh): i64 {
     # m×n), in one allocation, the only one: -1 can come from nowhere else. Once the QRs are done
     # the first pivoting norms' slots hold the Jacobi's column scalings (ce), and the two R
     # diagonals' slots the singular values (sig) and their order (idx).
-    var nw = rows * cols + 2 * cols * cols + 8 * cols;
-    if (want_uv == 1) { nw = nw + rows * cols + cols * cols; }
-    var a = alloc(nw * 8);
-    if (a == 0) { return 0 - 1; }
+    var a = scratch;
+    if (a == 0) {
+        a = alloc(_linalg_svd_core_bytes(rows, cols, want_uv));
+        if (a == 0) { return 0 - 1; }
+    }
     var b = a + rows * cols * 8;
     var x = b + cols * cols * 8;
     var aux = x + cols * cols * 8;
@@ -4635,7 +4831,8 @@ fn _linalg_svd_impl(m, out_u, out_sigma, out_vt, want_uv, out_sh): i64 {
 # bit for bit; x = pseudo_inv(A)·b is then the minimum-norm solution of A·x = b.
 #
 # MEMORY, with p = max(m, n) and q = min(m, n): 48 + 8q + 16pq + 8q² bytes of factors and
-# result plus the SVD's 8(2pq + 3q² + 8q) per call, which the bump heap never gets back.
+# result plus the SVD's 8(2pq + 3q² + 8q) per call, which the bump heap never gets back;
+# ganita_mat_pseudo_inv_into (1.5.0) takes all but the result from a held scratch.
 # At the ends of the double range (1.2.13) an entry of the exact pseudo-inverse
 # above DBL_MAX comes back ±inf, as IEEE arithmetic rounds it, and one below
 # 2^-1074 comes back ±0; no entry is NaN. Through 1.2.12 a kept sigma below 2^-1024
@@ -4648,6 +4845,56 @@ fn ganita_mat_pseudo_inv(m): i64 {
     var cols = ganita_mat_cols(m);
     if (_linalg_eps_ok() == 0) { return 0; }
     if (_linalg_all_finite(m + 16, rows * cols) == 0) { return 0; }
+    var r = _linalg_pinv(m, 0, 0);
+    if (r < 0) { return 0; }
+    return r;
+}
+
+# Bytes of scratch ganita_mat_pseudo_inv_into needs for an m×n A (1.5.0), with p = max(m, n) and
+# q = min(m, n): the SVD's, ganita_mat_svd_scratch_bytes(m, n, 1), then its factors U (p×q, with
+# a 16-byte header), sigma (q words) and V^T (q×q, with a header): 8(2pq + 3q² + 8q) + 32 +
+# 8(pq + q + q²) in all. 0 for a shape no matrix can have (m or n <= 0, m·n past
+# GANITA_MAT_MAX_ELEMS).
+fn ganita_mat_pseudo_inv_scratch_bytes(m, n): i64 {
+    var sb = ganita_mat_svd_scratch_bytes(m, n, 1);
+    if (sb == 0) { return 0; }
+    var q = n;
+    if (m < n) { q = m; }
+    return sb + 32 + 8 * (m * n + q + q * q);
+}
+
+# ganita_mat_pseudo_inv into caller memory, with no allocation (1.5.0, roadmap G-8): out (n×m for
+# an m×n A, any shape) receives ganita_mat_pseudo_inv(m)'s bits. scratch: at least
+# ganita_mat_pseudo_inv_scratch_bytes(m, n) bytes, 8-byte aligned (the caller guarantees that
+# length; its contents are ignored and overwritten), not overlapping m or out. out may be m itself
+# (a square A is read in full before out is written). Returns 0 on success; -2 for a null
+# argument, an out that is not n×m, a scratch that overlaps, a LINALG_EPS outside its valid range,
+# or a NaN or infinite entry, with nothing written; and -3 if the SVD does not converge (no finite
+# input is known to; see ganita_mat_svd), with out untouched — the status form of
+# ganita_mat_pseudo_inv's null, which also stands for an allocation that failed.
+fn ganita_mat_pseudo_inv_into(m, out, scratch): i64 {
+    if (m == 0 || out == 0 || scratch == 0) { return 0 - 2; }
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
+    if (ganita_mat_rows(out) != cols || ganita_mat_cols(out) != rows) { return 0 - 2; }
+    var sb = ganita_mat_pseudo_inv_scratch_bytes(rows, cols);
+    if (_linalg_overlap(scratch, sb, m, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_eps_ok() == 0) { return 0 - 2; }
+    if (_linalg_all_finite(m + 16, rows * cols) == 0) { return 0 - 2; }
+    var r = _linalg_pinv(m, out, scratch);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+# ganita_mat_pseudo_inv's body (1.5.0), for a checked m: scratch 0 to allocate U, sigma, V^T, the
+# SVD's working memory and the result, else a checked one of
+# ganita_mat_pseudo_inv_scratch_bytes(m, n) bytes holding the SVD's memory and then U, sigma and
+# V^T, with the result into out. Returns the pseudo-inverse (out, or the new matrix), or the
+# SVD's negative status, or -1 for an allocation that failed.
+fn _linalg_pinv(m, out, scratch): i64 {
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
     # The SVD's shape: A's for m >= n, A^T's for a wide A (1.3.1).
     var wide = 0;
     var wr = rows;
@@ -4658,15 +4905,30 @@ fn ganita_mat_pseudo_inv(m): i64 {
         wc = rows;
     }
 
-    var u = ganita_mat_new(wr, wc);
-    if (u == 0) { return 0; }
-    var sigma = alloc(wc * 8);
-    if (sigma == 0) { return 0; }
-    var vt = ganita_mat_new(wc, wc);
-    if (vt == 0) { return 0; }
+    var u = 0;
+    var sigma = 0;
+    var vt = 0;
+    if (scratch == 0) {
+        u = ganita_mat_new(wr, wc);
+        if (u == 0) { return 0 - 1; }
+        sigma = alloc(wc * 8);
+        if (sigma == 0) { return 0 - 1; }
+        vt = ganita_mat_new(wc, wc);
+        if (vt == 0) { return 0 - 1; }
+    } else {
+        # every word of U and V^T is written by the SVD
+        u = scratch + _linalg_svd_core_bytes(wr, wc, 1);
+        store64(u, wr);
+        store64(u + 8, wc);
+        sigma = u + 16 + wr * wc * 8;
+        vt = sigma + wc * 8;
+        store64(vt, wc);
+        store64(vt + 8, wc);
+    }
     # sigma in the SVD's working scale, sigma_j·2^sh (1.2.13; see _linalg_svd_impl).
     var sh = 0;
-    if (_linalg_svd_impl(m, u, sigma, vt, 1, &sh) != 0) { return 0; }
+    var sst = _linalg_svd_impl(m, u, sigma, vt, 1, &sh, scratch);
+    if (sst != 0) { return sst; }
 
     # Pseudo-inverse = V * Sigma_inv * U^T.
     #
@@ -4714,8 +4976,11 @@ fn ganita_mat_pseudo_inv(m): i64 {
     # (U · Sigma_inv·V^T)^T, n×m. u is m×n and vt is n×n, so the shapes the
     # kernel requires hold by construction. For a wide A (1.3.1) u and vt are A^T's
     # factors and the product itself, U·Sigma_inv·V^T, is pinv(A), stored as it is.
-    var pinv = _ganita_mat_new_raw(cols, rows);
-    if (pinv == 0) { return 0; }
+    var pinv = out;
+    if (pinv == 0) {
+        pinv = _ganita_mat_new_raw(cols, rows);
+        if (pinv == 0) { return 0 - 1; }
+    }
     _ganita_mat_mul_into(u, vt, pinv, 1 - wide);
 
     # Back to A's scale: times 2^(sh-t), each entry rounded once.
@@ -4747,7 +5012,8 @@ fn ganita_mat_pseudo_inv(m): i64 {
 # refusals take no memory (1.3.1: the sigma array was allocated first).
 #
 # MEMORY, with p = max(m, n) and q = min(m, n): 8q + 8(pq + 2q² + 8q) bytes per call (none for
-# the zero matrix but the 8q), which the bump heap never gets back.
+# the zero matrix but the 8q), which the bump heap never gets back; ganita_mat_rank_into (1.5.0)
+# takes them from a held scratch.
 #
 # ⚠ AN INFINITE TOLERANCE IS -2 AS OF 1.3.1, as it is for eq and is_symmetric
 # (_linalg_tol_ok). 1.2.13 kept rank(A, +inf) = 0 as "count the sigma above +inf",
@@ -4756,6 +5022,27 @@ fn ganita_mat_pseudo_inv(m): i64 {
 # overflowed frobenius, so the call answered "rank 0" for a full-rank matrix with a
 # success-shaped status. No caller can mean +inf; an overflowed scale is far likelier.
 fn ganita_mat_rank(m, tol): i64 {
+    return _linalg_rank(m, tol, 0);
+}
+
+# ganita_mat_rank into caller memory, with no allocation (1.5.0, roadmap G-8): the same rank and
+# status. scratch: at least ganita_mat_svd_scratch_bytes(m, n, 0) bytes, 8-byte aligned (the
+# caller guarantees that length; its contents are ignored and overwritten), not overlapping m.
+# Returns what ganita_mat_rank returns, never -1, and -2 also for a null scratch or one that
+# overlaps m, with nothing written on any -2.
+fn ganita_mat_rank_into(m, tol, scratch): i64 {
+    if (m == 0 || scratch == 0) { return 0 - 2; }
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
+    if (_linalg_overlap(scratch, ganita_mat_svd_scratch_bytes(rows, cols, 0), m, 16 + rows * cols * 8) == 1) {
+        return 0 - 2;
+    }
+    return _linalg_rank(m, tol, scratch);
+}
+
+# ganita_mat_rank's body (1.5.0): scratch 0 to allocate sigma and the SVD's working memory, else a
+# checked one of ganita_mat_svd_scratch_bytes(m, n, 0) bytes, sigma in its last 8q.
+fn _linalg_rank(m, tol, scratch): i64 {
     if (m == 0) { return 0 - 2; }
     if (_linalg_tol_ok(tol) == 0) { return 0 - 2; }
     var rows = ganita_mat_rows(m);
@@ -4763,8 +5050,13 @@ fn ganita_mat_rank(m, tol): i64 {
     if (_linalg_all_finite(m + 16, rows * cols) == 0) { return 0 - 2; }
     var q = cols;
     if (rows < cols) { q = rows; }
-    var sigma = alloc(q * 8);
-    if (sigma == 0) { return 0 - 1; }
+    var sigma = 0;
+    if (scratch == 0) {
+        sigma = alloc(q * 8);
+        if (sigma == 0) { return 0 - 1; }
+    } else {
+        sigma = scratch + ganita_mat_svd_scratch_bytes(rows, cols, 0) - q * 8;
+    }
     # ⚡ Values only (1.2.4). This reads sigma and nothing else, so there is no
     # reason to accumulate V through every rotation and normalise U afterwards —
     # which is what running the full ganita_mat_svd did through 1.2.3.
@@ -4772,7 +5064,7 @@ fn ganita_mat_rank(m, tol): i64 {
     # non-convergence -3, not an allocation failure. Through 1.2.11 any SVD failure
     # came back -1, which is how a singular matrix — the input this function exists
     # to judge — read as "out of memory".
-    var src = _linalg_svd_impl(m, 0, sigma, 0, 0, 0);
+    var src = _linalg_svd_impl(m, 0, sigma, 0, 0, 0, scratch);
     if (src != 0) { return src; }
 
     var rank = 0;
@@ -4795,9 +5087,27 @@ fn ganita_mat_rank(m, tol): i64 {
 # -2 for a null argument or a NaN or infinite entry, and -3 if the Jacobi sweeps do not
 # converge (no finite input is known to; see ganita_mat_svd); nothing is written on a
 # non-zero status. MEMORY, with p = max(m, n) and q = min(m, n): 8(pq + 2q² + 8q) bytes per
-# call (none for the zero matrix), which the bump heap never gets back.
+# call (none for the zero matrix), which the bump heap never gets back;
+# ganita_mat_singular_values_into (1.5.0) takes them from a held scratch.
 fn ganita_mat_singular_values(m, out_sigma): i64 {
-    return _linalg_svd_impl(m, 0, out_sigma, 0, 0, 0);
+    return _linalg_svd_impl(m, 0, out_sigma, 0, 0, 0, 0);
+}
+
+# ganita_mat_singular_values into caller memory, with no allocation (1.5.0, roadmap G-8): the same
+# status and sigma bits. scratch: at least ganita_mat_svd_scratch_bytes(m, n, 0) bytes, 8-byte
+# aligned (the caller guarantees that length; its contents are ignored and overwritten), not
+# overlapping m or out_sigma. Returns what ganita_mat_singular_values returns, never -1, and -2
+# also for a null scratch or one that overlaps, with nothing written on any -2.
+fn ganita_mat_singular_values_into(m, out_sigma, scratch): i64 {
+    if (m == 0 || out_sigma == 0 || scratch == 0) { return 0 - 2; }
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
+    var q = cols;
+    if (rows < cols) { q = rows; }
+    var sb = ganita_mat_svd_scratch_bytes(rows, cols, 0);
+    if (_linalg_overlap(scratch, sb, m, 16 + rows * cols * 8) == 1) { return 0 - 2; }
+    if (_linalg_overlap(scratch, sb, out_sigma, q * 8) == 1) { return 0 - 2; }
+    return _linalg_svd_impl(m, 0, out_sigma, 0, 0, 0, scratch);
 }
 
 # Condition number: sigma_max / sigma_min.
@@ -4818,8 +5128,29 @@ fn ganita_mat_singular_values(m, out_sigma): i64 {
 # exactly 1, was -1.0. The ratio is now taken in the SVD's working scale, where the
 # power of two cancels.
 # MEMORY, with p = max(m, n) and q = min(m, n): 8q + 8(pq + 2q² + 8q) bytes per call, which
-# the bump heap never gets back.
+# the bump heap never gets back; ganita_mat_condition_into (1.5.0) takes them from a held scratch.
 fn ganita_mat_condition(m): i64 {
+    return _linalg_condition(m, 0);
+}
+
+# ganita_mat_condition into caller memory, with no allocation (1.5.0, roadmap G-8): the same value,
+# bit for bit. scratch: at least ganita_mat_svd_scratch_bytes(m, n, 0) bytes, 8-byte aligned (the
+# caller guarantees that length; its contents are ignored and overwritten), not overlapping m.
+# Returns what ganita_mat_condition returns, and NaN (_GANITA_MAT_QNAN) also for a null scratch
+# or one that overlaps m, with nothing written on it.
+fn ganita_mat_condition_into(m, scratch): i64 {
+    if (m == 0 || scratch == 0) { return _GANITA_MAT_QNAN; }
+    var rows = ganita_mat_rows(m);
+    var cols = ganita_mat_cols(m);
+    if (_linalg_overlap(scratch, ganita_mat_svd_scratch_bytes(rows, cols, 0), m, 16 + rows * cols * 8) == 1) {
+        return _GANITA_MAT_QNAN;
+    }
+    return _linalg_condition(m, scratch);
+}
+
+# ganita_mat_condition's body (1.5.0): scratch 0 to allocate, else a checked one of
+# ganita_mat_svd_scratch_bytes(m, n, 0) bytes, sigma in its last 8q.
+fn _linalg_condition(m, scratch): i64 {
     if (m == 0) { return _GANITA_MAT_QNAN; }
     var rows = ganita_mat_rows(m);
     var cols = ganita_mat_cols(m);
@@ -4828,12 +5159,17 @@ fn ganita_mat_condition(m): i64 {
     var q = cols;
     if (rows < cols) { q = rows; }
 
-    var sigma = alloc(q * 8);
-    if (sigma == 0) { return _GANITA_MAT_QNAN; }
+    var sigma = 0;
+    if (scratch == 0) {
+        sigma = alloc(q * 8);
+        if (sigma == 0) { return _GANITA_MAT_QNAN; }
+    } else {
+        sigma = scratch + ganita_mat_svd_scratch_bytes(rows, cols, 0) - q * 8;
+    }
     # ⚡ Values only — see ganita_mat_rank. Every SVD failure (-1, -2, -3) is NaN here.
     # sigma in the working scale (1.2.13): sigma_1 is finite, and sh cancels in the ratio.
     var sh = 0;
-    if (_linalg_svd_impl(m, 0, sigma, 0, 0, &sh) != 0) { return _GANITA_MAT_QNAN; }
+    if (_linalg_svd_impl(m, 0, sigma, 0, 0, &sh, scratch) != 0) { return _GANITA_MAT_QNAN; }
 
     var smax = load64(sigma);
     var smin = load64(sigma + (q - 1) * 8);

@@ -22,7 +22,7 @@ cyrius build docs/examples/01-matrix-basics.cyr /tmp/ex01 && /tmp/ex01
 | 03 | [`03-least-squares.cyr`](03-least-squares.cyr) | over-determined fits, consistent and inconsistent; a rank-deficient design refused (`-2`, 1.3.1) and solved by the pseudo-inverse instead; polynomial fitting at 1,000 / 5,793 / 20,000 samples |
 | 04 | [`04-decompositions.cyr`](04-decompositions.cyr) | QR, symmetric eigendecomposition, SVD, rank, condition number, pseudo-inverse — all checked as *properties* |
 | 05 | [`05-f32-tier.cyr`](05-f32-tier.cyr) | the single-precision bit-pattern contract, one rounding per call, the sign-magnitude trap, half-to-even rounding, lerp's three roundings |
-| 06 | [`06-correctly-rounded-and-allocation-free.cyr`](06-correctly-rounded-and-allocation-free.cyr) | the correctly rounded `_cr` tier in f64 and f32, called untyped and typed; exact `fmod`; `tanh_fast`; `inv_into` with held scratch and in-place `lu_solve`, with the heap measured |
+| 06 | [`06-correctly-rounded-and-allocation-free.cyr`](06-correctly-rounded-and-allocation-free.cyr) | the correctly rounded `_cr` tier in f64 and f32, called untyped and typed; exact `fmod`; `tanh_fast`; `inv_into` with held scratch and in-place `lu_solve`, and (1.5.0) `eigen_sym_into` and `mul_into`, with the heap measured |
 
 ## Three things every example does, that your code should too
 

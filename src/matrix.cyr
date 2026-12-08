@@ -257,6 +257,25 @@ fn ganita_mat_mul(a, b): i64 {
     return c;
 }
 
+# Matrix multiply into caller memory, with no allocation (1.5.0, roadmap G-8): out = A·B, the
+# same sums in the same order as ganita_mat_mul, so the same bits. A is m×k, B is k×n and out an
+# m×n matrix (ganita_mat_new(m, n)) that overlaps neither (the product is written while A and B
+# are read). Returns 0, or -2 for a null argument, rows(B) != cols(A), an out of another shape or
+# one that overlaps A or B, with nothing written. A caller that multiplies every step holds out.
+fn ganita_mat_mul_into(a, b, out): i64 {
+    if (a == 0 || b == 0 || out == 0) { return 0 - 2; }
+    var m = ganita_mat_rows(a);
+    var k = ganita_mat_cols(a);
+    if (ganita_mat_rows(b) != k) { return 0 - 2; }
+    var n = ganita_mat_cols(b);
+    if (ganita_mat_rows(out) != m || ganita_mat_cols(out) != n) { return 0 - 2; }
+    var ob = 16 + m * n * 8;
+    if (out < a + 16 + m * k * 8 && a < out + ob) { return 0 - 2; }
+    if (out < b + 16 + k * n * 8 && b < out + ob) { return 0 - 2; }
+    _ganita_mat_mul_into(a, b, out, 0);
+    return 0;
+}
+
 # The accumulation loop of A·B, written into a caller-allocated C — internal
 # use only. A is m×k and B is k×n, and the CALLER has already checked both
 # (ganita_mat_mul's gates above are the model); nothing is re-validated here.

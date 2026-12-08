@@ -1057,6 +1057,16 @@ fn t_e_fam_qr(n): i64 {
     var s = ganita_mat_qr(a, q, rr);
     t_e_after("qr");
     t_e_mix(s);
+    # 1.5.0: qr_into, from a scratch of exactly its documented size, gives qr's status and bits
+    var q2 = ganita_mat_new(r, r);
+    t_e_canary(q2 + 16, r * r);
+    var r2 = ganita_mat_new(r, c);
+    t_e_canary(r2 + 16, rc);
+    var sq2 = ganita_mat_qr_into(a, q2, r2, alloc(ganita_mat_qr_scratch_bytes(r)));
+    t_e_after("qr_into");
+    t_e_ok(sq2 == s, "qr_into: a different status from qr's");
+    if (s == 0) { t_e_ok(t_e_same(q2 + 16, q + 16, r * r) & t_e_same(r2 + 16, rr + 16, rc), "qr_into: other bits"); }
+    if (s != 0) { t_e_ok(t_e_untouched(q2 + 16, r * r) & t_e_untouched(r2 + 16, rc), "qr_into: wrote on a refusal"); }
     t_e_ok(s == 0 || s == 0 - 1 || s == 0 - 2, "qr: status outside {0, -1, -2}");
     if (fin == 0) {
         t_e_ok(s == 0 - 2, "qr: accepted a non-finite entry");
@@ -1141,6 +1151,14 @@ fn t_e_fam_lsq(n): i64 {
     var s = ganita_mat_least_squares(a, b, x);
     t_e_after("least_squares");
     t_e_mix(s);
+    # 1.5.0: least_squares_into, from a scratch of exactly its documented size, gives the same status and x
+    var x2 = alloc(c * 8);
+    t_e_canary(x2, c);
+    var sl2 = ganita_mat_least_squares_into(a, b, x2, alloc(ganita_mat_least_squares_scratch_bytes(r, c)));
+    t_e_after("least_squares_into");
+    t_e_ok(sl2 == s, "least_squares_into: a different status from least_squares'");
+    if (s == 0) { t_e_ok(t_e_same(x2, x, c), "least_squares_into: other bits"); }
+    if (s != 0) { t_e_ok(t_e_untouched(x2, c), "least_squares_into: wrote on a refusal"); }
     t_e_ok(s == 0 || s == 0 - 1 || s == 0 - 2, "least_squares: status outside {0, -1, -2}");
     if (fin == 0) { t_e_ok(s == 0 - 2, "least_squares: accepted a non-finite entry"); }
     if (fin == 1) { t_e_ok(s == 0 || s == 0 - 2, "least_squares: status outside {0, -2} for finite input"); }
@@ -1303,6 +1321,20 @@ fn t_e_fam_eig(n): i64 {
     var s = ganita_mat_eigen_sym(a, vals, vecs);
     t_e_after("eigen_sym");
     t_e_mix(s);
+    # 1.5.0: eigen_sym_into, from a scratch of exactly its documented size, gives the same count and bits
+    var vals2 = alloc(n * 8);
+    t_e_canary(vals2, n);
+    var vecs2 = ganita_mat_new(n, n);
+    t_e_canary(vecs2 + 16, nn);
+    var se2 = ganita_mat_eigen_sym_into(a, vals2, vecs2, alloc(ganita_mat_eigen_sym_scratch_bytes(n)));
+    t_e_after("eigen_sym_into");
+    t_e_ok(se2 == s, "eigen_sym_into: a different status from eigen_sym's");
+    if (s != 0 - 2) {
+        t_e_ok(t_e_same(vals2, vals, n) & t_e_same(vecs2 + 16, vecs + 16, nn), "eigen_sym_into: other bits");
+    }
+    if (s == 0 - 2) {
+        t_e_ok(t_e_untouched(vals2, n) & t_e_untouched(vecs2 + 16, nn), "eigen_sym_into: wrote on -2");
+    }
     t_e_ok(s >= 0 - 3, "eigen_sym: status below -3");
     if (fin == 0) {
         t_e_ok(s == 0 - 2, "eigen_sym: accepted a non-finite entry");
@@ -1372,6 +1404,56 @@ fn t_e_wide(r, c): i64 {
     var pi = ganita_mat_pseudo_inv(a);
     t_e_after("pseudo_inv, wide");
     if (pi != 0) { t_e_ok(ganita_mat_rows(pi) == c && ganita_mat_cols(pi) == r, "pseudo_inv: wide, not c x r"); }
+    t_e_svd_into(a, r, c, 99, 0, 0, 0, 0, rk, cn, pi);
+    return 0;
+}
+
+# 1.5.0: the SVD family's _into forms, each from a scratch of exactly its documented size, against what the
+# allocating forms gave on the same r x c matrix: s, u, sg and vt from svd (s = 99: svd not run, a wide
+# matrix), rk from rank at tol, cnd from condition and pi from pseudo_inv (null on a refusal).
+fn t_e_svd_into(a, r, c, s, u, sg, vt, tol, rk, cnd, pi): i64 {
+    var rc = r * c;
+    var q = c;
+    if (r < c) { q = r; }
+    if (s != 99) {
+        var u2 = ganita_mat_new(r, c);
+        t_e_canary(u2 + 16, rc);
+        var sg2 = alloc(c * 8);
+        t_e_canary(sg2, c);
+        var vt2 = ganita_mat_new(c, c);
+        t_e_canary(vt2 + 16, c * c);
+        var s2 = ganita_mat_svd_into(a, u2, sg2, vt2, alloc(ganita_mat_svd_scratch_bytes(r, c, 1)));
+        t_e_after("svd_into");
+        t_e_ok(s2 == s, "svd_into: a different status from svd's");
+        if (s == 0) {
+            t_e_ok(t_e_same(u2 + 16, u + 16, rc) & t_e_same(sg2, sg, c), "svd_into: other U or sigma bits");
+            t_e_ok(t_e_same(vt2 + 16, vt + 16, c * c), "svd_into: other V^T bits");
+        }
+        if (s != 0) { t_e_ok(t_e_untouched(u2 + 16, rc) & t_e_untouched(sg2, c), "svd_into: wrote on a refusal"); }
+        var sv = alloc(q * 8);
+        t_e_canary(sv, q);
+        var s3 = ganita_mat_singular_values_into(a, sv, alloc(ganita_mat_svd_scratch_bytes(r, c, 0)));
+        t_e_after("singular_values_into");
+        t_e_ok(s3 == s, "singular_values_into: a different status from svd's");
+        if (s == 0) { t_e_ok(t_e_same(sv, sg, q), "singular_values_into: other bits than svd's sigma"); }
+        if (s != 0) { t_e_ok(t_e_untouched(sv, q), "singular_values_into: wrote on a refusal"); }
+    }
+    var rk2 = ganita_mat_rank_into(a, tol, alloc(ganita_mat_svd_scratch_bytes(r, c, 0)));
+    t_e_after("rank_into");
+    t_e_ok(rk2 == rk, "rank_into: differs from rank");
+    var cn2 = ganita_mat_condition_into(a, alloc(ganita_mat_svd_scratch_bytes(r, c, 0)));
+    t_e_after("condition_into");
+    t_e_ok(cn2 == cnd, "condition_into: other bits than condition's");
+    var po = ganita_mat_new(c, r);
+    t_e_canary(po + 16, rc);
+    var ps = ganita_mat_pseudo_inv_into(a, po, alloc(ganita_mat_pseudo_inv_scratch_bytes(r, c)));
+    t_e_after("pseudo_inv_into");
+    if (pi != 0) {
+        t_e_ok(ps == 0 && t_e_same(po + 16, pi + 16, rc) == 1, "pseudo_inv_into: not 0 with pseudo_inv's bits");
+    }
+    if (pi == 0) {
+        t_e_ok(ps < 0 && t_e_untouched(po + 16, rc) == 1, "pseudo_inv_into: not a refusal with out untouched");
+    }
     return 0;
 }
 
@@ -1426,6 +1508,7 @@ fn t_e_fam_svd(n): i64 {
     var pi = ganita_mat_pseudo_inv(a);
     t_e_after("pseudo_inv");
     if (fin == 0) { t_e_ok(pi == 0, "pseudo_inv: not null for a non-finite entry"); }
+    t_e_svd_into(a, r, c, s, u, sg, vt, tol, rk, cnd, pi);
     if (s != 0) { return 0; }
     t_e_mixw(sg, c);
     t_e_mixw(u + 16, rc);
@@ -1611,6 +1694,12 @@ fn t_e_fam_carry(n): i64 {
     var bm = t_e_mat(c, k);
     var pm = ganita_mat_mul(a, bm);
     t_e_after("mul");
+    # 1.5.0: mul_into gives mul's bits
+    var pm2 = ganita_mat_new(r, k);
+    t_e_canary(pm2 + 16, r * k);
+    var smi = ganita_mat_mul_into(a, bm, pm2);
+    t_e_after("mul_into");
+    if (pm != 0) { t_e_ok(smi == 0 && t_e_same(pm2 + 16, pm + 16, r * k) == 1, "mul_into: not 0 with mul's bits"); }
     if (t_e_ok(pm != 0, "mul: null for conforming shapes") == 1) {
         t_e_ok(ganita_mat_rows(pm) == r && ganita_mat_cols(pm) == k, "mul: not r x k");
         var cm = t_e_cu(4 * (c + 1));

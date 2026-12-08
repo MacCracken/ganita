@@ -2795,7 +2795,7 @@ fn t_sv12_run(a, want): i64 {
     SV12_U = u;
     SV12_VT = vt;
     SV12_VO = 0;
-    if (_linalg_svd_impl(a, 0, s2, 0, 0, 0) == SV12_ST) { SV12_VO = memeq(s, s2, n * 8); }
+    if (_linalg_svd_impl(a, 0, s2, 0, 0, 0, 0) == SV12_ST) { SV12_VO = memeq(s, s2, n * 8); }
     SV12_ES = SV12_NAN;
     SV12_EU = SV12_NAN;
     SV12_EV = SV12_NAN;
@@ -7380,14 +7380,14 @@ assert_eq(t_rv_filled(L1_EV, 3) == 1 && t_rv_filled(L1_EW + 16, 9) == 1, 1, "  .
 var L1_G = t_m2(0x7FD0000000000000, 0x7FC0000000000000, 0x7FC0000000000000, 0x7FD0000000000000);
 var L1_GV = alloc(16);
 var L1_GW = ganita_mat_new(2, 2);
-assert_eq(_linalg_eigen_sym(L1_G, L1_GV, L1_GW, 0), 0 - 3,
+assert_eq(_linalg_eigen_sym(L1_G, L1_GV, L1_GW, 0, 0), 0 - 3,
   "_linalg_eigen_sym(2^1021·[[2, 1], [1, 2]], budget 0): -3");
 assert_eq(load64(L1_GV) == 0x7FD0000000000000 && load64(L1_GV + 8) == 0x7FD0000000000000, 1,
   "  ... out_vals = (2^1022, 2^1022), back in m's scale");
 assert_eq(ganita_mat_get(L1_GW, 0, 0) == F64_ONE && ganita_mat_get(L1_GW, 0, 1) == 0
   && ganita_mat_get(L1_GW, 1, 1) == F64_ONE, 1,
   "  ... out_vecs = I");
-assert_eq(_linalg_eigen_sym(L1_G, L1_GV, L1_GW, 0 - 1) == 1 && load64(L1_GV) == 0x7FD8000000000000
+assert_eq(_linalg_eigen_sym(L1_G, L1_GV, L1_GW, 0 - 1, 0) == 1 && load64(L1_GV) == 0x7FD8000000000000
   && load64(L1_GV + 8) == 0x7FC0000000000000, 1,
   "  ... budget -1, the documented 100·n²: 1 rotation, (3·2^1021, 2^1021)");
 # Phase 2's -3: 2^1021·[[1, e, e], [e, 1, 0], [e, 0, 1]], e = 1e-13, leaves phase 1 at once (e <= LINALG_EPS)
@@ -7397,9 +7397,196 @@ var L1_CE = f64_mul(L1_C, 0x3D3C25C268497682);
 var L1_H = t_m3(L1_C, L1_CE, L1_CE, L1_CE, L1_C, 0, L1_CE, 0, L1_C);
 var L1_HV = alloc(24);
 var L1_HW = ganita_mat_new(3, 3);
-assert_eq(_linalg_eigen_sym(L1_H, L1_HV, L1_HW, 1), 0 - 3, "_linalg_eigen_sym, phase 2 past its budget: -3");
+assert_eq(_linalg_eigen_sym(L1_H, L1_HV, L1_HW, 1, 0), 0 - 3, "_linalg_eigen_sym, phase 2 past its budget: -3");
 assert_eq(((load64(L1_HV) >> 52) & 0x7FF) == 2044 && ((load64(L1_HV + 16) >> 52) & 0x7FF) == 2044, 1,
   "  ... out_vals back near 2^1021, not the working scale's 2^1017");
 assert_eq(ganita_mat_eigen_sym(L1_H, L1_HV, L1_HW) >= 2, 1, "  ... the public budget converges (2 or more rotations)");
+
+test_group("linalg: an allocation-free form for everything that allocates (1.5.0, roadmap G-8)");
+# The scratch sizes, as each doc gives them, and 0 for a shape no call can have.
+assert_eq(ganita_mat_eigen_sym_scratch_bytes(3), 112, "eigen_sym_scratch_bytes(3) = 16 + 72 + 24");
+assert_eq(ganita_mat_eigen_sym_scratch_bytes(0) == 0 && ganita_mat_eigen_sym_scratch_bytes(6000) == 0, 1,
+  "  ... 0 for n = 0, and for 6000 (past the element cap)");
+assert_eq(ganita_mat_svd_scratch_bytes(4, 3, 1), 600, "svd_scratch_bytes(4, 3, 1) = 8(2·12 + 3·9 + 8·3)");
+assert_eq(ganita_mat_svd_scratch_bytes(4, 3, 0), 456, "  ... (4, 3, 0) = 8(12 + 2·9 + 8·3) + 8·3, sigma included");
+assert_eq(ganita_mat_svd_scratch_bytes(3, 4, 0), 456, "  ... (3, 4, 0): a wide A sizes as A^T");
+assert_eq(ganita_mat_svd_scratch_bytes(4, 3, 2) == 0 && ganita_mat_svd_scratch_bytes(0, 3, 1) == 0
+  && ganita_mat_svd_scratch_bytes(6000, 6000, 0) == 0, 1, "  ... 0 for want_uv 2, a 0 dimension, or past the cap");
+assert_eq(ganita_mat_pseudo_inv_scratch_bytes(4, 3), 824, "pseudo_inv_scratch_bytes(4, 3) = 600 + 32 + 8(12 + 3 + 9)");
+assert_eq(ganita_mat_pseudo_inv_scratch_bytes(3, 4), 824, "  ... (3, 4), the same");
+assert_eq(ganita_mat_qr_scratch_bytes(5) == 40 && ganita_mat_qr_scratch_bytes(0) == 0, 1,
+  "qr_scratch_bytes(5) = 40, (0) = 0");
+assert_eq(ganita_mat_least_squares_scratch_bytes(5, 3), 216, "least_squares_scratch_bytes(5, 3) = 16 + 120 + 80");
+assert_eq(ganita_mat_least_squares_scratch_bytes(2, 3) == 0 && ganita_mat_least_squares_scratch_bytes(5, 0) == 0, 1,
+  "  ... 0 for m < n or n = 0");
+# The matrices: a 3x3 symmetric S, a 4x3 A and its 3x4 transpose W.
+var G8_S = t_m3(t_d(4), F64_ONE, t_d(2), F64_ONE, t_d(3), 0, t_d(2), 0, t_d(5));
+var G8_A = ganita_mat_new(4, 3);
+var G8_I = 0;
+while (G8_I < 12) {
+    store64(G8_A + 16 + G8_I * 8, f64_div(t_d((G8_I * 7) % 11 - 5), t_d(3)));
+    G8_I = G8_I + 1;
+}
+var G8_W = ganita_mat_transpose(G8_A);
+var G8_B = t_arr3(F64_ONE, t_d(2), t_d(3));
+var G8_B4 = alloc(32);
+store64(G8_B4, F64_ONE);
+store64(G8_B4 + 8, t_d(2));
+store64(G8_B4 + 16, t_d(3));
+store64(G8_B4 + 24, t_d(4));
+# eigen_sym_into
+var G8_EV = alloc(24);
+var G8_EW = ganita_mat_new(3, 3);
+var G8_ES = alloc(ganita_mat_eigen_sym_scratch_bytes(3));
+var G8_EV0 = alloc(24);
+var G8_EW0 = ganita_mat_new(3, 3);
+var G8_EC = ganita_mat_eigen_sym(G8_S, G8_EV0, G8_EW0);
+var G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) { ganita_mat_eigen_sym_into(G8_S, G8_EV, G8_EW, G8_ES); G8_I = G8_I + 1; }
+assert_eq(alloc_used() - G8_U0, 0, "100 eigen_sym_into calls on a 3x3 take 0 bytes (eigen_sym: 112 each)");
+assert_eq(ganita_mat_eigen_sym_into(G8_S, G8_EV, G8_EW, G8_ES) == G8_EC && t_words_eq(G8_EV, G8_EV0, 3) == 1
+  && t_words_eq(G8_EW + 16, G8_EW0 + 16, 9) == 1, 1, "  ... eigen_sym's count, values and vectors, bit for bit");
+var G8_SC = ganita_mat_copy(G8_S);
+assert_eq(ganita_mat_eigen_sym_into(G8_SC, G8_EV, G8_SC, G8_ES) == G8_EC && t_words_eq(G8_SC + 16, G8_EW0 + 16, 9) == 1,
+  1, "  ... out_vecs == m: the same bits");
+t_rv_fill(G8_EV, 3);
+assert_eq(ganita_mat_eigen_sym_into(G8_S, G8_EV, G8_EW, 0), 0 - 2, "  ... a null scratch: -2");
+assert_eq(ganita_mat_eigen_sym_into(G8_S, G8_EV, G8_EW, G8_S + 8), 0 - 2, "  ... a scratch over m: -2");
+assert_eq(t_rv_filled(G8_EV, 3), 1, "  ... nothing written");
+# svd_into and singular_values_into
+var G8_U = ganita_mat_new(4, 3);
+var G8_SG = alloc(24);
+var G8_VT = ganita_mat_new(3, 3);
+var G8_U1 = ganita_mat_new(4, 3);
+var G8_SG1 = alloc(24);
+var G8_VT1 = ganita_mat_new(3, 3);
+var G8_SS = alloc(ganita_mat_svd_scratch_bytes(4, 3, 1));
+assert_eq(ganita_mat_svd(G8_A, G8_U, G8_SG, G8_VT), 0, "svd(4x3 A): 0");
+G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) { ganita_mat_svd_into(G8_A, G8_U1, G8_SG1, G8_VT1, G8_SS); G8_I = G8_I + 1; }
+assert_eq(alloc_used() - G8_U0, 0, "100 svd_into calls on a 4x3 take 0 bytes (svd: 600 each)");
+assert_eq(t_words_eq(G8_U1 + 16, G8_U + 16, 12) & t_words_eq(G8_SG1, G8_SG, 3) & t_words_eq(G8_VT1 + 16, G8_VT + 16, 9),
+  1, "  ... U, sigma and V^T, bit for bit");
+t_rv_fill(G8_SG1, 3);
+assert_eq(ganita_mat_svd_into(G8_A, G8_U1, G8_SG1, G8_VT1, G8_U1 + 32), 0 - 2, "  ... a scratch over out_u: -2");
+assert_eq(ganita_mat_svd_into(G8_W, G8_U1, G8_SG1, G8_VT1, G8_SS), 0 - 2, "  ... a wide A: -2, as svd");
+assert_eq(t_rv_filled(G8_SG1, 3), 1, "  ... nothing written");
+var G8_VS = alloc(ganita_mat_svd_scratch_bytes(4, 3, 0));
+assert_eq(ganita_mat_singular_values_into(G8_A, G8_SG1, G8_VS) == 0 && t_words_eq(G8_SG1, G8_SG, 3) == 1, 1,
+  "singular_values_into: 0 and svd's sigma");
+assert_eq(ganita_mat_singular_values_into(G8_W, G8_SG1, G8_VS) == 0 && t_words_eq(G8_SG1, G8_SG, 3) == 1, 1,
+  "  ... of the wide A^T: the same sigma");
+assert_eq(ganita_mat_singular_values_into(G8_A, G8_SG1, 0), 0 - 2, "  ... a null scratch: -2");
+# rank_into and condition_into
+assert_eq(ganita_mat_rank_into(G8_A, 0x3D719799812DEA11, G8_VS), ganita_mat_rank(G8_A, 0x3D719799812DEA11),
+  "rank_into: rank's");
+assert_eq(ganita_mat_rank_into(G8_A, 0, G8_A), 0 - 2, "  ... a scratch over m: -2");
+assert_eq(ganita_mat_condition_into(G8_W, G8_VS), ganita_mat_condition(G8_W), "condition_into: condition's bits");
+assert_eq(ganita_mat_condition_into(G8_A, 0), 0x7FF8000000000000, "  ... a null scratch: the failure NaN");
+G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) {
+    ganita_mat_rank_into(G8_A, 0, G8_VS);
+    ganita_mat_condition_into(G8_A, G8_VS);
+    ganita_mat_singular_values_into(G8_A, G8_SG1, G8_VS);
+    G8_I = G8_I + 1;
+}
+assert_eq(alloc_used() - G8_U0, 0, "  ... 100 rank_into, condition_into and singular_values_into calls take 0 bytes");
+# pseudo_inv_into
+var G8_PS = alloc(ganita_mat_pseudo_inv_scratch_bytes(4, 3));
+var G8_PO = ganita_mat_new(3, 4);
+var G8_PI = ganita_mat_pseudo_inv(G8_A);
+G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) { ganita_mat_pseudo_inv_into(G8_A, G8_PO, G8_PS); G8_I = G8_I + 1; }
+assert_eq(alloc_used() - G8_U0, 0, "100 pseudo_inv_into calls on a 4x3 take 0 bytes");
+assert_eq(ganita_mat_pseudo_inv_into(G8_A, G8_PO, G8_PS) == 0 && t_words_eq(G8_PO + 16, G8_PI + 16, 12) == 1, 1,
+  "  ... 0 and pseudo_inv's bits");
+var G8_PW = ganita_mat_new(4, 3);
+assert_eq(ganita_mat_pseudo_inv_into(G8_W, G8_PW, G8_PS) == 0
+  && t_words_eq(G8_PW + 16, ganita_mat_pseudo_inv(G8_W) + 16, 12) == 1, 1, "  ... a wide A: pseudo_inv's bits");
+var G8_SQ = ganita_mat_copy(G8_S);
+assert_eq(ganita_mat_pseudo_inv_into(G8_SQ, G8_SQ, G8_PS) == 0
+  && t_words_eq(G8_SQ + 16, ganita_mat_pseudo_inv(G8_S) + 16, 9) == 1, 1, "  ... out == m (square): the same bits");
+assert_eq(ganita_mat_pseudo_inv_into(G8_A, ganita_mat_new(4, 3), G8_PS), 0 - 2, "  ... an out not 3x4: -2");
+assert_eq(ganita_mat_pseudo_inv_into(G8_A, G8_PO, G8_PO), 0 - 2, "  ... a scratch over out: -2");
+assert_eq(ganita_mat_pseudo_inv_into(t_m2(F64_ONE, 0x7FF8000000000000, 0, F64_ONE), ganita_mat_new(2, 2), G8_PS),
+  0 - 2, "  ... a NaN entry: -2");
+# qr_into
+var G8_Q = ganita_mat_new(4, 4);
+var G8_R = ganita_mat_new(4, 3);
+var G8_Q1 = ganita_mat_new(4, 4);
+var G8_R1 = ganita_mat_new(4, 3);
+var G8_QS = alloc(ganita_mat_qr_scratch_bytes(4));
+assert_eq(ganita_mat_qr(G8_A, G8_Q, G8_R), 0, "qr(4x3 A): 0");
+G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) { ganita_mat_qr_into(G8_A, G8_Q1, G8_R1, G8_QS); G8_I = G8_I + 1; }
+assert_eq(alloc_used() - G8_U0, 0, "100 qr_into calls on a 4x3 take 0 bytes (qr: 32 each)");
+assert_eq(t_words_eq(G8_Q1 + 16, G8_Q + 16, 16) & t_words_eq(G8_R1 + 16, G8_R + 16, 12), 1,
+  "  ... Q and R, bit for bit");
+t_rv_fill(G8_R1 + 16, 12);
+assert_eq(ganita_mat_qr_into(G8_A, G8_Q1, G8_R1, G8_R1 + 40), 0 - 2, "  ... a scratch over out_r: -2");
+assert_eq(t_rv_filled(G8_R1 + 16, 12), 1, "  ... nothing written");
+# least_squares_into
+var G8_X = alloc(24);
+var G8_X1 = alloc(24);
+var G8_LS = alloc(ganita_mat_least_squares_scratch_bytes(4, 3));
+assert_eq(ganita_mat_least_squares(G8_A, G8_B4, G8_X), 0, "least_squares(4x3 A, b): 0");
+G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) { ganita_mat_least_squares_into(G8_A, G8_B4, G8_X1, G8_LS); G8_I = G8_I + 1; }
+assert_eq(alloc_used() - G8_U0, 0, "100 least_squares_into calls on a 4x3 take 0 bytes (least_squares: 176 each)");
+assert_eq(t_words_eq(G8_X1, G8_X, 3), 1, "  ... x, bit for bit");
+var G8_BB = alloc(32);
+G8_I = 0;
+while (G8_I < 4) { store64(G8_BB + G8_I * 8, load64(G8_B4 + G8_I * 8)); G8_I = G8_I + 1; }
+assert_eq(ganita_mat_least_squares_into(G8_A, G8_BB, G8_BB, G8_LS) == 0 && t_words_eq(G8_BB, G8_X, 3) == 1, 1,
+  "  ... out_x == b: the same x");
+t_rv_fill(G8_X1, 3);
+var G8_DEP = ganita_mat_new(4, 2);
+G8_I = 0;
+while (G8_I < 4) {
+    ganita_mat_set(G8_DEP, G8_I, 0, F64_ONE);
+    ganita_mat_set(G8_DEP, G8_I, 1, F64_ONE);
+    G8_I = G8_I + 1;
+}
+assert_eq(ganita_mat_least_squares_into(G8_DEP, G8_B4, G8_X1, G8_LS), 0 - 2, "  ... a rank-deficient design: -2");
+assert_eq(ganita_mat_least_squares_into(G8_A, G8_B4, G8_X1, G8_B4), 0 - 2, "  ... a scratch over b: -2");
+assert_eq(t_rv_filled(G8_X1, 3), 1, "  ... out_x untouched");
+# mul_into
+var G8_M = ganita_mat_mul(G8_A, G8_W);
+var G8_MO = ganita_mat_new(4, 4);
+G8_U0 = alloc_used();
+G8_I = 0;
+while (G8_I < 100) { ganita_mat_mul_into(G8_A, G8_W, G8_MO); G8_I = G8_I + 1; }
+assert_eq(alloc_used() - G8_U0, 0, "100 mul_into calls, 4x3 by 3x4, take 0 bytes (mul: 144 each)");
+assert_eq(ganita_mat_mul_into(G8_A, G8_W, G8_MO) == 0 && t_words_eq(G8_MO + 16, G8_M + 16, 16) == 1, 1,
+  "  ... 0 and mul's bits");
+var G8_SS3 = ganita_mat_copy(G8_S);
+assert_eq(ganita_mat_mul_into(G8_SS3, G8_S, G8_SS3), 0 - 2, "  ... out == A: -2 (A is read while out is written)");
+assert_eq(t_words_eq(G8_SS3 + 16, G8_S + 16, 9), 1, "  ... and A untouched");
+assert_eq(ganita_mat_mul_into(G8_A, G8_A, G8_MO), 0 - 2, "  ... rows(B) != cols(A): -2");
+assert_eq(ganita_mat_mul_into(G8_A, G8_W, ganita_mat_new(3, 3)), 0 - 2, "  ... an out of another shape: -2");
+assert_eq(ganita_mat_mul_into(G8_A, 0, G8_MO), 0 - 2, "  ... a null B: -2");
+
+# The private cores behind both forms, called by name: scratch 0 allocates as the allocating form does.
+assert_eq(_linalg_svd_core_bytes(4, 3, 1) == 600 && _linalg_svd_core_bytes(4, 3, 0) == 432, 1,
+  "_linalg_svd_core_bytes(4, 3, 1) = 600, (4, 3, 0) = 432 (sigma's 24 not included)");
+assert_eq(_linalg_svd_checks(G8_A, G8_U1, G8_SG1, G8_VT1) == 0
+  && _linalg_svd_checks(G8_W, G8_U1, G8_SG1, G8_VT1) == 0 - 2, 1,
+  "_linalg_svd_checks: 0 for the 4x3 A and its out-params, -2 for the wide W");
+assert_eq(_linalg_rank(G8_A, 0, 0), ganita_mat_rank(G8_A, 0), "_linalg_rank(A, 0, 0): rank's");
+assert_eq(_linalg_condition(G8_A, 0), ganita_mat_condition(G8_A), "_linalg_condition(A, 0): condition's bits");
+var G8_PP = _linalg_pinv(G8_A, 0, 0);
+assert_eq(G8_PP > 0 && t_words_eq(G8_PP + 16, G8_PI + 16, 12) == 1, 1,
+  "_linalg_pinv(A, 0, 0): a new 3x4, pseudo_inv's bits");
+assert_eq(_linalg_pinv(G8_A, G8_PO, G8_PS), G8_PO, "  ... into out with a scratch: out");
+assert_eq(_linalg_qr(G8_A, G8_Q1, G8_R1, 0) == 0 && t_words_eq(G8_R1 + 16, G8_R + 16, 12) == 1, 1,
+  "_linalg_qr(A, Q, R, 0): 0 and qr's R");
+assert_eq(_linalg_least_squares(G8_A, G8_B4, G8_X1, 0) == 0 && t_words_eq(G8_X1, G8_X, 3) == 1, 1,
+  "_linalg_least_squares(A, b, x, 0): 0 and least_squares' x");
 
 var r = assert_summary();
