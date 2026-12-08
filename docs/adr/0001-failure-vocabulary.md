@@ -1,6 +1,6 @@
 # ADR 0001 — One failure vocabulary across the matrix and linalg surface
 
-**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1 and 1.4.0, see the end)
+**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0 and 1.4.1, see the end)
 **Date**: 2026-09-07
 **Version**: 1.2.3
 
@@ -197,3 +197,16 @@ first such column, after the earlier ones were written: `inv_into`'s `out` (in p
 partly written, and `inv` has allocated its result. The moved factor's refusal (1.3.1) still
 checks every column first and writes nothing. Through 1.3.2 the unmoved inverse returned `1` with
 ±inf or NaN entries.
+
+## Amendment — 1.4.1 (2026-12-07)
+
+The vocabulary stands; two range codes now mean less.
+
+**`gaussian_elim`'s `0` and `least_squares`' `-2` for range** mean a component past about 2^3072:
+their back substitutions run through lu_solve's watched pass (roadmap G-18), with its 32 levels of
+2^64. Through 1.4.0 they had one move (gaussian_elim) or three (least_squares), and refused a
+component past about 2^1088, and a product or partial sum of a strongly graded U or R with x
+representable; those systems now solve, a component above DBL_MAX as ±inf. gaussian_elim's other
+range `0`s stand: an elimination that overflows even in the working scale, and b's column
+overflowing again after its move. As before, `least_squares` writes nothing to `out_x` on `-2`,
+and `gaussian_elim`'s b column is unspecified on a range `0`.

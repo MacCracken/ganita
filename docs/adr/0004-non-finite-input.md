@@ -1,6 +1,6 @@
 # ADR 0004 — NaN and infinite input: refuse where a function judges the matrix, propagate where it carries values
 
-**Status**: Accepted (amended at 1.3.0, 1.3.1 and 1.4.0; each change names its release where it is made)
+**Status**: Accepted (amended at 1.3.0, 1.3.1, 1.4.0 and 1.4.1; each change names its release where it is made)
 **Date**: 2026-10-03
 **Version**: 1.2.12
 
@@ -150,6 +150,13 @@ them, as IEEE arithmetic does.**
       absolute error a large coefficient can amplify; roadmap G-18), and an inverse entry below
       2^-1022 carries subnormal rounding (G-10's output lift). Both are precision at the
       subnormal end, not non-finite output.
+  - *Narrowed further at 1.4.1* (G-18, G-10's lift). Each row of a watched substitution is solved
+    at its own scale, the lowest that holds it finite and loses nothing a lower one keeps, so a
+    move no longer rounds away what a later row needs; gaussian_elim and least_squares share that
+    pass and its 32 levels, so they no longer refuse a component between about 2^1088 and 2^3072
+    (it is ±∞ above DBL_MAX, as from lu_solve); and an unmoved inverse's column with an entry
+    below 2^-1022 is solved 2^64 up. What still rounds in the subnormals is listed in
+    `state.md`'s Known gap 19: none of it is non-finite output.
 
 ## Alternatives considered
 

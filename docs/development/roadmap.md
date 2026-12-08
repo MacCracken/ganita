@@ -35,9 +35,9 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
       and names the call.
 - [x] **Test coverage adequate for the surface area** (1.3.2) — `cyrius coverage` reports 100 %
       (192/192), and counted on word boundaries with every private helper included the repo is at
-      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0; CI's floor is 100). The last nine helpers reached only through
-      their callers (the pow core's five pieces, three older linalg helpers and
-      `_ganita_mat_new_raw`) have direct rows from 1.3.2. The vendored crmath kernels are reported,
+      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0, 286/286 at 1.4.1; CI's floor is 100). The
+      last nine helpers reached only through their callers (the pow core's five pieces, three
+      older linalg helpers and `_ganita_mat_new_raw`) have direct rows from 1.3.2. The vendored crmath kernels are reported,
       not counted: the tests reach them through the 34 public `_cr` names, and their evidence is
       the MPFR rows and the sha256 record.
 - [ ] **`_compat.cyr` removed** — 55 aliases still ship (53 legacy names plus `f64_cbrt` and
@@ -117,38 +117,38 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   - **G-12 — qr skips only an exactly zero tail** ✅, as dlarfg, and stores the zeros its
     reflectors make: Q·R matches A to rounding and R is exactly upper triangular. least_squares
     keeps its LINALG_EPS skip, its −2 rank verdict.
+- **1.4.1 — The linear-algebra range work, finished (2026-12-07).** Toolchain 6.7.18, unchanged.
+  The rest of the 1.4.x line:
+  - **G-18 — a level per row** ✅: from a row that overflows, every watched substitution solves
+    each row at the lowest scale that holds it finite and loses nothing a lower one keeps, so what
+    a move took into the subnormals is kept (U = [[1, 2^1023, 0], [0, 1, 0], [0, 0, 2^-30]] with
+    b = (1, 2^-1011, 2^1000) gives (−4095, 2^-1011, +∞), not (1, 0, +∞)). gaussian_elim and
+    least_squares substitute through the same pass, with its 32 levels: they refuse only a
+    component past about 2^3072, and the strongly graded systems they refused now solve exactly.
+  - **G-10's lift** ✅: an unmoved inverse's column with an entry below 2^-1022 from a nonzero
+    sum is solved again 2^64 up and stored times 2^-64; a single quotient keeps its correctly
+    rounded bits. A column that needs neither the lift nor the watch costs one integer add.
+  - **G-16 — eigen_sym's −1 and −3 pinned** ✅: the smaller allocation is taken first, so
+    `ALLOC_MAX` reaches the second-allocation −1, and a private rotation budget reaches both −3
+    exits near DBL_MAX.
 
 ## 1.4.x — Linear algebra: the range work finished
 
-_Gate: nothing external._ The 1.3.1 range work left a known exception or a documented loss in
-each item below; this line removes them. Exit criteria: no linalg function returns a NaN, or a
-non-finite entry whose exact value is finite, with a success status (ADR 0004's last exception
-gone); qr's result near DBL_MAX matches A to rounding; the Known gaps 9, 10, 18 and 19 of
-[`state.md`](state.md) closed or narrowed to what IEEE arithmetic forces. 1.4.0 shipped G-9, G-10's
-overflow half, G-11 and G-12 (*Shipped* above), which meets the first two; what is left is the
-rounding into the subnormals (G-18, G-10's lift) and G-16, for 1.4.1.
-
-- **G-10's other half — an output lift for the inverse.** An inverse entry that falls below
-  2^-1022 (in the inverse of a matrix near DBL_MAX, say) is solved in m's own scale and carries
-  subnormal arithmetic's absolute rounding, as LAPACK's dgetri does; solving 2^64 up and scaling
-  back would round it once. The overflow half shipped in 1.4.0.
-- **G-18 — per-row scales for the watched back substitutions.** After a move, gaussian_elim and
-  least_squares (and from 1.4.0 the watched passes of lu_solve, cholesky_solve and the unmoved
-  inverse) solve the remaining rows 2^64 down, rounding once what that takes into the
-  subnormals: a later row's b entry, an earlier component's product, and during gaussian_elim's
-  elimination b's column. A component solved after the move then carries an absolute error a
-  large coefficient can amplify (under LINALG_EPS = 0, U = [[1, 2^1023, 0], [0, 1, 0],
-  [0, 0, 2^-30]] with b = (1, 2^-1011, 2^1000) gives (1, 0, +∞) for (−4095, 2^-1011, 2^1030)).
-  A scale per row would remove it; least_squares has spare scratch for the exponents, gaussian_elim
-  none. The refusal with a representable solution (a strongly graded U) is the same limit seen from
-  the other side: more moves while every x' stays normal would solve more of those.
-- **G-16 — two eigen_sym paths the suite cannot reach** (deferred from 1.3.1's linalg review). On −1
-  nothing is written, because the per-row maxima are allocated before out_vecs is first written
-  (F081); but ALLOC_MAX caps one allocation, and that array (8n bytes) is always smaller than the
-  working copy (16 + 8n²), so only exhausting the heap between the two reaches the path. And the −3
-  exit scales out_vals back from the working scale near DBL_MAX, on an exit no test input reaches.
-  Both were checked by reading the code; a test hook (an allocation budget, or a forced −3) would
-  pin them.
+_Gate: nothing external._ **Done at 1.4.1** (*Shipped* above). The 1.3.1 range work left a known
+exception or a documented loss in each of G-9, G-10, G-11, G-12, G-16 and G-18; 1.4.0 and 1.4.1
+removed them, and the exit criteria hold: no linalg function returns a NaN, or a non-finite entry
+whose exact value is finite, with a success status, from an intermediate that overflows (ADR 0004);
+qr's result near DBL_MAX matches A to rounding; and Known gaps 9, 10, 18 and 19 of
+[`state.md`](state.md) are closed or narrowed to what IEEE arithmetic forces. What is left is
+documented, not scheduled:
+- **Precision at the subnormal end.** The lu family, cholesky and gaussian_elim eliminate a
+  matrix of subnormal entries in subnormal arithmetic, as LAPACK's dgetrf does (Known gap 9);
+  gaussian_elim's move of b's column rounds an entry below 2^-958 once; a watched inverse column's
+  subnormal entry is within one subnormal ulp of correctly rounded. A lift of the whole factor, as
+  qr and least_squares have, would be the next step, and an item of its own.
+- **The moved inverse still refuses what lu factors** (1.3.1): after the move into the working
+  scale, a column that overflows even in A's own scale refuses the inverse, where the unmoved path
+  returns ±∞ entries. Routing it through the watched passes would make the two agree.
 
 ## 1.5.x — An allocation-free form for everything that allocates
 

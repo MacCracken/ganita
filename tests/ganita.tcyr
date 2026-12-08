@@ -5650,21 +5650,27 @@ assert_eq(ganita_mat_get(FX_G6, 0, 2) == F64_ONE && ganita_mat_get(FX_G6, 1, 2) 
 assert_eq(ganita_mat_least_squares(t_m2(F64_ONE, 0, 0, 0x3E10000000000000), t_arr2(F64_ONE, 0x7E70000000000000), FX_LX),
   0, "least_squares, the same: 0");
 assert_eq(load64(FX_LX) == F64_ONE && load64(FX_LX + 8) == 0x7FF0000000000000, 1, "  ... x = (1, +inf)");
-# Past 2^64 beyond the range the solve is refused: x = (1, 2^1605).
+# Further past DBL_MAX, x = (1, 2^1605): 1.4.1's watched pass has 32 levels of 2^64 (roadmap G-18),
+# so the component is +inf, correctly signed. 1.3.1 – 1.4.0 refused it, with one move of room (-2
+# and 0); 1.3.0 gave (NaN, +inf).
 var FX_UX = t_arr2(0x5A5A5A5A5A5A5A5A, 0x5A5A5A5A5A5A5A5A);
 assert_eq(ganita_mat_least_squares(t_m2(F64_ONE, 0, 0, 0x1A70000000000000), t_arr2(F64_ONE, 0x7EC0000000000000), FX_UX),
-  0 - 2, "least_squares(diag(1, 2^-600), (1, 2^1005)): -2 (1.3.0: 0 with (NaN, +inf))");
-assert_eq(load64(FX_UX) == 0x5A5A5A5A5A5A5A5A && load64(FX_UX + 8) == 0x5A5A5A5A5A5A5A5A, 1, "  ... out_x untouched");
+  0, "least_squares(diag(1, 2^-600), (1, 2^1005)): 0 (1.3.1 – 1.4.0: -2)");
+assert_eq(load64(FX_UX) == F64_ONE && load64(FX_UX + 8) == 0x7FF0000000000000, 1, "  ... x = (1, +inf)");
 # gaussian_elim's pivot test is relative to max|A|, so its systems are 2^-k·I: x = (1, 2^1605).
 var FX_G6B = t_a2_aug2(0x1A70000000000000, 0, 0, 0x1A70000000000000, 0x1A70000000000000, 0x7EC0000000000000);
-assert_eq(ganita_mat_gaussian_elim(FX_G6B), 0,
-  "gaussian_elim(2^-600·I | (2^-600, 2^1005)): 0 (1.3.0: 1, (NaN, +inf))");
+assert_eq(ganita_mat_gaussian_elim(FX_G6B), 1, "gaussian_elim(2^-600·I | (2^-600, 2^1005)): 1 (1.3.1 – 1.4.0: 0)");
+assert_eq(ganita_mat_get(FX_G6B, 0, 2) == F64_ONE && ganita_mat_get(FX_G6B, 1, 2) == 0x7FF0000000000000, 1,
+  "  ... x = (1, +inf)");
 assert_eq(ganita_mat_get(FX_G6B, 1, 1), 0x1A70000000000000, "  ... A's part as it was");
-# The boundary: x = (1, 2^1100) needs two moves of 2^-64; one is the room there is.
-assert_eq(ganita_mat_gaussian_elim(t_a2_aug2(0x39B0000000000000, 0, 0, 0x39B0000000000000, 0x39B0000000000000,
-      0x7E70000000000000)), 0, "gaussian_elim(2^-100·I | (2^-100, 2^1000)): 0, x_1 = 2^1100 past 2^1088");
+# The old boundary: x = (1, 2^1100) needed two moves of 2^-64, where 1.3.1 – 1.4.0 had one.
+var FX_G7 = t_a2_aug2(0x39B0000000000000, 0, 0, 0x39B0000000000000, 0x39B0000000000000, 0x7E70000000000000);
+assert_eq(ganita_mat_gaussian_elim(FX_G7) == 1 && ganita_mat_get(FX_G7, 0, 2) == F64_ONE
+  && ganita_mat_get(FX_G7, 1, 2) == 0x7FF0000000000000, 1,
+  "gaussian_elim(2^-100·I | (2^-100, 2^1000)): 1, x = (1, +inf) for (1, 2^1100) (1.3.1 – 1.4.0: 0)");
 assert_eq(ganita_mat_least_squares(t_m2(0x39B0000000000000, 0, 0, 0x39B0000000000000), t_arr2(0x39B0000000000000,
-      0x7E70000000000000), FX_UX), 0 - 2, "  ... and least_squares -2");
+      0x7E70000000000000), FX_UX) == 0 && load64(FX_UX) == F64_ONE && load64(FX_UX + 8) == 0x7FF0000000000000, 1,
+  "  ... and least_squares 0, the same x (1.3.1 – 1.4.0: -2)");
 var FX_G64 = t_a2_aug2(0x3BF0000000000000, 0, 0, 0x3BF0000000000000, 0x3BF0000000000000, 0x7E70000000000000);
 assert_eq(ganita_mat_gaussian_elim(FX_G64), 1, "gaussian_elim(2^-64·I | (2^-64, 2^1000)): 1, x_1 = 2^1064 within it");
 assert_eq(ganita_mat_get(FX_G64, 0, 2) == F64_ONE && ganita_mat_get(FX_G64, 1, 2) == 0x7FF0000000000000, 1,
@@ -6753,29 +6759,34 @@ assert_eq(ganita_mat_get(RV_G5A, 0, 3) == 0xC01FFFFFF8000000 && ganita_mat_get(R
 var RV_G5X = alloc(24);
 assert_eq(ganita_mat_least_squares(RV_G5, t_arr3(0x7E60000000000000, 0x7E68000000000000, 0x415199999999999A),
     RV_G5X) == 0 && load64(RV_G5X + 16) == 0x017199999999999A, 1, "  ... least_squares 0, x_2 the same, exactly");
-# Documented loss (gaussian_elim's and least_squares' RANGE): a move takes the b entry of each
-# row still to solve down by 2^-64, so a component that such an entry alone decides loses bits.
-# diag(1, 2^-30) | (2^-1011, 2^1000): exact (2^-1011, 2^1030) comes back (0, +inf); 1.3.0 gave
-# (NaN, +inf). And a move of b's column during the elimination rounds its entries the same way:
+# Through 1.4.0 a move took the b entry of each row still to solve down by 2^-64, so a component
+# that such an entry alone decides lost bits: diag(1, 2^-30) | (2^-1011, 2^1000), exact (2^-1011,
+# 2^1030), came back (0, +inf) (1.3.0: (NaN, +inf)). From 1.4.1 each row has its own level (G-18):
+# (2^-1011, +inf). A move of b's column during the elimination still rounds its entries (documented):
 # [[1, 0, 0], [-1, 1, 0], [0, 0, 1]] | (2^1023, 2^1023, 1e-300), exact (2^1023, 2^1024, 1e-300),
 # comes back (2^1023, +inf, 0x01A56E0000000000), 1e-300 rounded through 2^-1060 (1.3.0: all NaN).
 var RV_F = t_a2_aug2(F64_ONE, 0, 0, 0x3E10000000000000, 0x00C0000000000000, 0x7E70000000000000);
 assert_eq(ganita_mat_gaussian_elim(RV_F), 1, "gaussian_elim(diag(1, 2^-30) | (2^-1011, 2^1000)): 1");
-assert_eq(ganita_mat_get(RV_F, 0, 2) == 0 && ganita_mat_get(RV_F, 1, 2) == 0x7FF0000000000000, 1,
-  "  ... x = (0, +inf): the documented loss of a row still to solve (exact 2^-1011; 1.3.0: NaN)");
-# The same loss, carried by a coefficient (documented): U = [[1, 2^1023, 0], [0, 1, 0], [0, 0, 2^-30]]
-# with b = (1, 2^-1011, 2^1000), LINALG_EPS = 0 (its pivots are below 1e-12·2^1023), exact
-# x = (-4095, 2^-1011, 2^1030), gives (1, 0, +inf): x_1 is solved after the move, kept at 2^-64,
-# and 2^1023 times its lost 2^-1011 was x_0's 4096.
+assert_eq(ganita_mat_get(RV_F, 0, 2) == 0x00C0000000000000 && ganita_mat_get(RV_F, 1, 2) == 0x7FF0000000000000, 1,
+  "  ... x = (2^-1011, +inf), exact where finite (1.3.1 – 1.4.0: (0, +inf))");
+var RV_X0 = alloc(16);
+var RV_FB = t_arr2(0x00C0000000000000, 0x7E70000000000000);
+assert_eq(ganita_mat_least_squares(t_m2(F64_ONE, 0, 0, 0x3E10000000000000), RV_FB, RV_X0) == 0
+  && load64(RV_X0) == 0x00C0000000000000 && load64(RV_X0 + 8) == 0x7FF0000000000000, 1,
+  "  ... least_squares 0, the same x (1.3.1 – 1.4.0: (0, +inf))");
+# The same loss, carried by a coefficient: U = [[1, 2^1023, 0], [0, 1, 0], [0, 0, 2^-30]] with
+# b = (1, 2^-1011, 2^1000), LINALG_EPS = 0 (its pivots are below 1e-12·2^1023), exact
+# x = (-4095, 2^-1011, 2^1030), gave (1, 0, +inf) through 1.4.0: x_1 was solved after the move,
+# kept at 2^-64, and 2^1023 times its lost 2^-1011 was x_0's 4096. x_1 now stays at level 0.
 var RV_K3 = t_m3(F64_ONE, RV_B, 0, 0, F64_ONE, 0, 0, 0, 0x3E10000000000000);
 var RV_K3A = t_rv_aug3(RV_K3, F64_ONE, 0x00C0000000000000, 0x7E70000000000000);
 LINALG_EPS = 0;
 var RV_K3S = ganita_mat_gaussian_elim(RV_K3A);
 LINALG_EPS = RV_EPS;
 assert_eq(RV_K3S, 1, "gaussian_elim, a lost 2^-1011 times 2^1023, LINALG_EPS = 0: 1");
-assert_eq(ganita_mat_get(RV_K3A, 0, 3) == F64_ONE && ganita_mat_get(RV_K3A, 1, 3) == 0
+assert_eq(ganita_mat_get(RV_K3A, 0, 3) == 0xC0AFFE0000000000 && ganita_mat_get(RV_K3A, 1, 3) == 0x00C0000000000000
   && ganita_mat_get(RV_K3A, 2, 3) == 0x7FF0000000000000, 1,
-  "  ... x = (1, 0, +inf) for the exact (-4095, 2^-1011, 2^1030): the documented loss (1.3.0: NaN)");
+  "  ... x = (-4095, 2^-1011, +inf), exact where finite (1.3.1 – 1.4.0: (1, 0, +inf); 1.3.0: NaN)");
 # A component solved BEFORE the move keeps its value, and enters a later row's sum as the product
 # u_ij·x_j taken down whole, not as x_j taken down first: 2^-1011 times 2^1023 is 2^12, not 0.
 # [[2^-1074, 2^1023], [0, 1]] | (2^-50, 2^-1011), LINALG_EPS = 0: x_1 = 2^-1011; row 0's sum
@@ -6794,17 +6805,14 @@ assert_eq(ganita_mat_gaussian_elim(RV_E3A), 1, "gaussian_elim, b's column moved 
 assert_eq(ganita_mat_get(RV_E3A, 0, 3) == RV_B && ganita_mat_get(RV_E3A, 1, 3) == 0x7FF0000000000000
   && ganita_mat_get(RV_E3A, 2, 3) == 0x01A56E0000000000, 1,
   "  ... x = (2^1023, +inf, 0x01A56E0000000000): 1e-300 rounded once through the move (documented)");
-assert_eq(_linalg_ls_level(5, 7, 0 - 1, 0, 0 - 1, 0, 0 - 1, 0), 7, "_linalg_ls_level: no move, eb0");
-assert_eq(_linalg_ls_level(3, 960, 4, 0, 2, 0 - 64, 0 - 1, 0), 0, "  ... rows mr1 < j <= mr0: me0");
-assert_eq(_linalg_ls_level(2, 960, 4, 0, 2, 0 - 64, 0 - 1, 0), 0 - 64, "  ... j <= mr1: me1");
-assert_eq(_linalg_ls_level(0, 0, 3, 0 - 64, 3, 0 - 128, 1, 0 - 192), 0 - 192, "  ... j <= mr2: me2");
-# (5) The range refusal tests the arithmetic, not the solution (gaussian_elim's and
-# least_squares' docs, corrected): a strongly graded U overflows a product with x representable.
-# U = [[2^984, 2^1023, 0], [0, 2^984, 2^1023], [0, 0, 2^984]], b = (0, 0, 2^1023): exact
-# x = (2^117, -2^78, 2^39). gaussian_elim refuses it while lu factors it; 2^-100 times it is solved.
+# (5) A strongly graded U overflows a product with x representable. U = [[2^984, 2^1023, 0], [0, 2^984,
+# 2^1023], [0, 0, 2^984]], b = (0, 0, 2^1023): exact x = (2^117, -2^78, 2^39). gaussian_elim refused it
+# through 1.4.0, with one move of room, while lu factors it; 1.4.1's levels solve it exactly (G-18).
 var RV_U3 = t_m3(0x7D70000000000000, RV_B, 0, 0, 0x7D70000000000000, RV_B, 0, 0, 0x7D70000000000000);
-assert_eq(ganita_mat_gaussian_elim(t_rv_aug3(RV_U3, 0, 0, RV_B)), 0,
-  "gaussian_elim(U3 | (0, 0, 2^1023)), x = (2^117, -2^78, 2^39): 0, the documented range refusal");
+var RV_U3A = t_rv_aug3(RV_U3, 0, 0, RV_B);
+assert_eq(ganita_mat_gaussian_elim(RV_U3A) == 1 && ganita_mat_get(RV_U3A, 0, 3) == 0x4740000000000000
+  && ganita_mat_get(RV_U3A, 1, 3) == 0xC4D0000000000000 && ganita_mat_get(RV_U3A, 2, 3) == 0x4260000000000000, 1,
+  "gaussian_elim(U3 | (0, 0, 2^1023)): 1, x = (2^117, -2^78, 2^39) exactly (1.3.1 – 1.4.0: 0)");
 assert_eq(ganita_mat_lu(RV_U3, ganita_mat_new(3, 3), alloc(24)), 1, "  ... which lu factors (sign 1)");
 var RV_U3S = t_m3(0x7730000000000000, 0x79A0000000000000, 0, 0, 0x7730000000000000, 0x79A0000000000000, 0, 0,
   0x7730000000000000);
@@ -6824,14 +6832,19 @@ assert_eq(ganita_mat_least_squares(RV_U4, t_rv_last(4, RV_B), RV_X4), 0, "least_
 assert_eq(load64(RV_X4) == 0xC9B0000000000000 && load64(RV_X4 + 8) == 0x4740000000000000
   && load64(RV_X4 + 16) == 0xC4D0000000000000 && load64(RV_X4 + 24) == 0x4260000000000000, 1,
   "  ... the exact x (its x' = x·2^-64 holds the products)");
-assert_eq(ganita_mat_gaussian_elim(t_rv_augv(RV_U4, t_rv_last(4, RV_B))), 0,
-  "  ... gaussian_elim refuses it (0): the documented range refusal");
+var RV_U4A = t_rv_augv(RV_U4, t_rv_last(4, RV_B));
+assert_eq(ganita_mat_gaussian_elim(RV_U4A) == 1 && ganita_mat_get(RV_U4A, 0, 4) == 0xC9B0000000000000
+  && ganita_mat_get(RV_U4A, 3, 4) == 0x4260000000000000, 1, "  ... gaussian_elim 1, the same x (1.3.1 – 1.4.0: 0)");
 var RV_U5 = t_rv_bidiag(5, 0x7D70000000000000, RV_B);
 var RV_X5 = t_rv_fill(alloc(40), 5);
-assert_eq(ganita_mat_least_squares(RV_U5, t_rv_last(5, RV_B), RV_X5), 0 - 2,
-  "least_squares, the 5x5 bidiagonal, x = (2^195, ..., 2^39): -2, the documented range refusal");
-assert_eq(t_rv_filled(RV_X5, 5), 1, "  ... out_x untouched");
-assert_eq(ganita_mat_gaussian_elim(t_rv_augv(RV_U5, t_rv_last(5, RV_B))), 0, "  ... gaussian_elim 0");
+assert_eq(ganita_mat_least_squares(RV_U5, t_rv_last(5, RV_B), RV_X5), 0,
+  "least_squares, the 5x5 bidiagonal, x = (2^195, ..., 2^39): 0 (1.3.1 – 1.4.0: -2)");
+assert_eq(load64(RV_X5) == 0x4C20000000000000 && load64(RV_X5 + 8) == 0xC9B0000000000000
+  && load64(RV_X5 + 16) == 0x4740000000000000 && load64(RV_X5 + 24) == 0xC4D0000000000000
+  && load64(RV_X5 + 32) == 0x4260000000000000, 1, "  ... the exact x");
+var RV_U5A = t_rv_augv(RV_U5, t_rv_last(5, RV_B));
+assert_eq(ganita_mat_gaussian_elim(RV_U5A) == 1 && ganita_mat_get(RV_U5A, 0, 5) == 0x4C20000000000000
+  && ganita_mat_get(RV_U5A, 4, 5) == 0x4260000000000000, 1, "  ... gaussian_elim 1, the same x (1.3.1 – 1.4.0: 0)");
 # b's column overflowing again after its move: 2^1023·L_66 | 2^1023, x_i = 2^i, y_65 = 2^1088.
 # Refused (0) though lu factors it; 2^1023·L_65 (y up to 2^1087) is solved exactly.
 var RV_L66 = t_rv_lgrow(66);
@@ -7150,36 +7163,38 @@ assert_eq(ganita_mat_least_squares(Q4_B, t_arr3(F64_ONE, 0x4000000000000000, 0x4
 
 test_group("linalg: the watched triangular passes and their callers, directly (1.4.0)");
 # The private helpers behind G-9 and G-10, each called by name on a case worked by hand.
+# 1.4.1: a pass records level CHANGES, position·64 + level (G-18).
 var W5_MV = alloc(64);
-store64(W5_MV, 1);
-store64(W5_MV + 8, 3);
-assert_eq(_linalg_tri_level(W5_MV, 2, 5, 0), 5, "_linalg_tri_level(moves at 1 and 3, base 5) at 0: 5");
-assert_eq(_linalg_tri_level(W5_MV, 2, 5, 2), 6, "  ... at 2: 6");
-assert_eq(_linalg_tri_level(W5_MV, 2, 5, 3), 7, "  ... at 3: 7, a move counts at its own position");
-assert_eq(_linalg_tri_level(0, 0, 0, 9), 0, "  ... no moves, base 0: 0");
+store64(W5_MV, 66);
+store64(W5_MV + 8, 192);
+assert_eq(_linalg_tri_level(W5_MV, 2, 0), 0, "_linalg_tri_level(to 2 at 1, to 0 at 3) at 0: 0, before the first");
+assert_eq(_linalg_tri_level(W5_MV, 2, 2), 2, "  ... at 1 and 2: 2");
+assert_eq(_linalg_tri_level(W5_MV, 2, 3), 0, "  ... at 3: 0, a change counts at its own position");
+assert_eq(_linalg_tri_level(W5_MV, 2, 9), 0, "  ... past the last: the last change's");
+assert_eq(_linalg_tri_level(0, 0, 9), 0, "  ... no changes: 0");
 # A back pass on diag(1, 2^-30) with x = (1, 2^1000): row 1 overflows (2^1030) and moves at position 0,
 # so the pass ends at level 1 with x' = (2^-64, 2^966); unscaled, (1, +inf).
 var W5_U = t_m2(F64_ONE, 0, 0, 0x3E10000000000000);
 var W5_X = alloc(32);
 store64(W5_X, F64_ONE);
 store64(W5_X + 8, 0x7E70000000000000);
-# room for _LINALG_TRI_CAP moves, as the callers' var fmv[256]
-var W5_M = alloc(256);
+# room for _LINALG_TRI_SLOTS changes, as the callers' var fmv[768]
+var W5_M = alloc(768);
 assert_eq(_linalg_tri_pass(W5_X, 8, 2, W5_U + 16, 16, 8, 0, 0, 0, 0, W5_M, 0), 1,
-  "_linalg_tri_pass, back, diag(1, 2^-30), (1, 2^1000): one move");
-assert_eq(load64(W5_M), 0, "  ... at position 0");
+  "_linalg_tri_pass, back, diag(1, 2^-30), (1, 2^1000): one level change");
+assert_eq(load64(W5_M), 1, "  ... at position 0, to level 1 (0·64 + 1)");
 assert_eq(load64(W5_X) == 0x3BF0000000000000 && load64(W5_X + 8) == 0x7C50000000000000, 1,
   "  ... x = (2^-64, 2^966) at level 1");
 _linalg_tri_unscale(W5_X, 8, 2, W5_M, 1, 0);
 assert_eq(load64(W5_X) == F64_ONE && load64(W5_X + 8) == 0x7FF0000000000000, 1,
   "_linalg_tri_unscale: (1, +inf), each component times 2^64 once");
 store64(W5_X, F64_ONE);
-_linalg_tri_unscale(W5_X, 8, 1, 0, 0, 2);
-assert_eq(load64(W5_X), 0x47F0000000000000, "  ... base 2, no moves: 1 becomes 2^128");
+_linalg_tri_unscale(W5_X, 8, 1, 0, 0, 128);
+assert_eq(load64(W5_X), 0x47F0000000000000, "  ... e0 = 128, no changes: 1 becomes 2^128");
 store64(W5_X, t_d(3));
 store64(W5_X + 8, t_d(4));
 assert_eq(_linalg_tri_pass(W5_X, 8, 2, W5_U + 16, 16, 8, 0, 0, 0, 0, W5_M, 1), 0,
-  "_linalg_tri_pass from position 1 (row 0), nothing overflows: no moves");
+  "_linalg_tri_pass from position 1 (row 0), nothing overflows: no level change");
 assert_eq(load64(W5_X) == t_d(3) && load64(W5_X + 8) == t_d(4), 1, "  ... x_0 = 3, x_1 as it was");
 # The 4x4 U of 2^-1000 on the diagonal and 2^1000 above it (see the group before): its back pass needs
 # more than 32 levels, so _linalg_tri_pass gives up (-1) and both solvers' watches refuse (-2).
@@ -7252,5 +7267,139 @@ assert_eq(_linalg_is_nan(0x7FF8000000000000) == 1 && _linalg_is_nan(0xFFF0000000
   "_linalg_is_nan: quiet and negative signalling NaN");
 assert_eq(_linalg_is_nan(0x7FF0000000000000) == 0 && _linalg_is_nan(0x7FEFFFFFFFFFFFFF) == 0, 1,
   "  ... not +inf, not DBL_MAX");
+
+test_group("linalg: per-row levels, the inverse's lift, eigen_sym's -1 and -3 (1.4.1)");
+# G-18. A row of a watched pass is solved at the lowest level that holds it finite, and goes down a level
+# when what it lost there a lower one keeps. Through 1.4.0 the level only rose: under LINALG_EPS = 0 the
+# factor U = [[1, 2^1023, 0], [0, 1, 0], [0, 0, 2^-30]] (L = I, piv = I) with b = (1, 2^-1011, 2^1000),
+# exact x = (-4095, 2^-1011, 2^1030), gave (1, 0, +inf) from lu_solve: x_1 was solved 2^64 down.
+var L1_U = t_m3(F64_ONE, 0x7FE0000000000000, 0, 0, F64_ONE, 0, 0, 0, 0x3E10000000000000);
+var L1_P = alloc(24);
+store64(L1_P, 0);
+store64(L1_P + 8, 1);
+store64(L1_P + 16, 2);
+var L1_X = alloc(24);
+assert_eq(ganita_mat_lu_solve(L1_U, L1_P, t_arr3(F64_ONE, 0x00C0000000000000, 0x7E70000000000000), L1_X), 0,
+  "lu_solve(U, (1, 2^-1011, 2^1000)): 0");
+assert_eq(load64(L1_X) == 0xC0AFFE0000000000 && load64(L1_X + 8) == 0x00C0000000000000
+  && load64(L1_X + 16) == 0x7FF0000000000000, 1,
+  "  ... x = (-4095, 2^-1011, +inf), exact where finite (1.4.0: (1, 0, +inf))");
+# The forward pass too: cholesky_solve on L = diag(2^-30, 1), b = (2^1000, 2^-1011): y_0 = 2^1030 moves the
+# pass, and 1.4.0 solved y_1 2^64 down, to 0. Exact x = (2^1060, 2^-1011).
+var L1_L = t_m2(0x3E10000000000000, 0, 0, F64_ONE);
+var L1_Y = alloc(16);
+assert_eq(ganita_mat_cholesky_solve(L1_L, t_arr2(0x7E70000000000000, 0x00C0000000000000), L1_Y), 0,
+  "cholesky_solve(diag(2^-30, 1), (2^1000, 2^-1011)): 0");
+assert_eq(load64(L1_Y) == 0x7FF0000000000000 && load64(L1_Y + 8) == 0x00C0000000000000, 1,
+  "  ... x = (+inf, 2^-1011) (1.4.0: (+inf, 0))");
+# The pass itself on the first system: two level changes, to 1 at position 0 (x_2) and back to 0 at
+# position 1 (x_1), and x' = (-4095, 2^-1011, 2^966) before _linalg_tri_unscale.
+var L1_MV = alloc(768);
+var L1_W = t_arr3(F64_ONE, 0x00C0000000000000, 0x7E70000000000000);
+assert_eq(_linalg_tri_pass(L1_W, 8, 3, L1_U + 16, 24, 8, 0, 0, 0, 0, L1_MV, 0), 2,
+  "_linalg_tri_pass, back, on U: two level changes");
+assert_eq(load64(L1_MV) == 1 && load64(L1_MV + 8) == 64, 1, "  ... 0·64 + 1 and 1·64 + 0");
+assert_eq(load64(L1_W) == 0xC0AFFE0000000000 && load64(L1_W + 8) == 0x00C0000000000000
+  && load64(L1_W + 16) == 0x7C50000000000000, 1, "  ... x' = (-4095, 2^-1011, 2^966)");
+# One row by hand: row 0 of diag(1, 2^-30) with x_1' = 2^966 at level 1 (one change, 0·64 + 1) and its
+# right-hand side 2^-1011. At level 1 that side is 2^-1075, rounded to 0: lost. At level 0 x_1 goes up to
+# 2^1030, +inf, so its product with the coefficient 0 is formed first: 0, and x_0 = 2^-1011, nothing lost.
+var L1_D = t_m2(F64_ONE, 0, 0, 0x3E10000000000000);
+var L1_R = t_arr2(0x00C0000000000000, 0x7C50000000000000);
+var L1_M1 = alloc(8);
+store64(L1_M1, 1);
+var L1_LOST = alloc(8);
+assert_eq(_linalg_tri_row(L1_R, 8, 2, L1_D + 16, 16, 8, 0, 0, 0, 0, L1_M1, 1, 1, L1_LOST), 0,
+  "_linalg_tri_row, row 0 at level 1: 0");
+assert_eq(load64(L1_LOST), 1, "  ... lost: its right-hand side rounded away");
+assert_eq(_linalg_tri_row(L1_R, 8, 2, L1_D + 16, 16, 8, 0, 0, 0, 0, L1_M1, 1, 0, L1_LOST), 0x00C0000000000000,
+  "  ... at level 0: 2^-1011");
+assert_eq(load64(L1_LOST), 0, "  ... nothing lost");
+assert_eq(_linalg_tri_shift(0x0170000000000000, 0 - 1, L1_LOST), 0x0000000000000400,
+  "_linalg_tri_shift(2^-1000, -1): 2^-1064, subnormal");
+assert_eq(load64(L1_LOST), 1, "  ... and lost");
+store64(L1_LOST, 0);
+assert_eq(_linalg_tri_shift(0x4630000000000000, 0 - 1, L1_LOST), 0x4230000000000000, "  ... (2^100, -1): 2^36");
+assert_eq(_linalg_tri_shift(F64_ONE, 2, L1_LOST), 0x47F0000000000000, "  ... (1, 2): 2^128");
+assert_eq(_linalg_tri_shift(0x8000000000000000, 0 - 5, L1_LOST), 0x8000000000000000, "  ... (-0, -5): -0");
+assert_eq(load64(L1_LOST), 0, "  ... none of those lost");
+# G-10's lift. Under LINALG_EPS = 0, [[2^-20, 2^1000], [0, 1.5·2^1022]] factors with no elimination; its
+# inverse is [[2^20, -1/6], [0, (2/3)·2^-1022]]. Solved in m's own scale, (2/3)·2^-1022 is subnormal and
+# -1/6 = -2^1020·it·2^20 inherits its rounding: 1.4.0 gave -1/6 one ulp off (0xBFC5555555555556). The
+# column is solved again 2^64 up: -1/6 correctly rounded, and the subnormal entry the one quotient
+# 1/(1.5·2^1022) rounded once, as before.
+var L1_EPS = LINALG_EPS;
+LINALG_EPS = 0;
+var L1_A = t_m2(0x3EB0000000000000, 0x7E70000000000000, 0, 0x7FD8000000000000);
+var L1_V = ganita_mat_inv(L1_A);
+var L1_O = ganita_mat_new(2, 2);
+var L1_S = alloc(ganita_mat_inv_scratch_bytes(2));
+var L1_RI = ganita_mat_inv_into(L1_A, L1_O, L1_S);
+assert_eq(L1_V != 0 && ganita_mat_get(L1_V, 0, 0) == 0x4130000000000000
+  && ganita_mat_get(L1_V, 0, 1) == 0xBFC5555555555555 && ganita_mat_get(L1_V, 1, 0) == 0
+  && ganita_mat_get(L1_V, 1, 1) == 0x000AAAAAAAAAAAAB, 1,
+  "inv([[2^-20, 2^1000], [0, 1.5·2^1022]]): -1/6 and (2/3)·2^-1022 correctly rounded (1.4.0: ...56)");
+assert_eq(L1_RI == 1 && t_words_eq(L1_O + 16, L1_V + 16, 4) == 1, 1, "  ... inv_into: 1, the same bits");
+# _linalg_inv_lift on that factor (in L1_S): column 1, its 2^64 at row 1.
+var L1_O2 = ganita_mat_new(2, 2);
+assert_eq(_linalg_inv_lift(2, L1_S, L1_O2, 1, 1), 1, "_linalg_inv_lift, column 1: 1");
+assert_eq(ganita_mat_get(L1_O2, 0, 1) == 0xBFC5555555555555
+  && ganita_mat_get(L1_O2, 1, 1) == 0x000AAAAAAAAAAAAB, 1,
+  "  ... (-1/6, (2/3)·2^-1022)");
+# A lifted column that overflows 2^64 up: [[2^-1000, 2^1023], [0, 1.5·2^1022]], column 1 = (-(4/3)·2^1000,
+# (2/3)·2^-1022). The lift gives up (0) and the column is solved watched, 2^64 up: x_0 exact, and the
+# subnormal entry rounded from x_1·2^64 to 53 bits and again (documented: one subnormal ulp below).
+var L1_B = t_m2(0x0170000000000000, 0x7FE0000000000000, 0, 0x7FD8000000000000);
+var L1_SB = alloc(ganita_mat_inv_scratch_bytes(2));
+_linalg_inv_lu(L1_B, 2, L1_SB, alloc(8));
+assert_eq(_linalg_inv_lift(2, L1_SB, ganita_mat_new(2, 2), 1, 1), 0,
+  "_linalg_inv_lift, a column past DBL_MAX 2^64 up: 0");
+var L1_VB = ganita_mat_inv(L1_B);
+assert_eq(L1_VB != 0 && ganita_mat_get(L1_VB, 0, 1) == 0xFE75555555555555
+  && ganita_mat_get(L1_VB, 1, 1) == 0x000AAAAAAAAAAAAA, 1,
+  "  ... inv: (-(4/3)·2^1000, (2/3)·2^-1022 one subnormal ulp below), through the watch");
+LINALG_EPS = L1_EPS;
+# G-16. eigen_sym takes its per-row maxima (8n bytes) before its working copy (16 + 8n²), so an ALLOC_MAX
+# between the two fails the second: -1, and nothing written. Below both, the first fails.
+var L1_E = t_m3(t_d(2), F64_ONE, 0, F64_ONE, t_d(2), F64_ONE, 0, F64_ONE, t_d(2));
+var L1_EV = t_rv_fill(alloc(24), 3);
+var L1_EW = ganita_mat_new(3, 3);
+t_rv_fill(L1_EW + 16, 9);
+var L1_AM = ALLOC_MAX;
+ALLOC_MAX = 24;
+var L1_E1 = ganita_mat_eigen_sym(L1_E, L1_EV, L1_EW);
+ALLOC_MAX = 16;
+var L1_E2 = ganita_mat_eigen_sym(L1_E, L1_EV, L1_EW);
+ALLOC_MAX = L1_AM;
+assert_eq(L1_E1, 0 - 1, "eigen_sym, ALLOC_MAX = 24 (3x3: the maxima's 24 bytes, not the copy's 88): -1");
+assert_eq(L1_E2, 0 - 1, "  ... ALLOC_MAX = 16, the first allocation failing: -1");
+assert_eq(t_rv_filled(L1_EV, 3) == 1 && t_rv_filled(L1_EW + 16, 9) == 1, 1, "  ... nothing written, either time");
+# The -3 exits, through _linalg_eigen_sym's budget. Near DBL_MAX the working copy is scaled down (2^-4 here),
+# and each exit scales out_vals back: [[2^1022, 2^1021], [2^1021, 2^1022]] with no rotation allowed is -3 with
+# its own diagonal, (2^1022, 2^1022), and out_vecs = I.
+var L1_G = t_m2(0x7FD0000000000000, 0x7FC0000000000000, 0x7FC0000000000000, 0x7FD0000000000000);
+var L1_GV = alloc(16);
+var L1_GW = ganita_mat_new(2, 2);
+assert_eq(_linalg_eigen_sym(L1_G, L1_GV, L1_GW, 0), 0 - 3,
+  "_linalg_eigen_sym(2^1021·[[2, 1], [1, 2]], budget 0): -3");
+assert_eq(load64(L1_GV) == 0x7FD0000000000000 && load64(L1_GV + 8) == 0x7FD0000000000000, 1,
+  "  ... out_vals = (2^1022, 2^1022), back in m's scale");
+assert_eq(ganita_mat_get(L1_GW, 0, 0) == F64_ONE && ganita_mat_get(L1_GW, 0, 1) == 0
+  && ganita_mat_get(L1_GW, 1, 1) == F64_ONE, 1,
+  "  ... out_vecs = I");
+assert_eq(_linalg_eigen_sym(L1_G, L1_GV, L1_GW, 0 - 1) == 1 && load64(L1_GV) == 0x7FD8000000000000
+  && load64(L1_GV + 8) == 0x7FC0000000000000, 1,
+  "  ... budget -1, the documented 100·n²: 1 rotation, (3·2^1021, 2^1021)");
+# Phase 2's -3: 2^1021·[[1, e, e], [e, 1, 0], [e, 0, 1]], e = 1e-13, leaves phase 1 at once (e <= LINALG_EPS)
+# and needs two relative rotations; a budget of 1 runs out after the first.
+var L1_C = 0x7FC0000000000000;
+var L1_CE = f64_mul(L1_C, 0x3D3C25C268497682);
+var L1_H = t_m3(L1_C, L1_CE, L1_CE, L1_CE, L1_C, 0, L1_CE, 0, L1_C);
+var L1_HV = alloc(24);
+var L1_HW = ganita_mat_new(3, 3);
+assert_eq(_linalg_eigen_sym(L1_H, L1_HV, L1_HW, 1), 0 - 3, "_linalg_eigen_sym, phase 2 past its budget: -3");
+assert_eq(((load64(L1_HV) >> 52) & 0x7FF) == 2044 && ((load64(L1_HV + 16) >> 52) & 0x7FF) == 2044, 1,
+  "  ... out_vals back near 2^1021, not the working scale's 2^1017");
+assert_eq(ganita_mat_eigen_sym(L1_H, L1_HV, L1_HW) >= 2, 1, "  ... the public budget converges (2 or more rotations)");
 
 var r = assert_summary();

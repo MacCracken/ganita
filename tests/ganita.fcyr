@@ -41,8 +41,8 @@
 # still skips a column negligible at LINALG_EPS against its own (its -2 rank verdict; F017 made that test
 # column-relative, where 1.3.0 judged it against max|a|).
 # The residual bounds apply only where every entry's largest magnitude is in [2^-60, 2^60]. gaussian_elim's
-# verdict is lu's, except that from 1.3.1 it may also refuse a system whose solution overflows past about
-# 2^1088, which lu cannot see; that refusal is checked through lu_solve of the same b.
+# verdict is lu's there (TIGHTENED AT 1.4.1: 1.3.1 – 1.4.0 also refused a solution past about 2^1088, which
+# lu cannot see; from 1.4.1 its back substitution has the watched pass's 32 levels, G-18).
 #
 # HOW TO RUN. CI runs `cyrius fuzz --poison`: alloc() then puts redzones around every block, and each call is
 # followed by poison_sweep(), so a heap write past any block fails at once, naming the call (exit 86). Plain
@@ -1230,19 +1230,10 @@ fn t_e_fam_ge(n): i64 {
         t_e_after("lu, for gaussian_elim");
         var lv = 0;
         if (s != 0) { lv = 1; }
-        if (g == 0 && lv == 1) {
-            # 1.3.1: gaussian_elim also refuses a system whose SOLUTION lies past about 2^1088 (its back
-            # substitution watches for overflow), which lu, never solving, cannot see. Allowed only where
-            # lu's own solve of the same b overflows too: a component non-finite or at least 2^1000.
-            var xl = alloc(n * 8);
-            var sl = ganita_mat_lu_solve(lu, piv, b, xl);
-            t_e_after("lu_solve, for gaussian_elim");
-            var big = 0;
-            if (sl == 0) { if (t_e_allfin(xl, n) == 0 || t_e_maxabs(xl, n) >= 0x7E70000000000000) { big = 1; } }
-            t_e_ok(big == 1, "gaussian_elim: refused a system lu factors and solves in range");
-        } else {
-            t_e_ok(g == lv, "gaussian_elim: verdict differs from lu's");
-        }
+        # 1.4.1: lu's verdict exactly. 1.3.1 – 1.4.0 also refused a solution past about 2^1088 (one move
+        # of room); with the watched pass's 32 levels (G-18) only one past about 2^3072 is refused, which a
+        # moderate A and b below 2^1024 cannot reach at n <= 8.
+        t_e_ok(g == lv, "gaussian_elim: verdict differs from lu's");
     }
     if (g != 1) { return 0; }
     var x = alloc(n * 8);

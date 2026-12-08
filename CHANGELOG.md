@@ -4,6 +4,100 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-12-07 — the range work finished: a level per row, the inverse lifted, eigen_sym's exits pinned
+
+The rest of the 1.4.x line: G-18, G-10's output lift and G-16. Every watched substitution now solves each row at
+the lowest scale that holds it finite and loses nothing a lower one keeps, so what 1.3.1 – 1.4.0 rounded away into
+the subnormals of a moved scale is kept. gaussian_elim and least_squares now share lu_solve's watched pass, so they
+also get its 32 levels of room: systems they refused with a representable solution now solve. The 1.4.x line is
+done.
+- **Assertions:** **10,764** (was 10,732): 2,275 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64 and on aarch64 (qemu), and the same counts pass in poison and bounds-checked mode.
+- **Public functions:** 137, unchanged, plus the 55 aliases (`cyrius coverage` 192/192). Word-boundary coverage
+  **286/286**: four new private helpers, each called by name; `_linalg_ls_level` is gone.
+- **Bits:** a result moves only where 1.4.0's watched substitutions moved a row (that row, and those after it that
+  the moved scale cost something), where 1.4.0 refused a solution past about 2^1088 (gaussian_elim 0,
+  least_squares −2: now solved, a component above DBL_MAX ±inf), and in an unmoved inverse's column with an entry
+  below 2^-1022 from a nonzero sum. Everywhere else every result keeps 1.4.0's bits (the differential below).
+- **Toolchain:** pin unchanged at cyrius 6.7.18; `lib/` and `cyrius.lock` unchanged.
+
+### Fixed
+
+- **A watched row is solved at its own level** (roadmap G-18). From a row that overflows, `_linalg_tri_pass` solves
+  each row at a level x·2^(-64·level) of its own: it starts at the previous row's level and goes one up when the
+  result is not finite. It goes one down when the row lost something at its level that a lower one keeps: a term
+  or the right-hand side taken into the subnormals, a subnormal product, or a subnormal result. Through 1.4.0 (and
+  1.3.1 for gaussian_elim and least_squares) the level only rose, so every row after a move was solved 2^64 down
+  and what that took into the subnormals was lost. Under LINALG_EPS = 0, U = [[1, 2^1023, 0], [0, 1, 0],
+  [0, 0, 2^-30]] with b = (1, 2^-1011, 2^1000) gave (1, 0, +inf) for the exact (−4095, 2^-1011, 2^1030), from
+  lu_solve and gaussian_elim alike; it now gives (−4095, 2^-1011, +inf). diag(1, 2^-30) with b = (2^-1011,
+  2^1000) gives (2^-1011, +inf), not (0, +inf); cholesky_solve on diag(2^-30, 1) with b = (2^1000, 2^-1011)
+  gives (+inf, 2^-1011), not (+inf, 0). A pass records its levels as changes, one word each, in a 96-word stack
+  array per pass; a change made only for precision is not taken once the array is within 33 words of full, so
+  the changes the overflow forces always fit.
+- **gaussian_elim and least_squares substitute through the same pass** (G-18). They keep 1.3.0's loop until a row
+  overflows, then hand the rest to `_linalg_tri_pass`, with its 32 levels where they had one move (gaussian_elim)
+  or three (least_squares). They refuse only a component past about 2^3072, where 1.3.1 – 1.4.0 refused one past
+  about 2^1088 and a strongly graded U with a representable x: 2^-600·I with b = (2^-600, 2^1005) now gives
+  (1, +inf); U = [[2^984, 2^1023, 0], [0, 2^984, 2^1023], [0, 0, 2^984]] with b = (0, 0, 2^1023) now gives
+  the exact (2^117, −2^78, 2^39); least_squares' 5×5 bidiagonal gives the exact (2^195, …, 2^39).
+  gaussian_elim's move of b's column during the elimination still rounds an entry below 2^-958, once
+  (documented).
+- **The inverse of an unmoved factor is lifted where it needs it** (G-10's second half). A column with an entry
+  that came out below 2^-1022 from a nonzero sum is solved again as 2^64·m^-1·e_k (`_linalg_inv_lift`) and
+  stored times 2^-64, so what fell into the subnormals keeps 53 bits, and so does every entry computed from it.
+  Under LINALG_EPS = 0, [[2^-20, 2^1000], [0, 1.5·2^1022]] gave inv[0][1] = −1/6 one ulp off (0xBFC5555555555556),
+  through a subnormal inv[1][1]; it is now correctly rounded. A subnormal entry whose sum the 2^-64 leaves exact
+  is that quotient rounded once (1/u_kk keeps its correctly rounded bits); elsewhere it is the up-scaled value
+  rounded again, within one subnormal ulp. A column that overflows, in m's scale or 2^64 up, goes through the
+  watched passes 2^64 up. One test per entry, `((x + 2^52) & 0x7FE…) == 0`, finds both exponent ends, so a
+  column that needs neither costs one integer add more than 1.4.0.
+- **eigen_sym's two unreachable paths are reachable** (G-16). Its per-row maxima (8n bytes) are now allocated
+  before its working copy (16 + 8n²), so an `ALLOC_MAX` between the two sizes fails the second allocation after
+  the first succeeded: the suite pins that this −1 writes nothing. A private `_linalg_eigen_sym(m, out_vals,
+  out_vecs, budget)` takes the rotation budget the public function fixes at 100·n², and the suite reaches both
+  −3 exits near DBL_MAX, pinning that each scales out_vals back from the working scale.
+
+### Changed
+
+- **gaussian_elim's 0 and least_squares' −2 for range** now mean a component past about 2^3072 (gaussian_elim
+  also: b's column overflowing again after its move, as before), not past about 2^1088.
+  [ADR 0001](docs/adr/0001-failure-vocabulary.md) records it.
+
+### Added
+
+- A test group of 33 rows: the per-row levels through lu_solve, cholesky_solve and the pass itself, one row
+  evaluated by hand at two levels, the lift's −1/6, the lift giving up to the watch, eigen_sym's two −1s and two
+  −3s; and the re-pinned rows of 1.3.1's documented losses and refusals, each now its exact answer.
+- **The fuzz harness holds gaussian_elim to lu's verdict** wherever A is moderate (TIGHTENED AT 1.4.1), with no
+  allowance for a range refusal. 8 seeds: 2,166,537 calls, 9,198,607 checks, digest 0xac13c72f1048557f; 48 seeds
+  (12,998,196 calls, 55,186,971 checks, digest 0x2928aab79a648762) are clean under `--poison=ab`.
+- **Verified against exact arithmetic.** A differential against 1.4.0 used 3 seeds × 3,000 systems, n = 1 to 6,
+  across ten kinds (moderate, near DBL_MAX, graded, ill-conditioned triangles, wide-spread triangles under
+  LINALG_EPS = 0 with right-hand sides from 2^-1060 to 2^1023, inverses near DBL_MAX, and others). Each result
+  below is checked bit for bit against an emulation with 53-bit rounding, unbounded exponent range and gradual
+  underflow at the true scale:
+  - lu_solve: 7,893 solves, equal in every case;
+  - cholesky_solve: 2,792 solves, equal in every case;
+  - gaussian_elim: 7,895 runs, emulated through the whole elimination, equal in every case;
+  - least_squares: 3,098 triangular systems, emulated through its working scales, equal in every case;
+  - the inverse: 7,923 inverses, emulated with the lift, equal in every case.
+
+  Where 1.4.0 solved, gaussian_elim and least_squares kept 1.4.0's bits in 6,432 and 6,845 runs; one run of
+  each, an ill-conditioned system, differs in its last bits. 1,462 gaussian_elim and 1,292 least_squares systems
+  that 1.4.0 refused now solve, with no NaN anywhere.
+
+### Performance
+
+- Best of 7 against 1.4.0, x86_64: `inv_into` within 2 % at 3×3 and 40×40; `gaussian_elim` about 10 % faster at
+  3×3 (its substitution no longer keeps 1.3.1's per-row move records) and level at 40×40; `least_squares` about
+  2 % faster; `lu_solve` and `cholesky_solve` unchanged within noise.
+
+### Documentation
+
+- [ADR 0001](docs/adr/0001-failure-vocabulary.md) and [ADR 0004](docs/adr/0004-non-finite-input.md) gain 1.4.1
+  amendments; `state.md`'s Known gaps 9, 18 and 19 and the roadmap follow (the 1.4.x line is done).
+
 ## [1.4.0] — 2026-12-07 — linear algebra range work: lu_solve, cholesky_solve and the inverse watched; qr to rounding
 
 The first release of the 1.4.x line: four of its six items, G-9, G-10's overflow half, G-11 and G-12. No linalg
