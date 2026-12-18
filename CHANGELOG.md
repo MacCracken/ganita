@@ -58,6 +58,7 @@ IEEE 754-2019 §9.2.1 gives a quiet NaN.
 - The NaN rules in `src/crmath_api.cyr`'s header and both `pow_cr` docs, an amendment to
   [ADR 0006](docs/adr/0006-correctly-rounded-tier-is-opt-in.md), and the G-17 entries of the roadmap and `state.md` say
   what a signalling NaN gives. README, the roadmap and `state.md` no longer say the toolchain folds 1.2.15.
+- README's *Status* line names the current release and its toolchain; it had read 1.3.1 and 6.7.18 since 1.3.1.
 
 ## [1.5.0] — 2026-12-07 — an allocation-free form for everything that allocates
 

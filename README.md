@@ -13,7 +13,7 @@ Written in [Cyrius](https://github.com/MacCracken/cyrius).
 
 ## Status
 
-**1.3.1** — toolchain 6.7.18, unchanged; a deep audit's 84 findings repaired (a few only in
+**1.5.1** — toolchain 6.7.21. 1.3.1 repaired a deep audit's 84 findings (a few only in
 part, the remainder documented): linalg's out-param, range and rank contracts; `pow` for large y
 with x near 1; an f32 twin of every `ganita_f64_*` transcendental and a correctly rounded
 `ganita_f32_hypot`; a correctly rounded `atan`; a
