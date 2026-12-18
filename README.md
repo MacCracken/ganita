@@ -24,6 +24,7 @@ Recent releases in brief:
 
 | | |
 |---|---|
+| **1.5.1** | `ganita_f64_pow_cr` / `ganita_f32_pow_cr` give a quiet NaN for pow(sNaN, ±0) and pow(+1, sNaN) (were 1; a quiet NaN still gives 1, and plain `pow` is unchanged); toolchain 6.7.21 |
 | **1.5.0** | an allocation-free `_into` form for everything that allocates: `eigen_sym_into`, `svd_into`, `singular_values_into`, `rank_into`, `condition_into`, `pseudo_inv_into`, `qr_into`, `least_squares_into`, `mul_into`, each its twin's bits at 0 bytes a call, and a `_scratch_bytes` function per family; toolchain 6.7.18 |
 | **1.4.1** | every watched substitution solves each row at its own scale, so a move no longer rounds away what a later row needs; `gaussian_elim` and `least_squares` share `lu_solve`'s watched pass and solve the graded systems they refused; the inverse of an unmoved factor is lifted 2^64 where an entry falls below 2^-1022; `eigen_sym`'s −1 and −3 paths pinned; toolchain 6.7.18 |
 | **1.4.0** | `lu_solve`, `cholesky_solve` and the inverse of an unmoved factor watch their substitutions: a component above DBL_MAX is ±inf, correctly signed, never NaN, and past about 2^3072 the solve is refused; `qr` scales past 2^1000 by 1 to 24 binades (not 64) and reflects every nonzero tail, so Q·R matches A to rounding and R is exactly upper triangular; toolchain 6.7.18 |
@@ -112,21 +113,21 @@ include "vendor/ganita.cyr"     # this release's dist/ganita.cyr, copied into yo
 ```
 
 cyrius also folds the bundle into its stdlib as `lib/ganita.cyr`, but a fold trails the
-release: cyrius 6.7.18, the toolchain ganita 1.3.1 pins, still carries **ganita 1.2.15**,
-which has none of 1.3.0's additions (the `_cr` tier, `fmod`, `tanh_fast`, `inv_into`) and
-none of 1.3.1's repairs and additions. `include "lib/ganita.cyr"` gets whatever your
+release: cyrius 6.7.19 to 6.7.21, the toolchain ganita 1.5.1 pins, carry **ganita 1.5.0**,
+and 6.7.18 carries 1.2.15, which has none of 1.3.0's additions (the `_cr` tier, `fmod`,
+`tanh_fast`, `inv_into`) and nothing later. `include "lib/ganita.cyr"` gets whatever your
 toolchain folded, and the file's second line says which (`# Version: …`). To use a newer
 ganita than that, vendor the bundle as above, include it instead of `lib/ganita.cyr`, and
 leave `ganita` out of your manifest's `[deps].stdlib`. With both copies in scope the build
-fails: 1.3.1 declares `GANITA_MAT_MAX_ELEMS` a `const`, so the older copy's `var` of that
+fails: from 1.3.1 ganita declares `GANITA_MAT_MAX_ELEMS` a `const`, so the older copy's `var` of that
 name is an error (`already declared as a top-level const`) whichever copy comes first, and
 each function the two share draws a duplicate-function warning besides. (Through 1.3.0 the
 duplicates only warned, and the last definition won.)
 
-The 1.3.1 bundle needs **cyrius 6.7.8 or later**: its correctly rounded kernels index typed
+The bundle needs **cyrius 6.7.8 or later** (from 1.3.0): its correctly rounded kernels index typed
 `f64` arrays, which 6.7.7 and earlier reject. A consumer that vendors it and builds with
 `--no-deps` against its toolchain's own `lib/` compiles with no warnings and runs on every
-cyrius from 6.7.8 to 6.7.18, and fails to compile on 6.7.7. Stdlib `math` must be in scope
+cyrius from 6.7.8 to 6.7.21, and fails to compile on 6.7.7. Stdlib `math` must be in scope
 on every target. It holds the software polyfills every target lowers `f64_sin` / `f64_cos`
 to (behind `ganita_f32_sin` and `ganita_f32_cos`), and aarch64 also `f64_exp`, `f64_ln`,
 `f64_exp2`, `f64_log2` and `f64_atan` (x86_64 uses x87 instructions for those five); and

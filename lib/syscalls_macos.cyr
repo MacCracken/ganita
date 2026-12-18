@@ -66,6 +66,7 @@ enum SysNr {
     SYS_FCNTL = 72;
     SYS_GETCWD = 79;
     SYS_CHDIR = 80;
+    SYS_FCHDIR = 81;        # → Darwin fchdir 13 (EMACHO_SYSXLAT; 6.7.20)
     SYS_MKDIR = 83;
     SYS_RMDIR = 84;
     SYS_UNLINK = 87;
@@ -125,6 +126,13 @@ enum SysNr {
     SYS_SECCOMP = 317;
     SYS_GETRANDOM = 318;
     SYS_EXECVEAT = 322;
+    # 6.7.20 — the fd-based mount API: Linux numbers, declared so portable source compiles;
+    # Darwin has none of it, so the wrappers decline with -78 and never emit 428-432.
+    SYS_OPEN_TREE = 428;
+    SYS_MOVE_MOUNT = 429;
+    SYS_FSOPEN = 430;
+    SYS_FSCONFIG = 431;
+    SYS_FSMOUNT = 432;
     SYS_PIDFD_OPEN = 434;         # Linux number stubbed; macOS has no pidfd (async subprocess is Linux-only)
     SYS_LANDLOCK_CREATE_RULESET = 444;
     SYS_LANDLOCK_ADD_RULE = 445;

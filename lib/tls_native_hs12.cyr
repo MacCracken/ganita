@@ -2317,7 +2317,11 @@ fn _tn_ca_load_client(): i64 {
 # connect would spin forever. The build lives in `_tn_ca_read` and `_tn_ca_parse_set`; the only
 # exits here are the two OOM rollbacks, each of which releases the claim itself.
 fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
-    var s = atomic_load(st);
+    # Acquire half: every load of the state is an acquire, so once one sees 2 the loads of the
+    # bundle cells, the set and the bytes behind them that follow cannot be satisfied before it —
+    # aarch64 `ldar` (it was a plain load and a full `dmb ish` after the loop); x86 (TSO) never
+    # reorders loads, so there it is a plain load. CHANGELOG [6.7.20]
+    var s = atomic_load_acquire(st);
     while (s != 2) {
         if (s == 0) {
             if (atomic_cas(st, 0, 1) == 1) {
@@ -2344,22 +2348,14 @@ fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
                 store64(pset, set);
                 store64(pskip, skipped + load64(pref));
                 store64(ppol, pol);
-                # Release half: the bytes, the set, the pointer and the length before the 2. aarch64 only
-                # — x86 (TSO) keeps store order, so a fence there is pure tax (lib/freelist.cyr).
-                #ifdef CYRIUS_ARCH_AARCH64
-                atomic_fence();
-                #endif
-                atomic_store(st, 2);
+                # Release half: the bytes, the set, the pointer and the length before the 2 — aarch64
+                # `stlr`, a plain store on x86 (TSO keeps store order). CHANGELOG [6.7.20]
+                atomic_store_release(st, 2);
                 return TLS_OK;
             }
         }
-        s = atomic_load(st);
+        s = atomic_load_acquire(st);
     }
-    # Acquire half: on aarch64 the loads of the bundle cells, the set and the bytes behind them must
-    # not be satisfied before the state load that saw 2. x86 (TSO) never reorders loads.
-    #ifdef CYRIUS_ARCH_AARCH64
-    atomic_fence();
-    #endif
     return TLS_OK;
 }
 
@@ -3072,9 +3068,10 @@ fn tls_native_set_client_cert(ctx, cert, cert_len, is_der): i64 {
 
 # v6.2.8: mTLS client-auth — install the CLIENT's own private key (the signer
 # for the client CertificateVerify). `_tn_load_privkey` auto-detects PEM (0x2D)
-# vs DER and the algorithm (Ed25519 / ECDSA P-256 / P-384; RSA-PSS signing is
-# not yet wired in sigil → TLS_ERR_KEY_UNSUPPORTED). CLIENT role only. Pair with
-# `tls_native_set_client_cert`. Returns TLS_OK / negative TLS_ERR_*.
+# vs DER and the algorithm (Ed25519 / ECDSA P-256 / P-384). An RSA key is refused,
+# TLS_ERR_KEY_UNSUPPORTED: sigil ships the RSA signers, the TLS signer does not take
+# them (issues/2026-10-08-native-tls-capability-limits.md, item 1). CLIENT role only.
+# Pair with `tls_native_set_client_cert`. Returns TLS_OK / negative TLS_ERR_*.
 fn tls_native_set_client_key(ctx, key, key_len): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (load64(ctx + TLS_CTX_OFF_ROLE) != TLS_ROLE_CLIENT) { return TLS_ERR_PROTOCOL; }
@@ -3828,23 +3825,109 @@ fn _tn_pol_anchor_ok(pol, r, leaf): i64 {
 # allows (a step that can only fail). CHANGELOG [6.7.18]
 const _TN_CHAIN_PATH_MAX = 18;
 
+# The work one chain search may do on certificates the peer chose, all of it before the peer is
+# authenticated: _TN_CHAIN_SIG_MAX of signature work (_tn_sig_cost: every _x509_verify_link, root
+# and intermediate arms alike) and _TN_CHAIN_NC_MAX of nameConstraints work (_tn_nc_cost). The
+# search charges a step BEFORE it runs it, and a step the budget cannot pay for ends the search:
+# TLS_ERR_CERT_INVALID. Unbudgeted, the greedy walk tries every issuer-matching intermediate (16)
+# at every depth (17), each for a signature and up to depth + 2 constraint checks: ~300 signatures
+# (~8.6 s at RSA-4096 with a 128-bit exponent, the costliest key sigil parses) and ~3,000 checks of
+# up to sigil's per-check cap. A real chain is at most 4 deep, with a few candidates a depth and
+# one or two constrained CAs. The signature budget is 64 P-256 verifies (~0.25 s on the
+# development host); 2^20 units is 16 checks at sigil's X509_NC_CHECK_MAX — what one depth's 16
+# candidates can spend — ~0.11 s. Both are numbers of their own, so a later raise of sigil's
+# per-check cap does not raise the total. The issue
+# 2026-12-10-sigil-tls-path-builder-has-no-total-work-limit; CHANGELOG [6.7.19]
+const _TN_CHAIN_SIG_MAX = 64;
+const _TN_CHAIN_NC_MAX = 1048576;
+
+# What one signature check under the issuer `ca`'s key costs the search, in P-256 verifies: 1 for
+# P-256 and Ed25519, 3 for P-384, and for RSA the modulus' length squared times the exponent's,
+# n_len^2 x 8 x e_len / 2^22 rounded up (RSA-2048 e = 65537: 1, RSA-4096: 2, RSA-4096 with a
+# 128-bit e: 8). Measured on sigil 3.14.5 (x86_64, a link verify, P-256 = 1): Ed25519 0.35, P-384
+# 2.8, RSA-4096 0.5 with e = 65537 and 5.3 with a 128-bit e — an RSA verify is n_len^2 work per
+# exponent bit, and sigil takes an exponent of up to 16 bytes. Without the weight, 64 checks of
+# that key cost ~1.8 s. CHANGELOG [6.7.19]
+fn _tn_sig_cost(ca): i64 {
+    var cv = x509_cert_curve(ca);
+    if (cv == X509_CURVE_P384) { return 3; }
+    if (cv != X509_CURVE_RSA) { return 1; }
+    var k = x509_cert_rsa_pubkey(ca);
+    if (k == 0) { return 1; }
+    var nl = load64(k + 528);               # sigil's RSA block: n[512] e[16] n_len@528 e_len@536
+    var w = (nl * nl * load64(k + 536) * 8 + 4194303) / 4194304;
+    if (w < 1) { return 1; }
+    return w;
+}
+
+# The units one nameConstraints check of the CA `ca` over `cert` costs: 0 when `ca` has none, else
+# sigil's own measure of the check — the names it compares (_x509_nc_name_count) times the CA's
+# subtree weight (_x509_nc_units) — and X509_NC_CHECK_MAX for a check past that cap (sigil refuses
+# it uncompared; it is charged as the largest check). CHANGELOG [6.7.19]
+fn _tn_nc_cost(ca, cert): i64 {
+    if (x509_cert_has_name_constraints(ca) == 0) { return 0; }
+    var u = _x509_nc_units(ca);
+    if (u < 1) { u = 1; }                   # x509_parse refuses an empty extension; never divide by 0
+    var n = _x509_nc_name_count(cert);
+    if (n > X509_NC_CHECK_MAX / u) { return X509_NC_CHECK_MAX; }
+    return n * u;
+}
+
+# The units _x509_verify_link(child, ca) may spend on `ca`'s nameConstraints: the child's check, as
+# the link runs it — none for a self-issued CA child, which sigil exempts (RFC 5280 §6.1.3(b)).
+# Charged before the link, so a child whose signature fails pays for a check it never reaches.
+fn _tn_link_nc_cost(child, ca): i64 {
+    if (x509_cert_is_ca(child) == 1) {
+        if (_x509_self_issued(child) == 1) { return 0; }
+    }
+    return _tn_nc_cost(ca, child);
+}
+
+# Charge `sigs` of signature work (_tn_sig_cost) and `units` nameConstraints units to a search's
+# `spent` ([0] the signature work, [1] the units): 1 when both stay within _TN_CHAIN_SIG_MAX /
+# _TN_CHAIN_NC_MAX (they are added), else 0 (nothing is added; the search ends). CHANGELOG [6.7.19]
+fn _tn_chain_spend(spent, sigs, units): i64 {
+    var s = load64(spent) + sigs;
+    var u = load64(spent + 8) + units;
+    if (s > _TN_CHAIN_SIG_MAX) { return 0; }
+    if (u > _TN_CHAIN_NC_MAX) { return 0; }
+    store64(spent, s);
+    store64(spent + 8, u);
+    return 1;
+}
+
 # 1 when the CA `ca`'s nameConstraints (RFC 5280 §4.2.1.10; none = 1) allow every certificate of
 # `path`[0 .. n) — the leaf (`path`[0]) always, an intermediate unless it is self-issued (RFC 5280
 # §6.1.3(b): a self-issued certificate other than the last is not checked) — through sigil's
 # x509_name_constraints_check for the leaf and x509_name_constraints_check_ca for an intermediate
 # (dNSName and iPAddress subtrees permitted and excluded, directoryName permitted, the LEAF's
 # subject CN as a dNSName when it has none — a CA's CN names the CA, as OpenSSL reads it at depth 0
-# only; any other constrained form refuses a cert carrying it). CYRIUS-2026-0042, CHANGELOG [6.7.18]
-fn _tn_nc_below_ok(ca, path, n): i64 {
+# only; any other constrained form refuses a cert carrying it); 0 when they do not; -1 when the
+# search's `spent` cannot pay for a check (_tn_chain_spend). CYRIUS-2026-0042, CHANGELOG [6.7.18]
+# path[link_k] is the certificate _x509_verify_link has just checked against `ca`, and it is not
+# checked twice: the link checks a CA child as a CA and any other child as the leaf, so the two
+# are one check — except for a CA-flagged leaf, which the link checks as a CA (its commonName
+# unread; nothing at all when it is self-issued) and this checks as the leaf. CHANGELOG [6.7.19]
+fn _tn_nc_below_ok(ca, path, n, link_k, spent): i64 {
     if (x509_cert_has_name_constraints(ca) == 0) { return 1; }
     var k = 0;
     while (k < n) {
         var c = load64(path + k * 8);
         if (k == 0) {
-            if (x509_name_constraints_check(ca, c) == 0) { return 0; }
+            var linked = 0;
+            if (link_k == 0) {
+                if (x509_cert_is_ca(c) == 0) { linked = 1; }
+            }
+            if (linked == 0) {
+                if (_tn_chain_spend(spent, 0, _tn_nc_cost(ca, c)) == 0) { return 0 - 1; }
+                if (x509_name_constraints_check(ca, c) == 0) { return 0; }
+            }
         } else {
-            if (_x509_self_issued(c) == 0) {
-                if (x509_name_constraints_check_ca(ca, c) == 0) { return 0; }
+            if (k != link_k) {
+                if (_x509_self_issued(c) == 0) {
+                    if (_tn_chain_spend(spent, 0, _tn_nc_cost(ca, c)) == 0) { return 0 - 1; }
+                    if (x509_name_constraints_check_ca(ca, c) == 0) { return 0; }
+                }
             }
         }
         k = k + 1;
@@ -3893,7 +3976,21 @@ fn _tn_nc_below_ok(ca, path, n): i64 {
 # kept, and each candidate CA — every intermediate and the trust anchor — must allow all of it
 # (_tn_nc_below_ok) inside the conjunction that SELECTS it: one that does not is skipped, as a
 # wrongly purposed CA is. CHANGELOG [6.7.18]
+# ⛔ 6.7.19 — WHY `spent`: every step of this search runs on certificates the peer chose, before it
+# is authenticated, and nothing bounded their sum (sigil bounds one nameConstraints check): ~300
+# signatures and ~3,000 constraint checks for one Certificate message. One budget per search
+# (_TN_CHAIN_SIG_MAX / _TN_CHAIN_NC_MAX, above _tn_nc_cost) pays for each step before it runs, and
+# the pair _x509_verify_link has just checked is not checked again. CHANGELOG [6.7.19]
 fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
+    var spent: i64[2];
+    return _tn_chain_search(ctx, leaf, inters, now_unix, purpose, &spent);
+}
+
+# _tn_verify_chain's search, recording what it spent in `spent` ([0] the signature work, in P-256
+# verifies, [1] the nameConstraints units; zeroed here) — the tests read it. CHANGELOG [6.7.19]
+fn _tn_chain_search(ctx, leaf, inters, now_unix, purpose, spent): i64 {
+    store64(spent, 0);
+    store64(spent + 8, 0);
     var path: i64[_TN_CHAIN_PATH_MAX];      # path[0] the leaf, path[k] the CA selected at depth k - 1
     path[0] = leaf;
     var rootset = load64(ctx + TLS_CTX_OFF_CA_ROOT);
@@ -3915,25 +4012,9 @@ fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
         # (1) Anchor: a trusted root that issuer-matches AND signs `cur`.
         var ri = 0;
         while (ri < rcount) {
-            var R = load64(rootset + 8 + ri * 8);
-            if (_x509_issuer_matches(cur, R) == 1) {
-                if (_x509_in_window(R, now_unix) == 1) {
-                    if (x509_cert_is_ca(R) == 1) {
-                        if (_x509_verify_link(cur, R) == 1) {
-                            # CYRIUS-2026-0002: the anchoring root must assert keyCertSign
-                            # (if it has keyUsage) + honor pathLen for `depth`;
-                            # 6.6.16: and its EKU must permit `purpose`; 6.7.12: and the policy
-                            # must let it anchor this leaf; 6.7.18: and its nameConstraints must
-                            # allow the whole path below it.
-                            if (_tn_ca_signer_ok(R, depth, purpose) == 1) {
-                                if (_tn_pol_anchor_ok(pol, R, leaf) == 1) {
-                                    if (_tn_nc_below_ok(R, &path, depth + 1) == 1) { return TLS_OK; }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            var tr = _tn_chain_try(load64(rootset + 8 + ri * 8), 1, &path, depth, now_unix, purpose, pol, spent);
+            if (tr == 1) { return TLS_OK; }
+            if (tr < 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
             ri = ri + 1;
         }
         # (2) Else follow ONE signing intermediate up (CA + in-window + verified).
@@ -3942,24 +4023,9 @@ fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
         while (ii < ni) {
             var P = load64(inters + 8 + ii * 8);
             if (P != cur) {
-                if (_x509_issuer_matches(cur, P) == 1) {
-                    if (x509_cert_is_ca(P) == 1) {
-                        if (_x509_in_window(P, now_unix) == 1) {
-                            if (_x509_verify_link(cur, P) == 1) {
-                                # CYRIUS-2026-0002: signing intermediate must assert
-                                # keyCertSign + honor pathLen for `depth`;
-                                # 6.6.16: and its EKU must permit `purpose`; 6.7.12: and the
-                                # policy must not distrust it; 6.7.18: and its nameConstraints
-                                # must allow the whole path below it.
-                                if (_tn_ca_signer_ok(P, depth, purpose) == 1) {
-                                    if (_tn_pol_denied(pol, P) == 0) {
-                                        if (_tn_nc_below_ok(P, &path, depth + 1) == 1) { nextp = P; ii = ni; }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                var tp = _tn_chain_try(P, 0, &path, depth, now_unix, purpose, pol, spent);
+                if (tp < 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+                if (tp == 1) { nextp = P; ii = ni; }
             }
             ii = ii + 1;
         }
@@ -3971,6 +4037,30 @@ fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
         path[depth] = cur;
     }
     return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID);
+}
+
+# One candidate issuer `ca` of path[depth] — a trust root when `anchor` is 1, else one of the
+# peer's intermediates — through the conjunction that selects it: 1 when it is selected (an
+# anchor ends the search), 0 when it is skipped, -1 when the search's `spent` cannot pay for its
+# signature or a nameConstraints check (_tn_chain_spend; the search ends).
+# CYRIUS-2026-0002 (v6.1.36): a CA in window that signs `cur`, asserting keyCertSign (if it has
+# keyUsage) and honouring pathLen for `depth`; 6.6.16: its EKU must permit `purpose`; 6.7.12: the
+# policy `pol` must let a root anchor the leaf, and must not distrust an intermediate; 6.7.18: its
+# nameConstraints must allow the whole path below it. CHANGELOG [6.7.19]: one function for both arms.
+fn _tn_chain_try(ca, anchor, path, depth, now_unix, purpose, pol, spent): i64 {
+    var cur = load64(path + depth * 8);
+    if (_x509_issuer_matches(cur, ca) != 1) { return 0; }
+    if (_x509_in_window(ca, now_unix) != 1) { return 0; }
+    if (x509_cert_is_ca(ca) != 1) { return 0; }
+    if (_tn_chain_spend(spent, _tn_sig_cost(ca), _tn_link_nc_cost(cur, ca)) == 0) { return 0 - 1; }
+    if (_x509_verify_link(cur, ca) != 1) { return 0; }
+    if (_tn_ca_signer_ok(ca, depth, purpose) != 1) { return 0; }
+    if (anchor == 1) {
+        if (_tn_pol_anchor_ok(pol, ca, load64(path)) != 1) { return 0; }
+    } else {
+        if (_tn_pol_denied(pol, ca) != 0) { return 0; }
+    }
+    return _tn_nc_below_ok(ca, path, depth + 1, depth, spent);
 }
 
 # Client: verify the server's certificate chain — its leaf and the intermediates it sent, as a TLS

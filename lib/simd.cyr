@@ -161,8 +161,9 @@ fn f64v4_lane3_ptr(p): i64 { return load64(p + 24); }
 # `simd_has_avx2()` also returns 0 on every non-x86 target — its CPUID probe is
 # `#ifdef CYRIUS_ARCH_X86` and no-ops elsewhere — so aarch64 / Mach-O-arm64 / cx take the
 # `f64v_*` NEON-or-portable path for free, exactly as the f32v8 wrappers do.
-# ⚠ n is 4 here and MUST stay a multiple of 4: the ymm emitter strides its index by 4.
-# The f64v2 wrappers above pass n=2 and MUST keep calling `f64v_*` — never widen them.
+# n is a literal 4 here, a multiple of every kernel's lanes, so no scalar tail is emitted (the
+# kernels honour any n since 6.7.19). The f64v2 wrappers above pass n=2 and keep calling
+# `f64v_*`: at n=2 the ymm kernel would run nothing but its scalar tail.
 # Pointer form of f64v4_add.
 fn f64v4_add_ptr(a_ptr, b_ptr): f64v4 {
     var r: f64v4;
@@ -289,38 +290,107 @@ fn f32v4_mul_ptr(a_ptr, b_ptr): f32v4 {
 # FMA bit) picks it only when the CPU advertises it, else falls back to the f32v_ 128-bit op with
 # n=8 (8 lanes as two 128-bit iterations). add / sub / mul take that 128-bit path always, with no
 # per-call dispatch, since v6.5.62 (see the f64v4 arithmetic block above). cycc itself never calls
-# these → it stays pure SSE2 and self-hosts everywhere. Probe = a byte-for-byte clone of sigil's
-# _sha_ni_cpuid_probe (CPUID leaf 7 sub-leaf 0 EBX), testing bit 5 (AVX2) not 29 (SHA).
-# 2 = uncached, 0 = no, 1 = yes. The probe is idempotent (deterministic CPUID + a bit
-# test, no shared self-test scratch) so — unlike sha_ni/aes_ni — no CAS latch is needed:
-# a race just runs CPUID twice and writes the same result.
+# these → it stays pure SSE2 and self-hosts everywhere.
+# The CPU's feature bit is not enough (Intel SDM vol. 1 §14.3, §14.5.3, §14.7.1): unless the OS
+# saves the ymm state, every VEX instruction #UDs. So both answers first need `_simd_os_ymm()`:
+# CPUID.1:ECX.OSXSAVE (bit 27 — the OS set CR4.OSXSAVE, which also makes xgetbv legal), then
+# CPUID.1:ECX.AVX (bit 28) and XCR0 bits 2:1 = 11b (the SSE and AVX state enabled). And a leaf
+# above CPUID.0:EAX (the maximum basic leaf) returns the HIGHEST basic leaf's data, so leaf 7's
+# EBX bit 5 means AVX2 only when that maximum is >= 7 (FMA3 is a leaf-1 bit: a leaf capped at 1-6
+# leaves simd_has_fma's answer standing). Until 6.7.19 the probes read the feature bit alone: under
+# `noxsave` or a hypervisor masking XSAVE both answered 1, and under a leaf capped below 7
+# simd_has_avx2 read the highest basic leaf's bit 5, and the ymm kernel died with SIGILL.
+# CHANGELOG [6.7.19]
+# 2 = uncached, 0 = no, 1 = yes. CPUID and XCR0 are fixed for the life of the process and each
+# probe writes the caller's stack buffer, so — unlike sha_ni / aes_ni — no CAS latch is needed: a
+# race runs CPUID twice and stores the same answer.
 var _avx2_cache = 2;
-var _avx2_probe_buf[8];   # 8-byte scratch for the probe's *out (BSS, no alloc dep)
+var _simd_ymm_cache = 2;
 
-# Write CPUID leaf 7 sub-leaf 0 EBX to *out (x86 only; no-op elsewhere → cache stays 0).
-fn _avx2_cpuid_probe(out): i64 {
+# CPUID leaf `leaf`, sub-leaf 0, into out[0] = EAX, out[1] = EBX, out[2] = ECX (x86 only; a no-op
+# elsewhere, so the caller's zeroed buffer reads 0 for every bit and every leaf).
+fn _simd_cpuid_probe(out, leaf): i64 {
     #ifdef CYRIUS_ARCH_X86
     asm {
         param_load(rdi, 0);            # out
+        param_load(rax, 1);            # eax = leaf
         0x53;                          # push rbx (callee-saved; CPUID clobbers it)
-        0xB8; 0x07; 0x00; 0x00; 0x00;  # mov eax, 7   (leaf 7)
         0x31; 0xC9;                    # xor ecx, ecx (sub-leaf 0)
-        0x0F; 0xA2;                    # cpuid
-        0x48; 0x89; 0x1F;              # mov [rdi], rbx  ; *out = ebx
+        0x0F; 0xA2;                    # cpuid (zero-extends eax / ebx / ecx / edx)
+        0x48; 0x89; 0x07;              # mov [rdi], rax
+        0x48; 0x89; 0x5F; 0x08;        # mov [rdi+8], rbx
+        0x48; 0x89; 0x4F; 0x10;        # mov [rdi+16], rcx
         0x5B;                          # pop rbx
     }
     #endif
     return 0;
 }
 
-# 1 if the CPU supports AVX2 (CPUID.7.EBX bit 5), else 0. Cached after first probe.
+# XCR0 bits 31:0 (eax of xgetbv with ecx = 0, zero-extended) into *out (x86 only). xgetbv #UDs
+# unless CR4.OSXSAVE is set: call it only once CPUID.1:ECX.OSXSAVE reads 1.
+fn _simd_xcr0_probe(out): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        param_load(rdi, 0);            # out
+        0x31; 0xC9;                    # xor ecx, ecx (XCR0)
+        0x0F; 0x01; 0xD0;              # xgetbv       (edx:eax = XCR0)
+        0x48; 0x89; 0x07;              # mov [rdi], rax
+    }
+    #endif
+    return 0;
+}
+
+# Register `reg` (0 = EAX, 1 = EBX, 2 = ECX) of CPUID leaf `leaf`, sub-leaf 0; 0 off x86.
+fn _simd_cpuid(leaf, reg): i64 {
+    var out[24];
+    store64(&out, 0);
+    store64(&out + 8, 0);
+    store64(&out + 16, 0);
+    _simd_cpuid_probe(&out, leaf);
+    return load64(&out + reg * 8) & 0xFFFFFFFF;
+}
+
+# The OS-state rule over the raw values — CPUID.0:EAX, CPUID.1:ECX, XCR0 — 1 if the OS saves the
+# ymm state: leaf 1 exists, OSXSAVE (bit 27), AVX (bit 28), XCR0 bits 2:1 = 11b. Pure, so a test
+# can drive every bit (tests/tcyr/crossos/simd_has_avx2_consistent.tcyr).
+fn _simd_ymm_rule(max_leaf, ecx1, xcr0): i64 {
+    if (max_leaf < 1) { return 0; }
+    if (((ecx1 >> 27) & 1) == 0) { return 0; }   # OSXSAVE
+    if (((ecx1 >> 28) & 1) == 0) { return 0; }   # AVX
+    if ((xcr0 & 6) != 6) { return 0; }           # XCR0: the SSE and AVX state enabled
+    return 1;
+}
+
+# The AVX2 rule: the OS saves the ymm state, leaf 7 exists (CPUID.0:EAX >= 7) and CPUID.7.0:EBX
+# bit 5 is set. Pure, like `_simd_ymm_rule`.
+fn _simd_avx2_rule(os_ymm, max_leaf, ebx7): i64 {
+    if (os_ymm != 1) { return 0; }
+    if (max_leaf < 7) { return 0; }
+    return (ebx7 >> 5) & 1;
+}
+
+# 1 if the OS saves the ymm state, so VEX code (AVX, AVX2, FMA3) can run, else 0 (always 0 off
+# x86). Cached after the first probe.
+fn _simd_os_ymm(): i64 {
+    if (_simd_ymm_cache != 2) { return _simd_ymm_cache; }
+    var max_leaf = _simd_cpuid(0, 0);
+    var ecx = 0;
+    if (max_leaf >= 1) { ecx = _simd_cpuid(1, 2); }
+    var xcr0[8];
+    store64(&xcr0, 0);
+    if (((ecx >> 27) & 1) == 1) { _simd_xcr0_probe(&xcr0); }   # OSXSAVE: xgetbv is legal
+    var yes = _simd_ymm_rule(max_leaf, ecx, load64(&xcr0) & 0xFFFFFFFF);
+    _simd_ymm_cache = yes;
+    return yes;
+}
+
+# 1 if AVX2 code can run here — the OS saves the ymm state (`_simd_os_ymm`), leaf 7 exists and
+# CPUID.7.0:EBX bit 5 is set — else 0 (always 0 off x86). Cached after the first probe.
 fn simd_has_avx2(): i64 {
     if (_avx2_cache != 2) { return _avx2_cache; }
-    store64(&_avx2_probe_buf, 0);
-    _avx2_cpuid_probe(&_avx2_probe_buf);
-    var ebx = load64(&_avx2_probe_buf);
-    if ((ebx & (1 << 5)) == 0) { _avx2_cache = 0; } else { _avx2_cache = 1; }
-    return _avx2_cache;
+    var yes = _simd_avx2_rule(_simd_os_ymm(), _simd_cpuid(0, 0), _simd_cpuid(7, 1));
+    _avx2_cache = yes;
+    return yes;
 }
 
 # --- f32v8 (256-bit, 8 f32 lanes) constructor + pointer-form (x86 AVX2 / SSE fallback) ---
@@ -390,34 +460,18 @@ fn f32v8_mul_ptr(a_ptr, b_ptr): f32v8 {
 # f32v8_fma emits vfmadd231ps (FMA3), which needs a DIFFERENT CPUID bit than AVX2:
 # leaf 1 ECX bit 12 (FMA), not leaf 7 EBX bit 5 (AVX2). Every shipping AVX2 x86 also has
 # FMA3 (both landed in Haswell), but the ISA bits are distinct, so we probe FMA precisely.
-# Probe = a byte-for-byte clone of sigil's _aes_ni_cpuid_probe (leaf 1 ECX), bit 12 not 25.
+# FMA3 is VEX-encoded, so it needs the same OS ymm state as AVX2 (SDM vol. 1 §14.5.3):
+# `_simd_os_ymm()` above, shared. CHANGELOG [6.7.19]
 var _fma_cache = 2;       # 2 = uncached, 0 = no, 1 = yes
-var _fma_probe_buf[8];    # 8-byte scratch (BSS, no alloc dep)
 
-# Write CPUID leaf 1 ECX to *out (x86 only; no-op elsewhere → cache stays 0).
-fn _fma_cpuid_probe(out): i64 {
-    #ifdef CYRIUS_ARCH_X86
-    asm {
-        param_load(rdi, 0);            # out
-        0x53;                          # push rbx (callee-saved; CPUID clobbers it)
-        0xB8; 0x01; 0x00; 0x00; 0x00;  # mov eax, 1   (leaf 1)
-        0x31; 0xC9;                    # xor ecx, ecx (sub-leaf 0)
-        0x0F; 0xA2;                    # cpuid
-        0x48; 0x89; 0x0F;              # mov [rdi], rcx  ; *out = ecx
-        0x5B;                          # pop rbx
-    }
-    #endif
-    return 0;
-}
-
-# 1 if the CPU supports FMA3 (CPUID.1.ECX bit 12), else 0. Cached after first probe.
+# 1 if FMA3 code can run here — the OS saves the ymm state (`_simd_os_ymm`) and CPUID.1:ECX
+# bit 12 is set — else 0 (always 0 off x86). Cached after the first probe.
 fn simd_has_fma(): i64 {
     if (_fma_cache != 2) { return _fma_cache; }
-    store64(&_fma_probe_buf, 0);
-    _fma_cpuid_probe(&_fma_probe_buf);
-    var ecx = load64(&_fma_probe_buf);
-    if ((ecx & (1 << 12)) == 0) { _fma_cache = 0; } else { _fma_cache = 1; }
-    return _fma_cache;
+    var yes = 0;
+    if (_simd_os_ymm() == 1) { yes = (_simd_cpuid(1, 2) >> 12) & 1; }
+    _fma_cache = yes;
+    return yes;
 }
 
 # --- f32v8 fused multiply-add + horizontal dot (SIMD Phase 4 R2, v6.4.9) ---
@@ -458,10 +512,12 @@ fn f32v4_dot_ptr(a_ptr, b_ptr): i64 {
 # --- Integer vector types (128-bit) — SIMD Phase 3a (v6.4.6), pointer form ---
 # i32v4 (4×i32), i16v8 (8×i16), i8v16 (16×i8), i64v2 (2×i64). Construct + packed
 # add/sub/mul via the descriptor-driven iv_* builtins (last arg = lane byte-width).
-# add/sub are two's-complement (signed==unsigned); mul is i16/i32 only. Values are
-# plain i64s truncated to the lane width. **CROSS-ARCH as of v6.4.30:** x86 SSE
-# (padd/psub/pmull) + aarch64 NEON (add/sub/mul .16b/.8h/.4s/.2d via EMIT_IVEC_BINOP);
-# cx stub. Cross-OS-gated by tests/tcyr/crossos/simd_ints_neon.tcyr (ecb/ach/cass/pi).
+# add/sub are two's-complement (signed==unsigned); mul is i16/i32/i64 (no 8-bit vector
+# multiply exists, so w=1 is refused). Values are plain i64s truncated to the lane width.
+# **CROSS-ARCH as of v6.4.30:** x86 SSE (padd/psub/pmull, the i64 product synthesized from
+# pmuludq) + aarch64 NEON (add/sub/mul .16b/.8h/.4s, i64 mul through two scalar products)
+# + cx (a per-lane scalar loop, v6.4.32). Cross-OS-gated by
+# tests/tcyr/crossos/simd_ints_neon.tcyr (ecb/ach/cass/pi).
 
 # Build an i32v4 from four i32 values.
 fn i32v4_make(a, b, c, d): i32v4 {

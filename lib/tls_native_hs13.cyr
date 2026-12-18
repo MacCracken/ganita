@@ -668,16 +668,6 @@ fn tls_native_client_open_handshake(ctx, record, record_len, out, out_max, out_c
       out, out_max, out_ct);
 }
 
-# Client: receive + process the server's encrypted flight (.26):
-# EncryptedExtensions, Certificate, CertificateVerify, Finished, sealed
-# as one protected record. Decrypts it, feeds EE + Certificate +
-# CertificateVerify into the transcript, parses + stores the server
-# leaf cert, and **verifies the server's CertificateVerify signature**
-# over the §4.4.3 content against the cert's public key (ECDSA-P256 /
-# Ed25519; P-384 + RSA are sigil gaps → TLS_ERR_KEY_UNSUPPORTED). The
-# server Finished message is stashed for .27 (the transcript stays at
-# CH..CertificateVerify). Returns TLS_OK, TLS_ERR_AUTHN on a bad
-# signature, or another negative TLS_ERR_* (ctx → ERROR).
 # Verify a DER-encoded ECDSA-P384 signature (SHA-384). sigil ships
 # ecdsa_p384_verify on RAW r||s (96 bytes), so parse the DER SEQUENCE { r, s }
 # into a 96-byte buffer (each left-padded to 48) with sigil's _ecdsa_der_int_w.

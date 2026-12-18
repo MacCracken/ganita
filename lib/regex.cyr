@@ -1,6 +1,6 @@
 # regex.cyr — Thompson NFA / Pike matcher (v5.7.18) + glob helpers.
 # Usage: include "lib/regex.cyr"
-# Includes its own definers (6.6.9): string.cyr, alloc.cyr, str.cyr, vec.cyr.
+# Includes its own definers (6.6.9): string.cyr, alloc.cyr, str.cyr, vec.cyr; and mmap.cyr (6.7.19).
 #
 # Glob helpers (top): glob_match, str_glob, find_all, str_replace, str_replace_all.
 # Full regex engine (below): regex_compile, regex_match, regex_search, regex_group_*.
@@ -11,12 +11,14 @@ include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/str.cyr"
 include "lib/vec.cyr"
+# 6.7.19: the matcher's memo is a private mapping (`_re_m_map`). CHANGELOG [6.7.19]
+include "lib/mmap.cyr"
 
 # Match a glob pattern against a string
 # Supports: * (zero or more chars), ? (exactly one char)
 # Returns 1 if match, 0 if not.
 # --- v6.5.0: this file is PRIVATE-BY-DEFAULT ---
-# 43 of its 52 fns are `_re_*` implementation detail with no caller outside this
+# 44 of its 55 fns are `_re_*` implementation detail with no caller outside this
 # file. `private` makes that structural instead of conventional: an external call
 # to one is now a diagnostic rather than something only a reviewer would catch.
 # The 11 fns below carrying `public` are the real API surface. NOTE: 9 have
@@ -93,8 +95,9 @@ public fn str_glob(s, pattern): i64 {
     return glob_match(pattern, buf);
 }
 
-# Find all occurrences of needle in haystack
-# Returns vec of indices
+# Find all occurrences of needle in haystack, overlapping ("aa" in "aaa": 0 and 1; an empty needle:
+# every index 0..len). Returns vec of indices. Each found by _mem_find from the last hit + 1 (6.7.21:
+# memeq ran at every position).
 public fn find_all(haystack, needle): i64 {
     var results = vec_new();
     var hlen = strlen(haystack);
@@ -102,10 +105,10 @@ public fn find_all(haystack, needle): i64 {
     if (nlen > hlen) { return results; }
     var fi = 0;
     while (fi <= hlen - nlen) {
-        if (memeq(haystack + fi, needle, nlen) == 1) {
-            vec_push(results, fi);
-        }
-        fi = fi + 1;
+        var r = _mem_find(haystack + fi, hlen - fi, needle, nlen);
+        if (r < 0) { return results; }
+        vec_push(results, fi + r);
+        fi = fi + r + 1;
     }
     return results;
 }
@@ -119,35 +122,68 @@ public fn str_replace(s, old, new_str): i64 {
     var olen = str_len(old);
     var ndata = str_data(new_str);
     var nlen = str_len(new_str);
-    # Find old
-    var fi = 0;
-    while (fi <= slen - olen) {
-        if (memeq(sdata + fi, odata, olen) == 1) {
-            # Found — build replacement
-            var newlen = slen - olen + nlen;
-            var buf = alloc(newlen + 1);
-            if (buf == 0) { return 0; }
-            memcpy(buf, sdata, fi);
-            memcpy(buf + fi, ndata, nlen);
-            memcpy(buf + fi + nlen, sdata + fi + olen, slen - fi - olen);
-            store8(buf + newlen, 0);
-            return str_new(buf, newlen);
-        }
-        fi = fi + 1;
-    }
-    return s;
+    # Find old (_mem_find, 6.7.21; an empty old is found at 0, so new is inserted there)
+    var fi = _mem_find(sdata, slen, odata, olen);
+    if (fi < 0) { return s; }
+    var newlen = slen - olen + nlen;
+    var buf = alloc(newlen + 1);
+    if (buf == 0) { return 0; }
+    memcpy(buf, sdata, fi);
+    memcpy(buf + fi, ndata, nlen);
+    memcpy(buf + fi + nlen, sdata + fi + olen, slen - fi - olen);
+    store8(buf + newlen, 0);
+    return str_new(buf, newlen);
 }
 
-# Replace all occurrences
+# Replace every occurrence of old in s with new_str, in ONE pass over s, left to right: the matches
+# are find_all's without overlap, and replaced text is never searched again (("aab", "ab", "b") gives
+# "ab"). The result is one buffer of exactly its length plus a NUL; one that cannot be allocated
+# gives 0, as str_replace. No match, an old equal to new_str, or an empty old (str_split's
+# empty-separator rule): s itself. Through 6.7.20 it repeated str_replace until nothing changed, so a
+# new_str containing old, an empty old or a chain such as ("aab", "ab", "bbaa") never ended (a copy
+# of the whole string per round, until memory ran out) and 8 KB of a -> b took 67 MB of heap.
+# 6.7.21's a4 / a5. CHANGELOG [6.7.21]
 public fn str_replace_all(s, old, new_str): i64 {
-    var result = s;
-    var changed = 1;
-    while (changed == 1) {
-        var next = str_replace(result, old, new_str);
-        if (str_eq(next, result) == 1) { changed = 0; }
-        else { result = next; }
+    var sdata = str_data(s);
+    var slen = str_len(s);
+    var odata = str_data(old);
+    var olen = str_len(old);
+    var ndata = str_data(new_str);
+    var nlen = str_len(new_str);
+    if (olen <= 0) { return s; }
+    if (olen == nlen) {
+        if (memeq(odata, ndata, olen) == 1) { return s; }
     }
-    return result;
+    # Count the matches, so the result is allocated once at its size.
+    var count = 0;
+    var i = 0;
+    var r = _mem_find(sdata, slen, odata, olen);
+    while (r >= 0) {
+        count = count + 1;
+        i = i + r + olen;
+        r = _mem_find(sdata + i, slen - i, odata, olen);
+    }
+    if (count == 0) { return s; }
+    # A result past ALLOC_MAX is refused here, before count * growth could wrap.
+    if (nlen > olen) {
+        if (count > (ALLOC_MAX - slen) / (nlen - olen)) { return 0; }
+    }
+    var newlen = slen + count * (nlen - olen);
+    var buf = alloc(newlen + 1);
+    if (buf == 0) { return 0; }
+    var d = 0;
+    i = 0;
+    r = _mem_find(sdata, slen, odata, olen);
+    while (r >= 0) {
+        memcpy(buf + d, sdata + i, r);
+        memcpy(buf + d + r, ndata, nlen);
+        d = d + r + nlen;
+        i = i + r + olen;
+        r = _mem_find(sdata + i, slen - i, odata, olen);
+    }
+    memcpy(buf + d, sdata + i, slen - i);
+    store8(buf + newlen, 0);
+    return str_new(buf, newlen);
 }
 
 # ======================================================================
@@ -161,8 +197,10 @@ public fn str_replace_all(s, old, new_str): i64 {
 # lazy via trailing ?), alternation |, grouping (...) capturing and
 # (?:...) non-capturing, word boundaries \b \B.
 #
-# Out of scope: backreferences (non-regular), lookaround, Unicode
-# property classes (\p{L}), multiline flag.
+# Not supported (a regular-language matcher): backreferences, lookaround,
+# Unicode property classes (\p{L}), the multiline flag. The folded regex
+# library lib/niyama.cyr (docs/ecosystem.md) has five engines; its bre
+# engine runs \1-\9 backreferences.
 #
 # Compiled NFA layout (one alloc):
 #   +0    instr_count    u64
@@ -215,20 +253,88 @@ var _re_class_n = 0;
 var _re_capture_n = 0;
 var _re_err = 0;
 
+# The matcher's memo, set up by the first match and kept for the life of the process: the two
+# thread lists (`_re_m_cur`, `_re_m_next`) and the last-generation table (`_re_m_lastgen`), about
+# 1.4 MB together.
+# ⛔ FOR THE LIFE OF THE PROCESS MEANS OFF THE RESETTABLE HEAP. The three buffers came from
+# alloc(), and alloc_reset() zeroes that memory and issues it again while these names still point
+# into it: every later match wrote its thread lists into the program's next allocation, and the
+# program's writes into them corrupted the match. Measured: a regex_search after alloc_reset()
+# and a 4 MiB block planted with 0x55 changed 736 of its bytes, its answer still right (silent).
+# So each buffer is a private mapping (`_re_m_map`), still bounded by ALLOC_MAX as each alloc()
+# was. cx and agnos have no such mapping (cyr_mmap refuses there): their buffers stay heap and are
+# taken again after a reset (the allocator's reset count), as lib/io.cyr's environment block is
+# on cx. (issues/archived/2026-12-10-getenv-reads-freed-memory-after-alloc-reset.md) CHANGELOG [6.7.19]
 var _re_m_init = 0;
 var _re_m_cur = 0;
 var _re_m_next = 0;
 var _re_m_lastgen = 0;
 var _re_m_gen = 0;
+var _re_m_resets = 0;   # cx, agnos: the heap's alloc_reset() count when the buffers were taken
+
+# `n` bytes of the matcher's memo, or 0 when refused (the match then answers no match, and the
+# next one retries). A private mapping, which alloc_reset() never rewinds; on cx and agnos the GLOBAL
+# heap (`_alloc_unscoped`: inside an alloc_push scope the memo must not land in the scope, whose
+# reset no heap-reset count sees).
+# The heap's single-allocation bound, ALLOC_MAX, applies, as it did to each alloc(). CHANGELOG [6.7.19]
+fn _re_m_map(n): i64 {
+    if (n > ALLOC_MAX) { return 0; }
+    #ifdef CYRIUS_TARGET_CX
+    return _alloc_unscoped(n);
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _alloc_unscoped(n);
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    return mmap_anon(n);
+    #endif
+    #endif
+}
+
+# Give back a buffer `_re_m_map(n)` answered (a set-up that failed part way). Heap on cx and
+# agnos, which the bump allocator never frees one block of. CHANGELOG [6.7.19]
+fn _re_m_unmap(p, n): i64 {
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    cyr_munmap(p, n);
+    #endif
+    #endif
+    return 0;
+}
+
+# How many times alloc_reset() has rewound the heap the memo lives on: cx's and agnos's count; 0
+# where the memo is a mapping, which no reset touches. CHANGELOG [6.7.19]
+fn _re_m_heap_resets(): i64 {
+    #ifdef CYRIUS_TARGET_CX
+    return _cx_heap_resets;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _agnos_heap_resets;
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    #endif
+}
 
 fn _re_m_lazy_init(): i64 {
+    # A reset since the buffers were taken (cx, agnos) zeroed them and issues their memory again.
+    if (_re_m_init == 1) { if (_re_m_resets != _re_m_heap_resets()) { _re_m_init = 0; } }
     if (_re_m_init == 1) { return 0; }
-    _re_m_cur     = alloc(8 + REGEX_MAX_INSTRS * 168);
-    if (_re_m_cur == 0) { return 0 - 1; }
-    _re_m_next    = alloc(8 + REGEX_MAX_INSTRS * 168);
-    if (_re_m_next == 0) { return 0 - 1; }
-    _re_m_lastgen = alloc(REGEX_MAX_INSTRS * 8);
-    if (_re_m_lastgen == 0) { return 0 - 1; }
+    var ln = 8 + REGEX_MAX_INSTRS * 168;
+    var gn = REGEX_MAX_INSTRS * 8;
+    var c = _re_m_map(ln);
+    if (c == 0) { return 0 - 1; }
+    var x = _re_m_map(ln);
+    if (x == 0) { _re_m_unmap(c, ln); return 0 - 1; }
+    var g = _re_m_map(gn);
+    if (g == 0) { _re_m_unmap(c, ln); _re_m_unmap(x, ln); return 0 - 1; }
+    _re_m_cur     = c;
+    _re_m_next    = x;
+    _re_m_lastgen = g;
+    _re_m_resets  = _re_m_heap_resets();
     var i = 0;
     while (i < REGEX_MAX_INSTRS) {
         store64(_re_m_lastgen + i * 8, 0);

@@ -7,8 +7,8 @@
 #   thread_create → CreateThread (0xF007). The cyrius thread-body fn is a valid
 #     MS-x64 ThreadProc directly — PE arg0 == RCX == lpParameter — so NO trampoline.
 #   thread_join   → WaitForSingleObject(INFINITE) (0xF001) + CloseHandle (syscall 3).
-#   mutex_*       → SRWLOCK: InitializeSRWLock (0xF008) / AcquireSRWLockExclusive
-#     (0xF009) / ReleaseSRWLockExclusive (0xF00A) — an 8-byte in-place lock cell.
+#   mutex_*       → lib/sync.cyr's Windows arm (lib/sync_windows.cyr): the 3-state 8-byte cell
+#     parked on kernelbase's WaitOnAddress (6.7.21; an SRWLOCK through 6.7.20).
 #   chan_*        → a SRWLOCK-protected FIFO ring whose waiters block on an I/O
 #     completion port (6.6.16): recv blocks while empty and send while full, as on
 #     Linux (CHAN_BLOCKING = 1). See the channel section below.
@@ -43,18 +43,21 @@ var THREADS_CONCURRENT = 1;   # REAL CreateThread threads (v6.0.61)
 # in RCX = the cyrius arg0 register). Returns the OS thread HANDLE (0 on failure),
 # matching thread.cyr's "pointer or 0" contract. The 6 CreateThread params are
 # packed into a struct + passed by address (the 0xF007 reroute reads them).
+# The struct is a 48-byte STACK block: the reroute loads all six fields into registers and stack
+# arguments before CreateThread runs, so nothing reads it after the call. It was alloc(48), never
+# freed: 48 B of bump heap per thread start, the one heap block a thread start still took after
+# the rest of a live thread's memory moved off the heap alloc_reset() rewinds. CHANGELOG [6.7.19]
 fn thread_create(fp, arg): i64 {
     alloc_init();
     _threads_active = 1;   # v6.3.17 PF-02: arm the shared-heap lock before CreateThread
-    var a = alloc(48);
-    if (a == 0) { return 0; }
-    store64(a,      0);    # lpThreadAttributes = NULL
-    store64(a + 8,  0);    # dwStackSize = 0 (default)
-    store64(a + 16, fp);   # lpStartAddress = the cyrius body
-    store64(a + 24, arg);  # lpParameter
-    store64(a + 32, 0);    # dwCreationFlags = 0 (run immediately)
-    store64(a + 40, 0);    # lpThreadId = NULL
-    return syscall(61447, a);   # CreateThread → HANDLE in rax
+    var a[48];
+    store64(&a,      0);    # lpThreadAttributes = NULL
+    store64(&a + 8,  0);    # dwStackSize = 0 (default)
+    store64(&a + 16, fp);   # lpStartAddress = the cyrius body
+    store64(&a + 24, arg);  # lpParameter
+    store64(&a + 32, 0);    # dwCreationFlags = 0 (run immediately)
+    store64(&a + 40, 0);    # lpThreadId = NULL
+    return syscall(61447, &a);   # CreateThread → HANDLE in rax
 }
 
 # Join: WaitForSingleObject(handle, INFINITE) then CloseHandle. Mirrors
@@ -97,12 +100,12 @@ fn thread_is_done(t): i64 {
 # Current thread id — the real Win32 GetCurrentThreadId (0xF00B reroute).
 fn gettid(): i64 { return syscall(61451); }
 
-# Mutex (MUTEX_SIZE + mutex_new/lock/unlock) now comes from lib/sync.cyr →
-# lib/sync_windows.cyr, which is this same in-place SRWLOCK cell (InitializeSRWLock
-# 0xF008 / AcquireSRWLockExclusive 0xF009 / ReleaseSRWLockExclusive 0xF00A). Moved
-# to the single owner in v6.3.44 (issue 2026-07-03-duplicate-mutex-fns-thread-vs-
-# sync-stdlib); thread.cyr includes sync.cyr at its top before routing here. The
-# channel below uses mutex_* unchanged.
+# Mutex (MUTEX_SIZE + mutex_new/lock/trylock/timedlock/unlock) comes from lib/sync.cyr →
+# lib/sync_windows.cyr: the 3-state cell parked on WaitOnAddress since 6.7.21 (it was an
+# in-place SRWLOCK, which cannot wait with a deadline). Moved to the single owner in v6.3.44
+# (issue 2026-07-03-duplicate-mutex-fns-thread-vs-sync-stdlib); thread.cyr includes sync.cyr at
+# its top before routing here. The channel below never calls mutex_*: its lock is its own inline
+# SRWLOCK (0xF008 / 0xF009 / 0xF00A). CHANGELOG [6.7.21]
 
 # Channel — the same 56-byte header as lib/thread.cyr:
 #   { buf@0, cap@8, head@16, tail@24, count@32, lock@40 (an inline SRWLOCK), closed@48 }

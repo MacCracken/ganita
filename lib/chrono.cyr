@@ -1,5 +1,8 @@
 # chrono.cyr — time and duration utilities
 # Usage: include "lib/chrono.cyr"
+# Calendar (6.7.21): proleptic Gregorian for every year an i64 epoch reaches, before 1970 too.
+# iso8601 writes a year outside 0000-9999 in ISO 8601's expanded form ("+10000-...", "-0001-...");
+# iso8601_parse's -1 error is also 1969-12-31T23:59:59Z, so iso8601_parse_ok carries a flag.
 # Includes its own definers (6.6.9): syscalls.cyr (clock_gettime; the agnos uptime/sleep
 # wrappers), alloc.cyr + string.cyr (the formatters), atomic.cyr (the init fence).
 # v6.5.39: atomic.cyr, for the aarch64 release fence on the lazy-init publish below.
@@ -297,6 +300,14 @@ fn sleep_ms(ms): i64 {
 
 # ================================================================
 # ISO-8601 formatting and parsing
+#
+# The calendar is the PROLEPTIC GREGORIAN one, for every year an i64 epoch reaches: a negative
+# epoch is a date before 1970-01-01 (-1 is 1969-12-31T23:59:59Z), year 0 is 1 BC and a leap
+# year, and the conversions are Howard Hinnant's days_from_civil / civil_from_days, O(1) in
+# the year. Until 6.7.21 every routine here counted forward from 1970 and had no backward
+# path: a date before 1970 parsed as a 1970 date, a negative epoch decoded to 1970-01 with a
+# day of 0 or less, and the writers printed those fields as non-digit bytes (a NUL among them),
+# all without an error (tanmatra's TAI epoch, 1958-01-01, parsed to 0). CHANGELOG [6.7.21]
 # ================================================================
 
 # Days in each month (non-leap)
@@ -366,7 +377,7 @@ fn _chrono_init_mdays(): i64 {
     return 0;
 }
 
-# Check leap year
+# Check leap year (proleptic Gregorian: any year, 0 and the negative ones included).
 fn is_leap_year(y): i64 {
     if (y % 4 != 0) { return 0; }
     if (y % 100 != 0) { return 1; }
@@ -374,40 +385,73 @@ fn is_leap_year(y): i64 {
     return 1;
 }
 
+# Days in month m (1-12) of year y. Reads no table, so a parser never touches the lazily
+# allocated _chrono_mdays (dt_strptime's %j loaded through its 0 pointer when that allocation
+# had been refused, a SIGSEGV until 6.7.21). CHANGELOG [6.7.21]
+fn _chrono_mlen(y, m): i64 {
+    if (m == 2) { return 28 + is_leap_year(y); }
+    if (m == 4 || m == 6 || m == 9 || m == 11) { return 30; }
+    return 31;
+}
+
+# Days from 1970-01-01 to the civil date y-m-d (Hinnant's days_from_civil): negative before
+# 1970. m is 1-12; d counts linearly from the month's first day (the callers range-check it).
+# The year is March-based inside, so February's leap day is the last day of the year.
+fn _chrono_days_from_civil(y, m, d): i64 {
+    var yy = y;
+    if (m <= 2) { yy = yy - 1; }
+    var era = (yy - 399) / 400;               # floor(yy / 400), for a negative yy too
+    if (yy >= 0) { era = yy / 400; }
+    var yoe = yy - era * 400;                 # year of era, [0, 399]
+    var mp = m + 9;                           # March = 0 ... February = 11
+    if (m > 2) { mp = m - 3; }
+    var doy = (153 * mp + 2) / 5 + d - 1;     # day of the March-based year, [0, 365]
+    var doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;    # day of era, [0, 146096]
+    return era * 146097 + doe - 719468;       # 719468 = days from 0000-03-01 to 1970-01-01
+}
+
+# The civil date of day z (days from 1970-01-01, any i64 a floor(epoch / 86400) gives; Hinnant's
+# civil_from_days): writes year, month 1-12 and day 1-31 at r, r + 8 and r + 16.
+fn _chrono_civil_from_days(z, r): i64 {
+    var zz = z + 719468;
+    var era = (zz - 146096) / 146097;         # floor(zz / 146097), for a negative zz too
+    if (zz >= 0) { era = zz / 146097; }
+    var doe = zz - era * 146097;              # [0, 146096]
+    var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;   # [0, 399]
+    var doy = doe - (365 * yoe + yoe / 4 - yoe / 100);                 # [0, 365]
+    var mp = (5 * doy + 2) / 153;             # March = 0 ... February = 11
+    var m = mp + 3;
+    if (mp >= 10) { m = mp - 9; }
+    var y = yoe + era * 400;
+    if (m <= 2) { y = y + 1; }
+    store64(r, y);
+    store64(r + 8, m);
+    store64(r + 16, doy - (153 * mp + 2) / 5 + 1);
+    return r;
+}
+
 # Decode epoch seconds into the 48-byte {year, month, day, hour, min, sec} at `r`, which
 # the caller owns (a stack buffer is fine). Allocates nothing once the month table exists.
 # Returns r, or 0 when the month table could not be allocated (its first use, under a
 # refused alloc). CHANGELOG [6.6.12]
+# Any epoch: the day is floor(epoch / 86400) and the time of day is in [0, 86400), so -1 is
+# 1969-12-31T23:59:59 (truncating division made it 1970-01-01, second -1). The table is no
+# longer read here; its first-use allocation and this 0 are kept so the accessors' documented
+# -1 and epoch_to_date's 0 still mean what they said. CHANGELOG [6.7.21]
 fn _epoch_to_date_into(epoch, r): i64 {
     _chrono_init_mdays();
     if (_chrono_mdays == 0) { return 0; }     # 6.6.10: the month table could not be allocated
-    var secs = epoch;
-    var days = secs / 86400;
-    var rem = secs % 86400;
+    var days = epoch / 86400;
+    var rem = epoch % 86400;
+    if (rem < 0) {                            # before 1970: borrow a day, as a floor does
+        rem = rem + 86400;
+        days = days - 1;
+    }
     store64(r + 24, rem / 3600);          # hour
     rem = rem % 3600;
     store64(r + 32, rem / 60);            # min
     store64(r + 40, rem % 60);            # sec
-    # Civil date from day count (days since 1970-01-01)
-    var y = 1970;
-    var yd = 365;
-    while (days >= yd) {
-        days = days - yd;
-        y = y + 1;
-        yd = 365;
-        if (is_leap_year(y) == 1) { yd = 366; }
-    }
-    store64(r, y);                         # year
-    var m = 0;
-    while (m < 12) {
-        var md = load64(_chrono_mdays + m * 8);
-        if (m == 1) { if (is_leap_year(y) == 1) { md = 29; } }
-        if (days < md) { break; }
-        days = days - md;
-        m = m + 1;
-    }
-    store64(r + 8, m + 1);                # month (1-indexed)
-    store64(r + 16, days + 1);            # day (1-indexed)
+    _chrono_civil_from_days(days, r);     # year, month (1-indexed), day (1-indexed)
     return r;
 }
 
@@ -421,14 +465,17 @@ fn epoch_to_date(epoch): i64 {
     return _epoch_to_date_into(epoch, r);
 }
 
-# Write 2-digit zero-padded number to buffer
+# Write 2-digit zero-padded number to buffer. val must be 0-99: each digit is `48 + ...` with
+# no range check, so a negative field wrote '/' and a NUL (6.7.21: every decoded field is now
+# in range).
 fn _chrono_w2(buf, pos, val): i64 {
     store8(buf + pos, 48 + val / 10);
     store8(buf + pos + 1, 48 + val % 10);
     return 0;
 }
 
-# Write 4-digit year to buffer
+# Write 4-digit year to buffer. val must be 0-9999 (iso8601 writes any other year through
+# _chrono_wyear's expanded form; a dt_* year is 1677-2262).
 fn _chrono_w4(buf, pos, val): i64 {
     store8(buf + pos, 48 + val / 1000);
     store8(buf + pos + 1, 48 + (val / 100) % 10);
@@ -437,26 +484,69 @@ fn _chrono_w4(buf, pos, val): i64 {
     return 0;
 }
 
-# Format epoch seconds as ISO-8601: "2026-04-09T15:30:00Z"
-# Returns null-terminated string (alloc'd)
+# Write year y at buf; returns the bytes written. 0000-9999 is four digits; any other year is
+# ISO 8601's EXPANDED form, a sign and at least four digits: "+10000", "-0001" (1 BC is year
+# 0, so 2 BC is -0001), the bytes Rust's chrono writes. An i64 epoch's year has at most 12
+# digits, so the form is at most 13 bytes. Until 6.7.21 the year 10000 printed as ":000".
+fn _chrono_wyear(buf, y): i64 {
+    if (y >= 0) {
+        if (y <= 9999) {
+            _chrono_w4(buf, 0, y);
+            return 4;
+        }
+    }
+    var a = y;
+    store8(buf, 43);                          # '+'
+    if (y < 0) {
+        a = 0 - y;
+        store8(buf, 45);                      # '-'
+    }
+    var n = 4;                                # digits: at least four
+    var t = a / 10000;
+    while (t > 0) {
+        n = n + 1;
+        t = t / 10;
+    }
+    var i = n;
+    while (i > 0) {
+        store8(buf + i, 48 + a % 10);
+        a = a / 10;
+        i = i - 1;
+    }
+    return n + 1;
+}
+
+# Write the decoded date at d ({year, month, day, hour, min, sec}) at buf as ISO-8601,
+# NUL-terminated; returns its length (20 for 0000-9999, up to 29). buf holds 32 bytes.
+fn _chrono_iso_write(buf, d): i64 {
+    var p = _chrono_wyear(buf, load64(d));    # year
+    store8(buf + p, 45);                      # -
+    _chrono_w2(buf, p + 1, load64(d + 8));    # month
+    store8(buf + p + 3, 45);                  # -
+    _chrono_w2(buf, p + 4, load64(d + 16));   # day
+    store8(buf + p + 6, 84);                  # T
+    _chrono_w2(buf, p + 7, load64(d + 24));   # hour
+    store8(buf + p + 9, 58);                  # :
+    _chrono_w2(buf, p + 10, load64(d + 32));  # min
+    store8(buf + p + 12, 58);                 # :
+    _chrono_w2(buf, p + 13, load64(d + 40));  # sec
+    store8(buf + p + 15, 90);                 # Z
+    store8(buf + p + 16, 0);
+    return p + 16;
+}
+
+# Format epoch seconds as ISO-8601: "2026-04-09T15:30:00Z"; any epoch (a year outside
+# 0000-9999 in the expanded form: "+10000-01-01T00:00:00Z", "-0001-12-31T23:59:59Z").
+# Returns null-terminated string (alloc'd, 32 bytes), or 0 when an allocation is refused.
+# The date decodes into a stack buffer, so the one allocation is the result: through 6.7.20 it
+# went through epoch_to_date, whose alloc(48) was never freed (48 B leaked per call, as the
+# dt_* accessors leaked until 6.6.12). CHANGELOG [6.7.21]
 fn iso8601(epoch): i64 {
-    var d = epoch_to_date(epoch);
-    if (d == 0) { return 0; }
-    var buf = alloc(24);
+    var d[48];
+    if (_epoch_to_date_into(epoch, &d) == 0) { return 0; }
+    var buf = alloc(32);
     if (buf == 0) { return 0; }
-    _chrono_w4(buf, 0, load64(d));       # year
-    store8(buf + 4, 45);                  # -
-    _chrono_w2(buf, 5, load64(d + 8));   # month
-    store8(buf + 7, 45);                  # -
-    _chrono_w2(buf, 8, load64(d + 16));  # day
-    store8(buf + 10, 84);                 # T
-    _chrono_w2(buf, 11, load64(d + 24)); # hour
-    store8(buf + 13, 58);                 # :
-    _chrono_w2(buf, 14, load64(d + 32)); # min
-    store8(buf + 16, 58);                 # :
-    _chrono_w2(buf, 17, load64(d + 40)); # sec
-    store8(buf + 19, 90);                 # Z
-    store8(buf + 20, 0);
+    _chrono_iso_write(buf, &d);
     return buf;
 }
 
@@ -465,43 +555,50 @@ fn iso8601_now(): i64 {
     return iso8601(clock_epoch_secs());
 }
 
-# Parse ISO-8601 string "YYYY-MM-DDTHH:MM:SSZ" to epoch seconds
-# Returns epoch seconds or -1 on parse error
-fn iso8601_parse(s): i64 {
+# Parse ISO-8601 "YYYY-MM-DDTHH:MM:SSZ" (bytes past the 19th are not read): stores its epoch
+# seconds at out and returns 1, or returns 0 when it does not parse (out unchanged). Any year
+# 0000-9999, before 1970 too. The form to use when -1 is a possible answer: -1 is
+# 1969-12-31T23:59:59Z, and also iso8601_parse's error. CHANGELOG [6.7.21]
+# A day the month does not have (2023-02-29, 2023-04-31) does not parse (day 00 never did): until
+# 6.7.21 the day was counted on from the month's first, so 2023-02-29 read as 2023-03-01 (a25).
+# Every digit field must hold digits (_chrono_rd answers -1 for any other byte): until 6.7.21
+# each byte was read as `byte - 48`, so a non-digit counted as a digit. That matters now that
+# iso8601 writes a year outside 0000-9999 with a sign: "+100001-01-01T00:00:00Z" would read as
+# the year -4900 at 01:00 instead of being refused. The separators are not checked, as before.
+fn iso8601_parse_ok(s, out): i64 {
     var len = strlen(s);
-    if (len < 19) { return 0 - 1; }
+    if (len < 19) { return 0; }
     # Parse digits
-    var yr = (load8(s) - 48) * 1000 + (load8(s + 1) - 48) * 100 +
-    (load8(s + 2) - 48) * 10 + (load8(s + 3) - 48);
-    var mo = (load8(s + 5) - 48) * 10 + (load8(s + 6) - 48);
-    var dy = (load8(s + 8) - 48) * 10 + (load8(s + 9) - 48);
-    var hr = (load8(s + 11) - 48) * 10 + (load8(s + 12) - 48);
-    var mn = (load8(s + 14) - 48) * 10 + (load8(s + 15) - 48);
-    var sc = (load8(s + 17) - 48) * 10 + (load8(s + 18) - 48);
-    # Validate ranges
-    if (mo < 1) { return 0 - 1; }
-    if (mo > 12) { return 0 - 1; }
-    if (dy < 1) { return 0 - 1; }
-    if (hr > 23) { return 0 - 1; }
-    if (mn > 59) { return 0 - 1; }
-    if (sc > 59) { return 0 - 1; }
-    # Convert to epoch: days from 1970
-    _chrono_init_mdays();
-    var days = 0;
-    var y = 1970;
-    while (y < yr) {
-        days = days + 365;
-        if (is_leap_year(y) == 1) { days = days + 1; }
-        y = y + 1;
-    }
-    var m = 1;
-    while (m < mo) {
-        days = days + load64(_chrono_mdays + (m - 1) * 8);
-        if (m == 2) { if (is_leap_year(yr) == 1) { days = days + 1; } }
-        m = m + 1;
-    }
-    days = days + dy - 1;
-    return days * 86400 + hr * 3600 + mn * 60 + sc;
+    var yr = _chrono_rd(s, 0, 4);
+    var mo = _chrono_rd(s, 5, 2);
+    var dy = _chrono_rd(s, 8, 2);
+    var hr = _chrono_rd(s, 11, 2);
+    var mn = _chrono_rd(s, 14, 2);
+    var sc = _chrono_rd(s, 17, 2);
+    # Validate ranges (-1 is a field that held a non-digit)
+    if (yr < 0) { return 0; }
+    if (mo < 1) { return 0; }
+    if (mo > 12) { return 0; }
+    if (dy < 1) { return 0; }
+    if (dy > _chrono_mlen(yr, mo)) { return 0; }
+    if (hr < 0) { return 0; }
+    if (hr > 23) { return 0; }
+    if (mn < 0) { return 0; }
+    if (mn > 59) { return 0; }
+    if (sc < 0) { return 0; }
+    if (sc > 59) { return 0; }
+    store64(out, _chrono_ymd_to_epoch_secs(yr, mo, dy, hr, mn, sc));
+    return 1;
+}
+
+# Parse ISO-8601 string "YYYY-MM-DDTHH:MM:SSZ" to epoch seconds
+# Returns epoch seconds or -1 on parse error. ⚠ -1 is also 1969-12-31T23:59:59Z, a date this
+# parser reads since 6.7.21: iso8601_parse_ok tells the two apart. O(1) in the year (it walked
+# a year at a time from 1970, so a date before 1970 parsed as 1970's). CHANGELOG [6.7.21]
+fn iso8601_parse(s): i64 {
+    var e[8];
+    if (iso8601_parse_ok(s, &e) == 0) { return 0 - 1; }
+    return load64(&e);
 }
 
 # ================================================================
@@ -518,10 +615,21 @@ fn dt_now(): i64 { return clock_epoch_ns(); }
 fn dt_from_epoch_secs(s): i64 { return s * 1000000000; }
 # Build a DateTime from epoch nanoseconds.
 fn dt_from_epoch_ns(ns): i64 { return ns; }
-# Epoch seconds of a DateTime.
+# The dt_* calendar fields and dt_format take floor(dt / 1e9), so a DateTime of -1 ns is
+# 1969-12-31T23:59:59 there; this keeps truncation. CHANGELOG [6.7.21]
+# Epoch seconds of a DateTime, truncated toward zero: -1 ns gives 0 (the dt_* fields and dt_format floor).
 fn dt_epoch_secs(dt): i64 { return dt / 1000000000; }
 # Epoch nanoseconds of a DateTime.
 fn dt_epoch_ns(dt): i64 { return dt; }
+
+# The epoch second a DateTime falls in: floor(dt / 1e9), so a nanosecond before 1970 is in
+# second -1, 1969-12-31T23:59:59 (truncating division put it at 1970-01-01T00:00:00). The
+# calendar fields and dt_format read it; dt_epoch_secs keeps its truncation. CHANGELOG [6.7.21]
+fn _chrono_dt_secs(dt): i64 {
+    var s = dt / 1000000000;
+    if (dt % 1000000000 < 0) { s = s - 1; }
+    return s;
+}
 
 # One field of a DateTime, decoded into a STACK buffer. -1 only when the month table could
 # never be allocated (0 cannot be the sentinel: it is a valid hour, minute and second).
@@ -531,7 +639,7 @@ fn dt_epoch_ns(dt): i64 { return dt; }
 # epoch_to_date to return 0 on a refused allocation. CHANGELOG [6.6.12]
 fn _dt_field(dt, off): i64 {
     var d[48];
-    if (_epoch_to_date_into(dt / 1000000000, &d) == 0) { return 0 - 1; }
+    if (_epoch_to_date_into(_chrono_dt_secs(dt), &d) == 0) { return 0 - 1; }
     return load64(&d + off);
 }
 
@@ -592,14 +700,14 @@ fn dt_diff(a, b): i64   { return dur_nanos(a - b); }
 
 # --- strftime-style format() ---
 
-# Day-of-year (1-366) for a civil date.
+# Day-of-year (1-366) for a civil date. Month lengths come from _chrono_mlen, never the lazily
+# allocated table (an unchecked load through its 0 pointer when that allocation was refused,
+# dt_strptime's %j shape). CHANGELOG [6.7.21]
 fn _chrono_day_of_year(year, month, day): i64 {
-    _chrono_init_mdays();
     var doy = day;
     var m = 1;
     while (m < month) {
-        doy = doy + load64(_chrono_mdays + (m - 1) * 8);
-        if (m == 2) { if (is_leap_year(year) == 1) { doy = doy + 1; } }
+        doy = doy + _chrono_mlen(year, m);
         m = m + 1;
     }
     return doy;
@@ -636,17 +744,18 @@ fn _chrono_emit_spec(out, op, s, year, month, day, hour, minute, second): i64 {
     return 2;
 }
 
-# Format a DateTime with a strftime string -> alloc'd null-terminated Str.
-# Generalizes iso8601(); iso8601() is kept as the fast fixed-form path.
+# Format a DateTime with a strftime string -> alloc'd null-terminated Str, or 0 when an
+# allocation is refused. Generalizes iso8601(); iso8601() is kept as the fast fixed-form path.
+# Decodes into a stack buffer, as iso8601 does: the one allocation is the result. CHANGELOG [6.7.21]
 fn dt_format(dt, fmt): i64 {
-    var d = epoch_to_date(dt / 1000000000);
-    if (d == 0) { return 0; }
-    var year = load64(d);
-    var month = load64(d + 8);
-    var day = load64(d + 16);
-    var hour = load64(d + 24);
-    var minute = load64(d + 32);
-    var second = load64(d + 40);
+    var d[48];
+    if (_epoch_to_date_into(_chrono_dt_secs(dt), &d) == 0) { return 0; }
+    var year = load64(&d);
+    var month = load64(&d + 8);
+    var day = load64(&d + 16);
+    var hour = load64(&d + 24);
+    var minute = load64(&d + 32);
+    var second = load64(&d + 40);
     var flen = strlen(fmt);
     var out = alloc(flen * 4 + 16);              # each spec expands to <= 4 chars
     if (out == 0) { return 0; }
@@ -687,30 +796,18 @@ fn _chrono_rd(s, pos, n): i64 {
     return v;
 }
 
-# Civil {y,mo,dy,hr,mn,sc} -> epoch SECONDS (UTC). Mirrors iso8601_parse's
-# conversion, kept separate so iso8601_parse stays byte-identical.
+# Civil {y,mo,dy,hr,mn,sc} -> epoch SECONDS (UTC), any year (negative before 1970). The one
+# conversion iso8601_parse_ok and dt_strptime share. CHANGELOG [6.7.21]
 fn _chrono_ymd_to_epoch_secs(yr, mo, dy, hr, mn, sc): i64 {
-    _chrono_init_mdays();
-    var days = 0;
-    var y = 1970;
-    while (y < yr) {
-        days = days + 365;
-        if (is_leap_year(y) == 1) { days = days + 1; }
-        y = y + 1;
-    }
-    var m = 1;
-    while (m < mo) {
-        days = days + load64(_chrono_mdays + (m - 1) * 8);
-        if (m == 2) { if (is_leap_year(yr) == 1) { days = days + 1; } }
-        m = m + 1;
-    }
-    days = days + dy - 1;
-    return days * 86400 + hr * 3600 + mn * 60 + sc;
+    return _chrono_days_from_civil(yr, mo, dy) * 86400 + hr * 3600 + mn * 60 + sc;
 }
 
 # Parse a string per a strftime format -> epoch NANOSECONDS, or -1 on mismatch.
 # Numeric specifiers read a fixed-width field (%Y=4; %y/%m/%d/%e/%H/%M/%S=2; %j=3);
 # non-`%` format chars must match the input literally. Mirrors iso8601_parse's contract.
+# A day the month does not have, or a %j of 000 or past the year's last day, is -1 (a25: the
+# day rolled into the next month until 6.7.21, and %j 000 read as no %j). CHANGELOG [6.7.21]
+# Any date a DateTime holds (1677-09-21T00:12:44Z - 2262-04-11T23:47:16Z); -1 outside it.
 fn dt_strptime(s, fmt): i64 {
     var slen = strlen(s);
     var flen = strlen(fmt);
@@ -785,7 +882,7 @@ fn dt_strptime(s, fmt): i64 {
             } elif (spec == 106) {                # %j (day-of-year; resolved below)
                 if (si + 3 > slen) { return 0 - 1; }
                 doy = _chrono_rd(s, si, 3);
-                if (doy < 0) { return 0 - 1; }
+                if (doy < 1) { return 0 - 1; }   # a non-digit, or 000 (no day 0 of a year)
                 si = si + 3;
             } else {                              # unknown spec: require literal "%<c>"
                 if (si + 2 > slen) { return 0 - 1; }
@@ -802,25 +899,32 @@ fn dt_strptime(s, fmt): i64 {
     }
     # Resolve %j (day-of-year) to month/day if it was the source of the date.
     if (doy > 0) {
-        _chrono_init_mdays();
         var rem = doy;
-        var mm = 0;
-        while (mm < 12) {
-            var md = load64(_chrono_mdays + mm * 8);
-            if (mm == 1) { if (is_leap_year(year) == 1) { md = 29; } }
+        var mm = 1;
+        while (mm <= 12) {
+            var md = _chrono_mlen(year, mm);
             if (rem <= md) { break; }
             rem = rem - md;
             mm = mm + 1;
         }
-        month = mm + 1;
+        month = mm;                               # 13: past the year's last day, refused below
         day = rem;
     }
     # Range validation (same guards as iso8601_parse).
     if (month < 1) { return 0 - 1; }
     if (month > 12) { return 0 - 1; }
     if (day < 1) { return 0 - 1; }
+    if (day > _chrono_mlen(year, month)) { return 0 - 1; }   # the year is final here
     if (hour > 23) { return 0 - 1; }
     if (minute > 59) { return 0 - 1; }
     if (second > 59) { return 0 - 1; }
-    return _chrono_ymd_to_epoch_secs(year, month, day, hour, minute, second) * 1000000000;
+    var secs = _chrono_ymd_to_epoch_secs(year, month, day, hour, minute, second);
+    # A DateTime is i64 nanoseconds: whole seconds from 1677-09-21T00:12:44Z to
+    # 2262-04-11T23:47:16Z. Outside them -1, never a wrapped product: a date after
+    # 2262-04-11T23:47:16Z wrapped until 6.7.21, and one before 1677-09-21T00:12:44Z would now
+    # that the years before 1970 count back. -1 is never a whole second's ns, so it cannot be
+    # mistaken for a date. CHANGELOG [6.7.21]
+    if (secs < 0 - 9223372036) { return 0 - 1; }
+    if (secs > 9223372036) { return 0 - 1; }
+    return secs * 1000000000;
 }

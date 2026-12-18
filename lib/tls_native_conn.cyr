@@ -523,11 +523,11 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
 #
 #   > 0                 bytes of application data (tls_native_read only)
 #   0                   the peer's warning-level close_notify. STICKY: every later read is 0.
-#   TLS_ERR_IO          the socket failed, or it closed with no close_notify (truncation). An
-#                       expired SO_RCVTIMEO is this row too: TLS_ERR_TIMEOUT is only the caller's
-#                       own deadline.
+#   TLS_ERR_IO          the socket failed, or it closed with no close_notify (truncation)
 #   TLS_ERR_TIMEOUT     the caller's deadline passed (tls_native_set_deadline) — the network or
-#                       the peer was too slow, nothing was malformed (6.6.13)
+#                       the peer was too slow, nothing was malformed (6.6.13) — or the socket's
+#                       own receive timeout expired (SO_RCVTIMEO; agnos: the peer's per-socket
+#                       deadline): _tn_sock_timed_out (6.7.21's a10; it was TLS_ERR_IO)
 #   TLS_ERR_BAD_RECORD  a malformed record: a header declaring more than the record ceiling
 #                       (record_overflow — the record reader's own answer since 6.6.13), a frame
 #                       too short to open, an alert that is not exactly 2 bytes, or a non-alert
@@ -548,8 +548,8 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
 # A warning-level user_canceled is dropped and the read goes on (RFC 8446 §6.1: close_notify
 # follows it). Every negative result FAILS the ctx (_tn_ctx_fail: state ERROR, LAST_ERR = the
 # code) and a later tls_native_read returns LAST_ERR again, so an attacked or truncated stream
-# never reads as a clean end of stream. A record write reports TLS_ERR_IO or TLS_ERR_TIMEOUT and
-# fails the ctx the same way.
+# never reads as a clean end of stream. A record write reports TLS_ERR_IO or TLS_ERR_TIMEOUT (the
+# deadline, or an expired SO_SNDTIMEO since 6.7.21) and fails the ctx the same way.
 # ⛔ 6.6.13 — WHY. A sealed fatal alert left the ctx CONNECTED (the next read went back to the
 # socket), EOF was not sticky, a fatal-level close_notify read as EOF, user_canceled read as an
 # error, an over-length record read as TLS_ERR_IO, and every handshake read site reported the
@@ -695,8 +695,9 @@ fn _tn_can_poll(): i64 {
 #   Linux    read(2); send(fd, buf, n, MSG_NOSIGNAL) — write(2) for an fd that is not a socket
 #   macOS    read(2) / write(2), the socket set SO_NOSIGPIPE once per connection (_tn_nosigpipe)
 #   Windows  ws2_32 recv / send — ReadFile / WriteFile for a HANDLE that is not a socket
-#   agnos    read / write: the peer routes a tagged socket fd to sock_recv#49 / sock_send#48, and
-#            agnos raises no signal for a dead connection (#48 answers -1)
+#   agnos    read / write: the peer routes a tagged socket fd to sock_recv#49 / sock_send#48 (an
+#            expired send timeout answers -11, 6.7.21's a23), and agnos raises no signal for a dead
+#            connection (#48 answers -1)
 # Each returns the byte count, 0 (read: end of stream), or a negative error: -errno, or on
 # Windows -WSAGetLastError (_tn_eagain and _tn_is_notsock read those).
 # ⛔ 6.6.14 — WHY. (a) The leaves were sys_read / sys_write on every target, and on Windows those
@@ -718,6 +719,26 @@ fn _tn_win_sockerr(): i64 {
     var e = syscall(0xF024) & 0xFFFFFFFF;          # WSAGetLastError
     if (e == 0) { return 0 - 1; }
     return 0 - e;
+}
+
+# 1 when socket `fd` has its receive (`wr` 0: SO_RCVTIMEO, 0x1006) or send (`wr` 1: SO_SNDTIMEO,
+# 0x1005) timeout armed — ws2_32 getsockopt (the 0xF026 reroute, SOL_SOCKET 0xFFFF; a DWORD of
+# milliseconds, as lib/net.cyr's _net_get_timeo reads it) gives a non-zero value — else 0, a read
+# that fails or stores nothing included. Literals: tls_native does not include net.cyr. An fd that
+# only aliases a handle (_win_fd_aliases: `s + 1` IS `s` to Windows) is never asked: it would read
+# the aliased socket's timeout. CHANGELOG [6.7.21]
+fn _tn_win_timeo_armed(fd, wr): i64 {
+    if (_win_fd_aliases(fd) == 1) { return 0; }      # never a descriptor (6.7.16)
+    var opt = 0x1006;
+    if (wr == 1) { opt = 0x1005; }
+    var dw[8];
+    var dlen[8];
+    store64(&dw, 0);
+    store64(&dlen, 4);
+    if ((syscall(0xF026, fd, 0xFFFF, opt, &dw, &dlen) & 0xFFFFFFFF) != 0) { return 0; }
+    if ((load64(&dlen) & 0xFFFFFFFF) < 4) { return 0; }
+    if ((load32(&dw) & 0xFFFFFFFF) == 0) { return 0; }
+    return 1;
 }
 #endif
 
@@ -754,9 +775,9 @@ fn _tn_os_read(fd, buf, n): i64 {
 fn _tn_os_write(fd, buf, n): i64 {
     #ifdef CYRIUS_TARGET_WIN
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }  # never a descriptor (6.7.16)
-    var len = n;
-    if (len > 0x7FFFFFFF) { len = 0x7FFFFFFF; }       # send takes an int length; a short write is legal
-    var w = syscall(0xF047, fd, buf, len, 0);        # send
+    # At most 16 MiB a send (_win_send_chunk): Windows copies a send whole into kernel memory and
+    # refuses INT_MAX bytes WSAENOBUFS (measured on cass). A short write is legal. CHANGELOG [6.7.20]
+    var w = syscall(0xF047, fd, buf, _win_send_chunk(n), 0);    # send
     if (w >= 0) { return w; }
     var e = _tn_win_sockerr();
     if (_tn_is_notsock(e) == 1) { return sys_write(fd, buf, n); }   # a pipe / file HANDLE
@@ -798,14 +819,78 @@ fn _tn_nosigpipe(ctx, fd): i64 {
     return 0;
 }
 
+# 1 when `e`, a default leaf's negative result, is -EINTR: the call was interrupted by a signal
+# before it moved a byte, and the same call is made again. Linux and Darwin (EINTR is 4 on both);
+# Windows and agnos raise no EINTR, so a -4 there is no interruption and is never retried. A
+# custom transport's -4 is the transport's own answer: its callers never ask this.
+# ⛔ 6.7.19 (issues/archived/2026-12-08-native-tls-io-and-nb-connect-fail-on-eintr.md) — WHY. With no
+# deadline the blocking loops below failed the ctx on -EINTR, and Linux never restarts a socket
+# call that SO_RCVTIMEO / SO_SNDTIMEO bounds: a stop/continue (job control, a debugger) or a
+# handler during a handshake, read or write ended the session for good. CHANGELOG [6.7.19]
+fn _tn_eintr(e): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (e == 0 - 4) { return 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (e == 0 - 4) { return 1; }
+    #endif
+    return 0;
+}
+
+# 1 when `e`, a default leaf's negative result on `fd` in direction `wr` (0 the read, whose timeout
+# is SO_RCVTIMEO; 1 the write, SO_SNDTIMEO), is the socket's own timeout expiring
+# (sock_set_recv_timeout / _send_timeout) rather than a failure: the read or write then ends
+# TLS_ERR_TIMEOUT, not TLS_ERR_IO (6.7.21's a10). A dead or reset socket is never this.
+#   POSIX    -EAGAIN (Linux 11, Darwin 35) on an fd whose status flags carry no O_NONBLOCK: a
+#            blocking socket answers it only when its timeout expires. A non-blocking socket's
+#            would-block stays a failure — the native transport needs a blocking socket.
+#   Windows  -WSAETIMEDOUT (10060) on a socket whose timeout for `wr` is armed
+#            (_tn_win_timeo_armed). Winsock gives that code two meanings: the timeout expired, or
+#            the connection dropped (a network failure, a peer that stopped answering). A socket
+#            with no timeout armed cannot time out, so there it is the dead connection and stays
+#            a failure, as Linux's ETIMEDOUT does. With one armed the code stays ambiguous and
+#            counts as the timeout. A non-blocking socket answers WSAEWOULDBLOCK (10035), which
+#            stays a failure.
+#   agnos    -11 on a tagged socket: the syscall peer's per-socket deadline expired with nothing
+#            read or sent (sock_recv's poll, sys_write's send loop); a closed or dead conn
+#            answers 0 or -1.
+# A custom transport's results are its own: its callers never ask this.
+# ⛔ 6.7.21 — WHY. Both were TLS_ERR_IO, the dead-socket answer, so a caller that armed a socket
+# timeout could not tell it from a dead connection (sandhi classified by elapsed time, and a slow
+# exchange the peer then reset read as a timeout).
+# Issue 2026-12-08-net-has-no-socket-timeout-getters; CHANGELOG [6.7.21]
+fn _tn_sock_timed_out(fd, e, wr): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (e != 0 - 10060) { return 0; }                # WSAETIMEDOUT
+    return _tn_win_timeo_armed(fd, wr);              # none armed: the connection dropped
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (e == 0 - 11) { return _agnos_is_sock_fd(fd); }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (e != 0 - _tn_eagain()) { return 0; }
+    var fl = sys_fcntl(fd, 3, 0);                    # F_GETFL
+    if (fl < 0) { return 0; }
+    if ((fl & _fd_o_nonblock()) != 0) { return 0; }  # a non-blocking socket's would-block
+    return 1;
+    #endif
+    #endif
+}
+
 # Read exactly `n` bytes from `fd` into `buf` (loops over partial reads) under ctx's deadline.
-# Returns n, TLS_ERR_TIMEOUT when the deadline passes first, or TLS_ERR_IO on EOF / error.
+# Returns n, TLS_ERR_TIMEOUT when the deadline passes first or the socket's own receive timeout
+# expires (_tn_sock_timed_out, 6.7.21), or TLS_ERR_IO on EOF / error. A default-transport read a
+# signal interrupted (_tn_eintr) is made again, after the deadline's wait when one is set.
 fn _tn_io_read_full(ctx, fd, buf, n): i64 {
     var dl = _tn_deadline(ctx);
     var rf = _tn_tx_read;
     var poll = 0;
+    var own = 0;
     if (rf == 0) {
         rf = &_tn_os_read;
+        own = 1;
         poll = _tn_can_poll();
         #ifdef CYRIUS_TARGET_AGNOS
         if (dl != 0) {
@@ -829,6 +914,10 @@ fn _tn_io_read_full(ctx, fd, buf, n): i64 {
             }
         }
         var r = fncall3(rf, fd, buf + got, n - got);
+        if (r < 0 && own == 1) {
+            if (_tn_eintr(r) == 1) { continue; }     # interrupted: read again (6.7.19)
+            if (_tn_sock_timed_out(fd, r, 0) == 1) { return TLS_ERR_TIMEOUT; }   # SO_RCVTIMEO (6.7.21)
+        }
         if (r <= 0) { return TLS_ERR_IO; }
         got = got + r;
     }
@@ -836,15 +925,19 @@ fn _tn_io_read_full(ctx, fd, buf, n): i64 {
 }
 
 # Write all `len` bytes of `buf` to `fd` (loops over partial writes) under ctx's deadline.
-# Returns len, TLS_ERR_TIMEOUT when the deadline passes first (an expired one before any I/O), or
-# TLS_ERR_IO — a peer that reset the connection included (no SIGPIPE: _tn_os_write).
+# Returns len, TLS_ERR_TIMEOUT when the deadline passes first (an expired one before any I/O) or
+# the socket's own send timeout expires (_tn_sock_timed_out, 6.7.21), or TLS_ERR_IO — a peer that
+# reset the connection included (no SIGPIPE: _tn_os_write). A default-transport write a signal
+# interrupted (_tn_eintr) is made again, as _tn_nb_write_all's.
 fn _tn_io_write_all(ctx, fd, buf, len): i64 {
     var dl = _tn_deadline(ctx);
     var wf = _tn_tx_write;
+    var own = 0;
     if (dl != 0) {
         if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
     }
     if (wf == 0) {
+        own = 1;
         if (_tn_nosigpipe(ctx, fd) < 0) { return TLS_ERR_IO; }
         if (dl != 0) {
             #ifdef CYRIUS_TARGET_AGNOS
@@ -863,6 +956,10 @@ fn _tn_io_write_all(ctx, fd, buf, len): i64 {
             if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
         }
         var w = fncall3(wf, fd, buf + sent, len - sent);
+        if (w < 0 && own == 1) {
+            if (_tn_eintr(w) == 1) { continue; }     # interrupted: write again (6.7.19)
+            if (_tn_sock_timed_out(fd, w, 1) == 1) { return TLS_ERR_TIMEOUT; }   # SO_SNDTIMEO (6.7.21)
+        }
         if (w <= 0) { return TLS_ERR_IO; }
         sent = sent + w;
     }

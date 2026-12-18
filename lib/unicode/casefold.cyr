@@ -86,6 +86,8 @@ fn _uc_fold_piece(idx) {
 # Records are <src u24 BE, 6 chars><dst u24 BE, 6 chars>. Sorted by src.
 # Returns the dst codepoint or `cp` unchanged on miss.
 
+# The simple (1:1) uppercase mapping of code point `cp`, or `cp` unchanged when it has none or is
+# out of range.
 fn unicode_to_upper(cp) {
     if (cp < 0) { return cp; }
     if (cp > 1114111) { return cp; }
@@ -106,6 +108,8 @@ fn unicode_to_upper(cp) {
     return cp;
 }
 
+# The simple (1:1) lowercase mapping of code point `cp`, or `cp` unchanged when it has none or is
+# out of range.
 fn unicode_to_lower(cp) {
     if (cp < 0) { return cp; }
     if (cp > 1114111) { return cp; }
@@ -126,6 +130,8 @@ fn unicode_to_lower(cp) {
     return cp;
 }
 
+# The simple (1:1) titlecase mapping of code point `cp`, or `cp` unchanged when it has none or is
+# out of range.
 fn unicode_to_title(cp) {
     if (cp < 0) { return cp; }
     if (cp > 1114111) { return cp; }
@@ -206,11 +212,10 @@ fn str_lower_unicode(s) {
     if (buf == 0) { return 0; }
     var oi = 0;
     var i = 0;
-    var cp_out = alloc(8);
-    if (cp_out == 0) { return 0; }
+    var cp_out[8];       # the decoded code point: a stack word (an alloc(8) per call). CHANGELOG [6.7.21]
     while (i < src_len) {
-        var consumed = _uc_decode_utf8(src, i, src_len, cp_out);
-        var cp = load64(cp_out);
+        var consumed = _uc_decode_utf8(src, i, src_len, &cp_out);
+        var cp = load64(&cp_out);
         var folded = unicode_to_lower(cp);
         oi = oi + _uc_emit_utf8(buf + oi, folded);
         i = i + consumed;
@@ -218,6 +223,8 @@ fn str_lower_unicode(s) {
     return str_new(buf, oi);
 }
 
+# Allocate a new Str whose contents are s with each codepoint simple-uppercased (the byte length
+# may differ from the input's). 0 when an allocation is refused.
 fn str_upper_unicode(s) {
     var src = str_data(s);
     var src_len = str_len(s);
@@ -225,11 +232,10 @@ fn str_upper_unicode(s) {
     if (buf == 0) { return 0; }
     var oi = 0;
     var i = 0;
-    var cp_out = alloc(8);
-    if (cp_out == 0) { return 0; }
+    var cp_out[8];       # the decoded code point: a stack word (an alloc(8) per call). CHANGELOG [6.7.21]
     while (i < src_len) {
-        var consumed = _uc_decode_utf8(src, i, src_len, cp_out);
-        var cp = load64(cp_out);
+        var consumed = _uc_decode_utf8(src, i, src_len, &cp_out);
+        var cp = load64(&cp_out);
         var folded = unicode_to_upper(cp);
         oi = oi + _uc_emit_utf8(buf + oi, folded);
         i = i + consumed;

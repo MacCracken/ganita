@@ -30,25 +30,21 @@
 # UTF-16LE command-line / environment construction
 # ================================================================
 
-# Append NUL-terminated cstr `src` to UTF-16LE buffer `wbuf` at byte offset
-# `woff` (ASCII zero-extend — each byte becomes a 2-byte little-endian wide
-# char; adequate for tool paths and flags). Returns the new byte offset.
+# Append NUL-terminated UTF-8 cstr `src` to a UTF-16LE command line or environment block `wbuf` at
+# byte offset `woff`: each well-formed UTF-8 sequence as its character, any other byte zero-extended
+# (`_win_put_char`, lib/syscalls_windows.cyr). A character never takes more units than bytes, so a
+# buffer sized from `strlen` holds it. Returns the new byte offset. 6.7.19: every byte was
+# zero-extended ("adequate for tool paths and flags"), so a non-ASCII path in a `cmd /s /c` line
+# named another file. The environment block (`_win_wenvblock_vec`) writes each entry through it
+# since 6.7.19's a13, so a cyrius child's getenv reads back the UTF-8 the parent set.
+# CHANGELOG [6.7.19]
 fn _w_append_cstr(wbuf, woff, src): i64 {
     var i = 0;
     while (load8(src + i) != 0) {
-        store8(wbuf + woff, load8(src + i));
-        store8(wbuf + woff + 1, 0);
-        woff = woff + 2;
-        i = i + 1;
+        woff = _win_put_char(wbuf, woff, src + i);
+        i = i + _win_u8_step(src + i);
     }
     return woff;
-}
-
-# Append a single space (U+0020) at woff. Returns the new offset.
-fn _w_append_space(wbuf, woff): i64 {
-    store8(wbuf + woff, 32);
-    store8(wbuf + woff + 1, 0);
-    return woff + 2;
 }
 
 # Write the two-byte wide NUL terminator at woff. Returns the new offset.
@@ -64,7 +60,7 @@ fn _w_terminate(wbuf, woff): i64 {
 # `_w_append_cstr` above does NOT bound-check — it stores until the source cstr's NUL —
 # so a FIXED buffer here is a heap overwrite waiting for a long enough path, and a
 # SILENT one. `_win_cmdline` (cbt/build.cyr) was changed from exactly this shape at
-# 6.6.5 for that reason, and `_win_wcmdline3` / `_win_wcmdline_vec` above have always
+# 6.6.5 for that reason, and `_win_wcmdline3` / `_win_wcmdline_vec` below have always
 # sized from their arguments; the two `cmd /s /c` builders in this file and the two in
 # cbt/build.cyr were the last fixed ones. `nchars` is the caller's own content; the
 # margin covers the literal `cmd /s /c ""`/`" < "`/`" > "` scaffolding.
@@ -171,55 +167,48 @@ fn _w_cmd_operand_bad(s): i64 {
     return 0;
 }
 
-# Build a writable UTF-16LE command line "cmd [arg1 [arg2]]" on the heap.
-# (CreateProcessW may modify lpCommandLine in place, so it must be writable
-# heap, never a read-only literal.) Returns the buffer pointer, 0 when the heap is exhausted
-# (6.6.10 — the three builders here stored through address 0 before; a 0 command line makes
-# CreateProcessW fail, so every verb reports a failed spawn).
+# The writable UTF-16LE command line for argv `cmd [arg1 [arg2]]` (an argument that is 0 is
+# absent, as in the POSIX `_exec3`): each one ONE argument to the child, quoted by
+# `_win_argv_wline`'s rules (lib/syscalls_windows.cyr; 6.7.19's a12 — they were space-joined
+# unquoted). CreateProcessW may modify lpCommandLine in place, so it is writable heap. 0 after a
+# named refusal, the heap's included (6.6.10): every verb checks for it and reports a
+# failed spawn without calling CreateProcessW, which faults on a NULL line (measured under wine:
+# a page fault in kernelbase, NULL program name and NULL line). CHANGELOG [6.7.19]
 fn _win_wcmdline3(cmd, arg1, arg2): i64 {
-    var total = strlen(cmd) + 1;
-    if (arg1 != 0) { total = total + strlen(arg1) + 1; }
-    if (arg2 != 0) { total = total + strlen(arg2) + 1; }
-    var wbuf = alloc((total + 1) * 2);
-    if (wbuf == 0) { return 0; }
-    var o = _w_append_cstr(wbuf, 0, cmd);
-    if (arg1 != 0) { o = _w_append_space(wbuf, o); o = _w_append_cstr(wbuf, o, arg1); }
-    if (arg2 != 0) { o = _w_append_space(wbuf, o); o = _w_append_cstr(wbuf, o, arg2); }
-    _w_terminate(wbuf, o);
-    return wbuf;
+    var av[24];
+    store64(&av, cmd);
+    var n = 1;
+    if (arg1 != 0) { store64(&av + n * 8, arg1); n = n + 1; }
+    if (arg2 != 0) { store64(&av + n * 8, arg2); n = n + 1; }
+    return _win_argv_wline(&av, n);
 }
 
-# Build a UTF-16LE command line from a vec of argv elements. `is_str` = 1 →
-# elements are Str fat-pointers (extract str_data); 0 → raw cstr. Elements
-# are space-joined. Returns the heap buffer pointer.
+# The writable UTF-16LE command line for a vec of argv elements: `is_str` = 1 → Str fat
+# pointers (str_data extracted), 0 → cstrs. Each element is ONE argument to the child
+# (`_win_argv_wline`; 6.7.19's a12 — they were space-joined unquoted, so "a b" arrived as two
+# arguments and "" as none). 0 after a named refusal, the heap's included (`_win_line_oom`).
+# CHANGELOG [6.7.19]
 fn _win_wcmdline_vec(args, is_str): i64 {
     var argc = vec_len(args);
-    var total = 0;
+    var av = alloc(argc * 8 + 8);
+    if (av == 0) { return _win_line_oom(); }
     var i = 0;
     while (i < argc) {
         var e = vec_get(args, i);
         if (is_str == 1) { e = str_data(e); }
-        total = total + strlen(e) + 1;
+        store64(av + i * 8, e);
         i = i + 1;
     }
-    var wbuf = alloc((total + 1) * 2);
-    if (wbuf == 0) { return 0; }
-    var o = 0;
-    var j = 0;
-    while (j < argc) {
-        var e = vec_get(args, j);
-        if (is_str == 1) { e = str_data(e); }
-        if (j > 0) { o = _w_append_space(wbuf, o); }
-        o = _w_append_cstr(wbuf, o, e);
-        j = j + 1;
-    }
-    _w_terminate(wbuf, o);
-    return wbuf;
+    return _win_argv_wline(av, argc);
 }
 
 # Build a UTF-16LE environment block from a vec of "KEY=VALUE" elements.
 # Format: each entry NUL-terminated, the whole block double-NUL-terminated.
 # Pass with CREATE_UNICODE_ENVIRONMENT (0x400). Returns the block pointer.
+# Each entry is written as its characters (`_w_append_cstr`), so a cyrius child's getenv reads the
+# UTF-8 the parent set (6.7.19's a13; each byte was zero-extended, `é` arriving as `Ã©`, and a byte
+# the ANSI code page has no character for lost). Sized by bytes: a character never takes more units.
+# CHANGELOG [6.7.19]
 fn _win_wenvblock_vec(env, is_str): i64 {
     var envc = vec_len(env);
     var total = 1;
@@ -415,12 +404,21 @@ fn proc_deadline_kills(): i64 { return _proc_deadline_kills; }
 var PROC_ETIMEDOUT = 110;
 var PROC_ECHILD = 10;
 
+# A deadline in ms as WaitForSingleObject's DWORD, at most 0xFFFFFFFE (~49.7 days): the call
+# passes only the low 32 bits, so a deadline of 2^32 + 500 ms waited 500 ms and
+# `cyrius.exe test --timeout 4294968` killed a 3 s test after 0.7 s. INFINITE (0xFFFFFFFF) stays
+# the callers' own spelling, never a wrapped value; 0 and below pass unchanged. CHANGELOG [6.7.20]
+fn _win_ms_dword(ms): i64 {
+    if (ms > 4294967294) { return 4294967294; }
+    return ms;
+}
+
 # Wait for process handle `h` (bounded by the deadline in force) and return its exit code;
 # -2 when the deadline ended it, -1 when the wait or GetExitCodeProcess failed (the code is
 # then UNKNOWN — never a guessed 0). Does not close `h`.
 fn _win_wait_handle(h): i64 {
     var ms = 4294967295;                          # INFINITE
-    if (_PROC_DEADLINE_MS > 0) { ms = _PROC_DEADLINE_MS; }
+    if (_PROC_DEADLINE_MS > 0) { ms = _win_ms_dword(_PROC_DEADLINE_MS); }
     var wr = syscall(61441, h, ms) & 4294967295;  # WaitForSingleObject
     var killed = 0;
     if (wr == 258) {                              # WAIT_TIMEOUT
@@ -542,7 +540,7 @@ fn _win_wait_timeout(pi, ms, killed_out): i64 {
     var hProcess = load64(pi + 0);
     var hThread = load64(pi + 8);
     store64(killed_out, 0);
-    var wr = syscall(61441, hProcess, ms) & 4294967295;   # WaitForSingleObject(hProcess, ms)
+    var wr = syscall(61441, hProcess, _win_ms_dword(ms)) & 4294967295;   # WaitForSingleObject(hProcess, ms)
     if (wr == 258) {                              # WAIT_TIMEOUT (0x102) → enforce deadline
         _win_end_tree(hProcess, 137);             # 6.6.10: its job (the tree), exit code 137
         wr = syscall(61441, hProcess, 4294967295) & 4294967295;   # INFINITE — reap
@@ -572,7 +570,7 @@ fn _win_wait_tree(pi, ms, killed_out): i64 {
     var hProcess = load64(pi + 0);
     store64(killed_out, 0);
     var tmo = 4294967295;                         # INFINITE
-    if (ms > 0) { tmo = ms; }
+    if (ms > 0) { tmo = _win_ms_dword(ms); }
     var wr = syscall(61441, hProcess, tmo) & 4294967295;
     if (wr == 258) {
         _win_end_tree(hProcess, 137);
@@ -643,12 +641,16 @@ fn _win_make_pipe(wr_out): i64 {
     return hRead;
 }
 
-# Drain a pipe read handle into buf (up to buflen). Returns bytes read.
+# Drain a pipe read handle into buf (up to buflen). Returns bytes read. Each ReadFile asks for at
+# most 1 GiB, as lib/io.cyr's _io_rw_chunk (this peer does not include io.cyr): its count is a
+# DWORD, so a `buflen` of 2^32 asked for 0 bytes and the capture ended empty. CHANGELOG [6.7.19]
 fn _win_drain(hRead, buf, buflen): i64 {
     var total = 0;
     var rgo = 1;
     while (rgo == 1) {
-        var n = sys_read(hRead, buf + total, buflen - total);
+        var want = buflen - total;
+        if (want > 1073741824) { want = 1073741824; }
+        var n = sys_read(hRead, buf + total, want);
         if (n <= 0) { rgo = 0; }
         else {
             total = total + n;
@@ -665,6 +667,7 @@ fn _win_drain(hRead, buf, buflen): i64 {
 # Run a command and wait for it. Returns Result(exit_code).
 fn run(cmd, arg1, arg2): Result {
     var wcmd = _win_wcmdline3(cmd, arg1, arg2);
+    if (wcmd == 0) { return Err(1); }             # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process(wcmd, 0, 0, &pi);
     if (ok == 0) { return Err(1); }
@@ -676,10 +679,11 @@ fn run(cmd, arg1, arg2): Result {
 
 # Run a command and capture stdout (+stderr) into buf. Returns Result(bytes).
 fn run_capture(cmd, arg1, arg2, buf, buflen): Result {
+    var wcmd = _win_wcmdline3(cmd, arg1, arg2);
+    if (wcmd == 0) { return Err(1); }             # refused, or out of memory: nothing ran
     var hWrite = 0;
     var hRead = _win_make_pipe(&hWrite);
     if (hRead == 0) { return Err(1); }
-    var wcmd = _win_wcmdline3(cmd, arg1, arg2);
     var pi[24];
     var ok = _win_create_process(wcmd, hWrite, 0, &pi);
     if (ok == 0) { syscall(3, hRead); syscall(3, hWrite); return Err(1); }
@@ -697,6 +701,7 @@ fn run_capture(cmd, arg1, arg2, buf, buflen): Result {
 # The handle is the "pid" token — pass it to wait_pid().
 fn spawn(cmd, arg1, arg2): Result {
     var wcmd = _win_wcmdline3(cmd, arg1, arg2);
+    if (wcmd == 0) { return Err(1); }             # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process_job(wcmd, 0, 0, &pi, 0);   # outlives us: no KILL_ON_JOB_CLOSE
     if (ok == 0) { return Err(1); }
@@ -730,6 +735,7 @@ fn getppid(): i64 { return 0; }
 fn exec_vec(args): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 0);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process(wcmd, 0, 0, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -746,10 +752,11 @@ fn exec_capture_status(args, buf, buflen, status_out): i64 {
     store64(status_out, 0 - 1);
     store64(status_out + 8, 0);
     if (vec_len(args) < 1) { return 0 - 1; }
+    var wcmd = _win_wcmdline_vec(args, 0);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var hWrite = 0;
     var hRead = _win_make_pipe(&hWrite);
     if (hRead == 0) { return 0 - 1; }
-    var wcmd = _win_wcmdline_vec(args, 0);
     var pi[24];
     var ok = _win_create_process(wcmd, hWrite, 0, &pi);
     if (ok == 0) { syscall(3, hRead); syscall(3, hWrite); return 0 - 1; }
@@ -777,7 +784,7 @@ fn exec_env(args, env): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 0);
     var wenv = _win_wenvblock_vec(env, 0);
-    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # out of memory (0 would mean "inherit the env")
+    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # refused / out of memory (a 0 env would mean "inherit")
     var pi[24];
     var ok = _win_create_process(wcmd, 0, wenv, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -792,6 +799,7 @@ fn exec_env(args, env): i64 {
 fn exec_vec_str(args): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 1);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process(wcmd, 0, 0, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -801,10 +809,11 @@ fn exec_vec_str(args): i64 {
 # Run command with Str args vec and capture stdout. Returns bytes read.
 fn exec_capture_str(args, buf, buflen): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
+    var wcmd = _win_wcmdline_vec(args, 1);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var hWrite = 0;
     var hRead = _win_make_pipe(&hWrite);
     if (hRead == 0) { return 0 - 1; }
-    var wcmd = _win_wcmdline_vec(args, 1);
     var pi[24];
     var ok = _win_create_process(wcmd, hWrite, 0, &pi);
     if (ok == 0) { syscall(3, hRead); syscall(3, hWrite); return 0 - 1; }
@@ -823,7 +832,7 @@ fn exec_env_str(args, env): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 1);
     var wenv = _win_wenvblock_vec(env, 1);
-    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # out of memory (0 would mean "inherit the env")
+    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # refused / out of memory (a 0 env would mean "inherit")
     var pi[24];
     var ok = _win_create_process(wcmd, 0, wenv, &pi);
     if (ok == 0) { return 0 - 1; }

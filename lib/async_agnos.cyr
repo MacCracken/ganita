@@ -379,12 +379,49 @@ fn async_wait_rw(rt, fd): i64 {
     return 0;
 }
 
-# v6.5.26 — one direction of a byte relay (agnos). The blocking read IS the wait on this
-# target, so this is the epoll body minus the park. Returns bytes WRITTEN, 0 on clean EOF.
+# The deadline parks (6.7.21): the same no-op park as async_wait_fd above — agnos has no reactor
+# and its reads block, so the task's next blocking read is the wait, with no deadline (the
+# epoll / kqueue / IOCP backends wake the task at `ms`). Present so a consumer written against
+# them links and runs here.
+fn async_wait_fd_ms(rt, fd, ms): i64 {
+    return 0;
+}
+# The no-op writable park with a deadline (see async_wait_fd_ms). 6.7.21.
+fn async_wait_writable_ms(rt, fd, ms): i64 {
+    return 0;
+}
+# The no-op read-or-write park with a deadline (see async_wait_fd_ms). 6.7.21.
+fn async_wait_rw_ms(rt, fd, ms): i64 {
+    return 0;
+}
+# 0: no park here ends at a deadline. 6.7.21.
+fn async_timed_out(rt): i64 {
+    return 0;
+}
+
+# v6.5.26 — one direction of a byte relay (agnos). The same contract as every backend
+# (lib/async.cyr states it): read once, then write what was read. The blocking read IS the wait on
+# this target, and so is the blocking write: agnos has no non-blocking fd (fd_set_nonblocking is
+# -38), so no write answers would-block and the stop at one (6.7.21's D3: a source that can be moved
+# back stops there, as sendfile does) never arises — every byte read is written before it returns:
+# a pipe write waits for room, a socket write for its send deadline. A short write (the deadline
+# passed, or the reader left) resumes at the remainder; an error is the answer; a write answering 0
+# is -EIO (-5). A send deadline (sock_set_send_timeout) ends the relay with an error, as on every
+# target: the write that moves nothing by it answers -EAGAIN (-11, as Linux's expired SO_SNDTIMEO;
+# -1 until 6.7.21's a23), so after at most two deadlines. Returns
+# the count relayed (= read), 0 at a clean EOF, or a negative error (after a partial write the
+# error only). 6.7.20's a16; it returned the bytes WRITTEN and lost the rest. CHANGELOG [6.7.21]
 fn async_relay_once(rt, rfd, wfd, buf, len): i64 {
     var n = sys_read(rfd, buf, len);
     if (n <= 0) { return n; }
-    return sys_write(wfd, buf, n);
+    var off = 0;
+    while (off < n) {
+        var w = sys_write(wfd, buf + off, n - off);
+        if (w < 0) { return w; }
+        if (w == 0) { return 0 - 5; }                   # EIO, as sock_send_all
+        off = off + w;                                  # short: resume at the remainder
+    }
+    return n;
 }
 
 # Run `fp(arg)` with a timeout (ms). Returns the function's result, or -1 when it did not finish

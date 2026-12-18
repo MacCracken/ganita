@@ -96,8 +96,9 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
     includes, so a test file's missing include fails instead of hiding behind `[deps].stdlib`.
   - **G-17 — a NaN argument comes back quiet from the `_cr` tier and `tanh_fast`** ✅: the binary64
     functions pass their kernel's result through a check that sets the quiet bit of a signalling
-    NaN (so each kernel's special-value rules stand: pow(+1, NaN) = 1), and `ganita_f64_tanh_fast`
-    quiets its NaN argument; the binary32 forms already widened, which quiets.
+    NaN (so each kernel's special-value rules stand: pow(+1, NaN) = 1, for a quiet NaN only from
+    1.5.1), and `ganita_f64_tanh_fast` quiets its NaN argument; the binary32 forms already widened,
+    which quiets.
   - **G-14 — `const` for the vendored constants** ✅: `scripts/vendor_crmath.py` writes the 57
     untyped scalars of `src/crmath_data.cyr` as `const`; every `_cr` result is unchanged (a hash
     over a million arguments per function, both data files).
@@ -138,6 +139,11 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
     `least_squares_into` and a public `mul_into`, each with its twin's bits and 0 bytes a call,
     and a size function per family (`eigen_sym_`, `svd_`, `pseudo_inv_`, `qr_` and
     `least_squares_scratch_bytes`). Public functions 137 → 151.
+- **1.5.1 — pow_cr and a signalling NaN (2026-12-18).** Toolchain 6.7.18 → **6.7.21**. The one open
+  filing closed: both `pow_cr` forms give a quiet NaN for pow(sNaN, ±0) and pow(+1, sNaN), which
+  G-17 (1.3.2) had left at the kernel's 1. A quiet NaN still gives 1, and no other result changes
+  ([ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md)'s 1.5.1 amendment). The MPFR sweep
+  `scripts/oracle/cr_verify.py`, broken since 1.3.2, runs again.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -230,7 +236,7 @@ release is additive.
 - **Special functions** — in scope, arriving when a second consumer needs them (*Scope decisions*
   below). They would take a 1.N.x line of their own, after 1.7.x's correctly rounded primitives.
 - **G-5 — `_f64_rem_pio2` is a stdlib-private dependency**
-  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.7.18 pin, and
+  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.7.21 pin, and
   cyrius's W2 notes say it must not become `private`. If cyrius ever restricts it, ganita needs a
   public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
   `F64_*` constants (*Upstream*).
@@ -261,14 +267,12 @@ Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3
   `f64_cos` to, whose kernels read F64_HALF and F64_ONE (`ganita_f32_sin` / `ganita_f32_cos`);
   and, on aarch64, the exp, ln, log2, exp2 and atan polyfills. A consumer that writes one still
   moves ganita's results there, although math_advanced's own reads are private consts from 1.3.1.
-  The fix is stdlib's: make them `const`. With G-5, `_f64_rem_pio2` is still a plain `fn` at
-  6.7.18.
-- **cyrius — re-fold ganita.** The toolchain's own `lib/ganita.cyr` is still 1.2.15 at 6.7.18: it
-  carries defects 1.3.1 fixes (lu's unchecked out-param; pow up to ~710 ulp off for |y| > 2^31
-  with x within 2^-20 of 1) and none of 1.3.0's or 1.3.1's additions, and it no longer compiles
-  beside 1.3.1's bundle (`GANITA_MAT_MAX_ELEMS`, a `const` from 1.3.1, is declared twice). Until a
-  fold takes 1.3.1, consumers vendor `dist/ganita.cyr` and leave `ganita` out of `[deps].stdlib`
-  (README, *Consuming*).
+  The fix is stdlib's: make them `const` (still `var`s at 6.7.21). With G-5, `_f64_rem_pio2` is
+  still a plain `fn` at 6.7.21.
+- **cyrius — re-fold ganita: done at cyrius 6.7.19**, whose `lib/ganita.cyr` is 1.5.0 (1.2.15 through
+  6.7.18), and 6.7.21's still is; 1.5.1 waits on the next fold. A consumer that needs a release
+  newer than its toolchain's fold vendors `dist/ganita.cyr` and leaves `ganita` out of
+  `[deps].stdlib` (README, *Consuming*).
 
 ## Scope decisions
 
@@ -297,7 +301,13 @@ Deliberately not in ganita, so that nobody adds them by accident:
 
 ---
 
-## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18)
+## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21)
+
+**1.5.1 moved it to `cyrius = "6.7.21"`**, with its one fix: the pin, then `cyrius lib sync --full
+--relock` (116 files, byte-identical to the 6.7.21 snapshot: 74 changed against 6.7.18, and
+`alloc_scope.cyr`, `heap.cyr` and `sort.cyr` new) and `cyrius deps --verify`. 1.5.0's own source was
+green on 6.7.21 first (10,829 assertions, format and lint clean), with no new error or warning.
+`_f64_rem_pio2` is still a plain `fn` in 6.7.21's `lib/math.cyr` (G-5).
 
 **1.3.0 moved it to `cyrius = "6.7.18"`** by the same sequence, before any source change: the pin,
 `cyrius deps`, `cyrius lib sync --full --relock` (113 files, 86 changed against 6.7.5, none added

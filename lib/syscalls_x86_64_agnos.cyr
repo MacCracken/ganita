@@ -767,13 +767,19 @@ fn sys_exit_group(code): i64 { return syscall(SYS_EXIT, code); }
 
 # Change the working directory — NOT IMPLEMENTED on agnos.
 #
-# agnos ring-3 has no cwd concept and no chdir number, so this returns
-# -ENOSYS (-38) rather than mis-dispatching to whatever occupies the Linux
-# number. An EXPLICIT stub is the point: without it a consumer calling
-# sys_chdir gets a link error on agnos only, which surfaces as "the stdlib
-# does not build for agnos" rather than "this call is unavailable here".
-# CHANGELOG [6.5.7]
+# This peer names no chdir number, so this returns -ENOSYS (-38) rather than
+# mis-dispatching to whatever occupies the Linux number. (agnos 1.57.18 gives
+# ring-3 a working directory with chdir #112 / getcwd #113; minting them here
+# waits on that tag: issues/2026-11-08-agnos-sys-chdir-getcwd-112-113-peer.md.)
+# An EXPLICIT stub is the point: without it a consumer calling sys_chdir gets
+# a link error on agnos only, which surfaces as "the stdlib does not build for
+# agnos" rather than "this call is unavailable here". CHANGELOG [6.5.7]
 fn sys_chdir(path): i64 { return 0 - 38; }
+
+# fchdir — agnos mints no fd-based fchdir number (its cwd calls are chdir #112 / getcwd #113 from
+# agnos 1.57.18, by path), so this declines with -ENOSYS (-38): an explicit stub so portable source
+# naming it compiles for agnos. CHANGELOG [6.7.20]
+fn sys_fchdir(fd): i64 { return 0 - 38; }
 
 # fchownat — NOT IMPLEMENTED on agnos. Returns -ENOSYS (-38).
 #
@@ -944,7 +950,8 @@ var AT_SYMLINK_NOFOLLOW = 256;   # 0x100
 var AT_REMOVEDIR = 512;          # 0x200
 
 # Write `count` bytes from `buf` to `fd` (fd 1/2 → console). Returns
-# bytes written, or -1. Same shape as Linux → portable. v6.2.3: a TAGGED
+# bytes written, or -1 (a tagged socket's send timeout: -11, below). Same
+# shape as Linux → portable. v6.2.3: a TAGGED
 # socket fd routes to sock_send(#48) over its conn_id (the TLS/HTTP write
 # path is byte-identical across targets — it just hands us a tagged fd).
 # ⭐ a4 = 0 IS PASSED EXPLICITLY (agnos 1.57.9): on a pipe a full ring then BLOCKS until a
@@ -955,6 +962,12 @@ var AT_REMOVEDIR = 512;          # 0x200
 # A TAGGED socket fd goes through _agnos_sock_send_all: sock_send#48 answers a committed count of
 # 0 after ~8 s with no ACK progress (agnos 1.57.7), which means "no progress so far", not an error — it is
 # retried under the socket's send deadline. CHANGELOG [6.6.7]
+# On a tagged socket fd: `count`, the partial count it sent, -11 (EAGAIN) when the socket's send
+# timeout (sock_set_send_timeout; the peer's 30 s default when none is set) passed with nothing
+# sent — Linux's answer for an expired SO_SNDTIMEO, and this peer's sys_read's for its receive
+# timeout — or -1: no conn, or the conn died with nothing sent.
+# ⛔ 6.7.21 (a23) — WHY. The send timeout was -1 here (6.7.20), a dead conn's answer, so a caller
+# could not tell the two apart. CHANGELOG [6.7.21]
 fn sys_write(fd, buf, count): i64 {
     if (_agnos_is_sock_fd(fd) == 1) {
         var c = _agnos_fd_conn(fd);
@@ -1321,6 +1334,36 @@ fn sys_mount(): i64 { return syscall(SYS_MOUNT); }
 # Unmount (stub today). Returns 0.
 fn sys_umount(): i64 { return syscall(SYS_UMOUNT); }
 
+# ── 6.7.20: agnos peers for Linux's fd-based mount API. agnos has no mount fds, so each is an
+# explicit -38/-ENOSYS stub, and — the v6.6.5 rule above — NO `SYS_*` Linux constant is minted:
+# 428-432 would issue whatever agnos call owns them. The constants a caller passes are named so
+# portable source compiles. CHANGELOG [6.7.20]
+# MountApi mirrors lib/syscalls_linux_common.cyr's (this peer is standalone).
+enum MountApi {
+    FSOPEN_CLOEXEC = 1;
+    FSMOUNT_CLOEXEC = 1;
+    FSCONFIG_SET_FLAG = 0;
+    FSCONFIG_SET_STRING = 1;
+    FSCONFIG_CMD_CREATE = 6;
+    MOUNT_ATTR_RDONLY = 1;
+    MOUNT_ATTR_NOSUID = 2;
+    MOUNT_ATTR_NODEV = 4;
+    MOUNT_ATTR_NOEXEC = 8;
+    MOVE_MOUNT_F_EMPTY_PATH = 4;
+    OPEN_TREE_CLONE = 1;
+    OPEN_TREE_CLOEXEC = 524288;
+}
+# Clone or open a mount as an fd. agnos has no mount fds.
+fn sys_open_tree(dfd, path, flags): i64 { return 0 - 38; }
+# Move or attach a mount. agnos has no mount fds.
+fn sys_move_mount(from_dfd, from_path, to_dfd, to_path, flags): i64 { return 0 - 38; }
+# Open a filesystem context. agnos has no filesystem contexts.
+fn sys_fsopen(fsname, flags): i64 { return 0 - 38; }
+# Configure a filesystem context. agnos has no filesystem contexts.
+fn sys_fsconfig(fd, cmd, key, value, aux): i64 { return 0 - 38; }
+# Make a detached mount of a filesystem context. agnos has no filesystem contexts.
+fn sys_fsmount(fd, flags, attr_flags): i64 { return 0 - 38; }
+
 # Read directory entries from `dir_fd` into `buf` (cap `bufsize`),
 # packed AgnosDirent records. Returns bytes written, 0 at end, or -1.
 fn sys_getdents(dir_fd, buf, bufsize): i64 { return syscall(SYS_GETDENTS, dir_fd, buf, bufsize); }
@@ -1400,7 +1443,16 @@ fn sys_fd_kind(fd): i64 {
 # The RECORD, in contrast, is compatible enough to share accessor names: agnos's frozen
 # 32-byte layout is f_bsize@0 / f_blocks@8 / f_bfree@16 / f_bavail@24, all u64 — the same
 # four fields the `Statfs` enum below publishes on every peer. CHANGELOG [6.6.6]
-fn sys_statfs(path, pathlen, buf): i64 { return syscall(SYS_STATFS, path, pathlen, buf); }
+# The record carries no inode counts, so the wrapper zeroes STATFS_FILES / STATFS_FFREE
+# (past the 32 bytes the kernel writes) before the call: they read 0, which is what Linux
+# reports for a filesystem that keeps no inode count, never stale stack bytes. ⚠ So `buf` must
+# be STATFS_BUFSZ bytes here too, the contract every peer states: a buffer sized to the 32-byte
+# record alone is too small since 6.7.20. CHANGELOG [6.7.20]
+fn sys_statfs(path, pathlen, buf): i64 {
+    store64(buf + STATFS_FILES, 0);
+    store64(buf + STATFS_FFREE, 0);
+    return syscall(SYS_STATFS, path, pathlen, buf);
+}
 
 # Filesystem statistics by DESCRIPTOR — NOT IMPLEMENTED on agnos. Returns -ENOSYS (-38).
 #
@@ -1425,17 +1477,27 @@ fn sys_fstatfs(fd, buf): i64 { return 0 - 38; }
 # the frozen 32-byte record documented above; STATFS_BUFSZ is the ecosystem-wide max (Darwin
 # needs 2168) so one `var buf[STATFS_BUFSZ]` compiles everywhere. agnos writes only the
 # first 32 bytes — the call has no length parameter, so a larger buffer is inert, not a risk.
+# STATFS_FILES / STATFS_FFREE sit past that record (sys_statfs zeroes them: agnos keeps no
+# inode count) and STATFS_FRSIZE is f_bsize, as on Darwin: the record has no fragment size.
+# CHANGELOG [6.7.20]
 enum Statfs {
     STATFS_BSIZE = 0;
     STATFS_BLOCKS = 8;
     STATFS_BFREE = 16;
     STATFS_BAVAIL = 24;
+    STATFS_FILES = 40;
+    STATFS_FFREE = 48;
+    STATFS_FRSIZE = 0;
     STATFS_BUFSZ = 2176;
 }
 
 # f_bsize at the right width for this target — u64 on agnos (see the frozen record above).
 # The macOS peer's is uint32, which is why callers must go through this rather than load64.
 fn statfs_bsize(buf): i64 { return load64(buf + STATFS_BSIZE); }
+
+# f_frsize — the fragment size `df` counts blocks in. agnos's record has none, so it is
+# f_bsize (STATFS_FRSIZE names the same field), as statfs_bsize reads it.
+fn statfs_frsize(buf): i64 { return statfs_bsize(buf); }
 
 # ⭐ v6.5.37 — `fork`#96: a second process resuming at the caller's own fork site. Returns the
 # child's pid to the parent and 0 to the child, -1 on failure — the POSIX shape.
@@ -1461,28 +1523,31 @@ fn statfs_bsize(buf): i64 { return load64(buf + STATFS_BSIZE); }
 # are none. A fork-per-connection loop wants that, not the single-pid poll.
 fn sys_fork(): i64 { return syscall(SYS_FORK); }
 
-# agnos has NO fstat-by-fd syscall — the kernel exposes only path-based
-# `sys_stat`#33 (there is no fstat number in the 0–63 table). fd→stat in
-# ring 3 cannot be synthesized portably, so this peer fails closed (-1),
-# mirroring `sys_access` below. A --agnos consumer linking `sys_fstat`
-# then gets a defined "unsupported" answer instead of a `ud2`/SIGILL.
-#   TOCTOU note: aegis's O_NOFOLLOW-then-fstat path returns -1 here; on
-#   --agnos it must gate that path (#ifndef CYRIUS_TARGET_AGNOS) or fall
-#   back to path-based `sys_stat` with the race documented.
-#   UPGRADE PATH: if agnos ever dispatches an fstat-by-fd syscall, replace
-#   the body with `syscall(SYS_FSTAT, fd, statbuf)` + a SYS_FSTAT const.
-# (issue 2026-06-30-agnos-sys-fstat-peer.md.)
-fn sys_fstat(fd, statbuf): i64 { return 0 - 1; }
+# agnos has NO fstat-by-fd syscall — the kernel exposes only the path-based
+# `sys_stat`#33 / `sys_lstat`#102 (no fstat number in its table), and fd→stat
+# cannot be synthesized in ring 3. So this wrapper has no route and declines
+# with -ENOSYS (-38), as every agnos wrapper with no route does (sys_fstatat,
+# sys_ioctl, sys_ppoll, the guide's rule; 6.7.20's a5): a --agnos consumer
+# linking `sys_fstat` gets a defined "no such call here" instead of a
+# `ud2`/SIGILL, and `statbuf` is left as it was.
+#   TOCTOU note: an O_NOFOLLOW-then-fstat path gets -38 here; on --agnos it
+#   gates that path (#ifndef CYRIUS_TARGET_AGNOS) or falls back to the
+#   path-based `sys_lstat` / `sys_stat` with the race documented.
+#   UPGRADE PATH: if agnos ever dispatches an fstat-by-fd syscall, the body
+#   becomes `syscall(SYS_FSTAT, fd, statbuf)` + a SYS_FSTAT const.
+# (issue 2026-06-30-agnos-sys-fstat-peer.md.) CHANGELOG [6.7.20]
+fn sys_fstat(fd, statbuf): i64 { return 0 - 38; }
 
-# agnos has no access(2). sigil's ~20 call sites all probe TPM / IMA /
-# secureboot / cert paths with mode=0 (F_OK), none of which exist on
-# agnos, and treat !=0 as absent — so report absent for every probe.
-# `mode` is ignored (agnos has no ring-3 permission model). Fail-closed:
-# a security probe that cannot confirm presence must report absent.
-# UPGRADE PATH (consumer needing existence-true on agnos): strlen(path),
-# then `syscall(SYS_STAT, path, len, scratch) == 0 ? 0 : -1` with a
-# ≥STAT_BUFSZ scratch buffer. (issue 2026-06-21 C2.)
-fn sys_access(path, mode): i64 { return 0 - 1; }
+# agnos has no access(2), so this wrapper has no route and declines with
+# -ENOSYS (-38) for every path and every `mode`, as every agnos wrapper with
+# no route does (6.7.20's a5). No probe answers "present": sigil's F_OK probes
+# (TPM / IMA / secureboot / cert paths) test the answer with `< 0` / `== 0` /
+# `!= 0`, so each reads absent — fail-closed, as a security probe that cannot
+# confirm presence must. agnos has no ring-3 permission model to ask `mode` of.
+# UPGRADE PATH (a caller needing existence on agnos): `sys_stat(path,
+# strlen(path), scratch)` with a ≥STAT_BUFSZ scratch buffer, 0 when it is 0.
+# (issue 2026-06-21 C2.) CHANGELOG [6.7.20]
+fn sys_access(path, mode): i64 { return 0 - 38; }
 
 # Rename `old`→`new` within one filesystem (4-arg: a4 rides r10 §1a).
 fn sys_rename(old, oldlen, new, newlen): i64 { return syscall(SYS_RENAME, old, oldlen, new, newlen); }
@@ -2693,7 +2758,8 @@ fn _agnos_sock_recv_block(conn_id, buf, n, tmo_us): i64 {
 # and returns the COMMITTED count — possibly 0 after ~8 s with no ACK progress (agnos 1.57.7) —
 # so a short count is retried from where it stopped, and a 0 is retried until the deadline
 # (`tmo_us`, re-armed whenever bytes move: it bounds a STALL, not the whole transfer). Returns
-# `n`, the partial count at the deadline or when the conn dies, or -1 if nothing was sent.
+# `n`, the partial count at the deadline or when the conn dies, -11 when the deadline passed with
+# nothing sent, or -1 when the conn died with nothing sent (6.7.21: both were -1).
 # ⚠ Before v6.6.7 the 0 went straight back to the caller, and tls_native's _tn_sock_write_all
 # aborts on `w <= 0`, so a live connection that merely stalled for 8 s was torn down.
 # This is _agnos_sock_send_dl's rearm=1 form — the sys_write route (6.6.7); since 6.7.11 each
@@ -2708,8 +2774,12 @@ fn _agnos_sock_send_all(conn_id, buf, n, tmo_us): i64 {
 #   rearm == 0 — `tmo_us` bounds the WHOLE transfer: never re-armed, and the clock is checked
 #                after a call that moved bytes too, so a peer that keeps ACKing a trickle cannot
 #                stretch it (a caller's absolute deadline — tls_native's, with tmo_us = the time left).
-# Same returns: `n`, the partial count at the deadline or when the conn dies, -1 if nothing was
-# sent. CHANGELOG [6.6.13]
+# Same returns: `n`, the partial count at the deadline or when the conn dies, -11 when the
+# deadline passed with nothing sent, -1 when the conn died with nothing sent. CHANGELOG [6.6.13]
+# ⛔ 6.7.21 — WHY -11. Both ends were -1, so a caller could not tell its send timeout from a dead
+# conn: native TLS reported an expired socket timeout as TLS_ERR_IO (6.7.21's a10). -11 is Linux's
+# answer for an expired SO_SNDTIMEO, and the read side's (_agnos_sock_recv_block) already.
+# CHANGELOG [6.7.21]
 # 6.7.11: each call is handed the TIME LEFT as its own ceiling — sock_send_dl#109 on a kernel that
 # has it (agnos 1.57.13) — so one call no longer runs past the deadline: a sock_send#48 call is
 # not interruptible and could block ~8 s before answering 0, which is how a rearm=0 deadline
@@ -2724,6 +2794,7 @@ fn _agnos_sock_send_dl(conn_id, buf, n, tmo_us, rearm): i64 {
     _agnos_dl_start(&dl, tmo_us);
     var left = _agnos_dl_whole_us(tmo_us);
     var sent = 0;
+    var expired = 0;
     while (sent < n) {
         var r = _agnos_sock_send_left(conn_id, buf + sent, n - sent, left);
         if (r < 0) { break; }               # conn gone / not ours
@@ -2734,15 +2805,16 @@ fn _agnos_sock_send_dl(conn_id, buf, n, tmo_us, rearm): i64 {
                 left = _agnos_dl_whole_us(tmo_us);
             } elif (sent < n) {
                 left = _agnos_dl_left_us(&dl);
-                if (left < 0) { break; }
+                if (left < 0) { expired = 1; break; }
             }
         } else {
             left = _agnos_dl_left_us(&dl);
-            if (left < 0) { break; }
+            if (left < 0) { expired = 1; break; }
         }
     }
     if (sent > 0) { return sent; }
     if (n <= 0) { return 0; }
+    if (expired == 1) { return 0 - 11; }    # the deadline, nothing sent (6.7.21)
     return 0 - 1;
 }
 

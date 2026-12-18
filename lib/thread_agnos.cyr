@@ -7,8 +7,9 @@
 # cyrius threads run SERIALLY here, mirroring the v6.0.53 Windows serial
 # fallback (later superseded by real Win32 threads) and the macOS
 # single-threaded thread_local model: thread_create runs the body INLINE and
-# returns before join; mutexes are no-ops (no contention on one thread);
-# channels are a plain FIFO ring (no lock). Consumers that use threads only for
+# returns before join; the mutex never waits and its cell records the hold
+# (lib/sync.cyr's agnos arm, CHANGELOG [6.7.21]); channels are a plain FIFO
+# ring (no lock). Consumers that use threads only for
 # throughput — sigil's crypto batch workers each write to a distinct "bank"
 # (bank 0 = main thread) — get CORRECT results, just unparallelized.
 #
@@ -114,9 +115,10 @@ fn thread_is_done(t): i64 {
 # Current thread id — the (single) process id on agnos.
 fn gettid(): i64 { return sys_getpid(); }
 
-# Mutex (MUTEX_SIZE + mutex_new/lock/unlock) now comes from lib/sync.cyr, whose
-# agnos branch is this same single-threaded no-op lock (8-byte cell, null-checked;
-# lock/unlock no-ops — there is never a contender). Moved to the single owner in
+# Mutex (MUTEX_SIZE + mutex_new/lock/unlock/trylock/timedlock) now comes from
+# lib/sync.cyr, whose agnos branch is the single-threaded lock (8-byte cell,
+# null-checked; it never waits — there is never a contender — and the cell records
+# the hold, lock 1 / unlock 0, CHANGELOG [6.7.21]). Moved to the single owner in
 # v6.3.44 (issue 2026-07-03-duplicate-mutex-fns-thread-vs-sync-stdlib); thread.cyr
 # includes sync.cyr at its top before routing here. The channel below uses it
 # unchanged (single-threaded → no lock needed anyway).

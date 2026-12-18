@@ -80,18 +80,17 @@ fn _thr_entry(ctl): i64 {
 # ⛔ The registry entry is claimed HERE, before the thread exists. If none can be had (every
 # entry is held and no chunk can be allocated), the thread is refused (0). It never starts on
 # another thread's slots, as a thread past the 64th live one did until 6.7.18. CHANGELOG [6.7.18]
+# The control block and the slot block come from lib/thread_local.cyr's `_tlocal_slab`, never
+# alloc(): the thread reads and writes both until it exits, and alloc_reset() would hand them to the
+# program's next allocation (the thread then stored its done word and its slots into the program's
+# memory). CHANGELOG [6.7.19]
 fn thread_create(fp, arg): i64 {
     alloc_init();
     _threads_active = 1;            # arm the shared-heap lock BEFORE the thread can run
-    var ctl = alloc(_THR_CTL);
+    var ctl = _tlocal_slab(_THR_CTL);
     if (ctl == 0) { return 0; }
-    var blk = alloc(_TLOCAL_MAX_SLOTS * 8);      # the const, as every slot store (6.7.9)
+    var blk = _tlocal_slab(_TLOCAL_MAX_SLOTS * 8);   # zeroed: a fresh thread sees zeroed slots (6.7.9's const)
     if (blk == 0) { return 0; }
-    var i = 0;
-    while (i < _TLOCAL_MAX_SLOTS) {  # a fresh thread must see zeroed slots
-        store64(blk + i * 8, 0);
-        i = i + 1;
-    }
     # The first thread_create runs while its caller is the only thread, so that caller is main.
     # A plain store: the new thread reads it after pthread_create, and no other thread exists yet.
     if (_tls_main == 0) { _tls_main = _thr_self(); }
@@ -181,12 +180,15 @@ fn _thr_register(): i64 {
 # The TLS header is carved from the TOP of the thread's own mapping (fresh anonymous pages read
 # zero, so its slots start zeroed), and the stack grows down from just below it — so
 # bsdthread_terminate's one unmap releases the stack and the slots together.
+# The control block comes from `_tlocal_slab`, never alloc(): the thread reads its map base and
+# size there after its body and hands them to bsdthread_terminate. After alloc_reset() those words
+# were the program's, and the thread unmapped whatever range they named. CHANGELOG [6.7.19]
 fn thread_create(fp, arg): i64 {
     alloc_init();
     if (_thr_register() < 0) { return 0; }
     if (_tls_gs_main() < 0) { return 0; }
     _threads_active = 1;            # arm the shared-heap lock BEFORE the thread can run
-    var ctl = alloc(_THR_CTL);
+    var ctl = _tlocal_slab(_THR_CTL);
     if (ctl == 0) { return 0; }
     var msize = _THR_STACK + _THR_GUARD;
     var base = syscall(SYS_MMAP, 0, msize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);

@@ -4,6 +4,61 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.1] — 2026-12-18 — pow_cr gives a quiet NaN for a signalling one; cyrius 6.7.21
+
+One filing closed: `ganita_f64_pow_cr` and `ganita_f32_pow_cr` answered 1 for pow(sNaN, ±0) and pow(+1, sNaN), where
+IEEE 754-2019 §9.2.1 gives a quiet NaN.
+- **Assertions:** **10,856** (was 10,829): 2,367 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64, on aarch64 (qemu) and as Windows PE, and the same counts pass in poison and
+  bounds-checked mode on x86_64.
+- **Public functions:** 151, unchanged, plus the 55 aliases (`cyrius coverage` 206/206). Word-boundary coverage
+  **308/308**: one new private helper, `_gcr_api_quiet32`, called by name.
+- **Bits:** only those two cases of the two `pow_cr` functions change. Every other result keeps 1.5.0's bits (the
+  differential below).
+- **Toolchain:** pin **6.7.18 → 6.7.21**, the latest release.
+
+### Fixed
+
+- **`pow_cr` no longer turns a signalling NaN into 1.** pow(x, ±0) = 1 and pow(+1, y) = 1 hold for a quiet NaN
+  operand; a signalling one gives a quiet NaN (IEEE 754-2019 §9.2.1, as glibc's `pow` does). The vendored kernel
+  answers both rules before it tests for a NaN, so 1.3.2's quieting of the kernel's result (roadmap G-17) never saw
+  one. `ganita_f64_pow_cr` now looks for a signalling operand under a result of 1, the only result that can hide it,
+  and returns that operand quieted, sign and payload kept: pow_cr(0x7FF0000000000001, +0) is 0x7FF8000000000001, was
+  0x3FF0000000000000. `ganita_f32_pow_cr` makes the same test on the binary32 bits, because widening quiets the NaN
+  before the binary64 pow could see it: pow_cr(0x7F800001, +0) is 0x7FC00001, was 0x3F800000. A quiet NaN still gives
+  1 there. Plain `ganita_f64_pow` and `ganita_f32_pow` do not change: they follow C99 Annex F, 1 for every NaN.
+  `src/crmath.cyr` and `src/crmath_data.cyr` do not change either. Filed as
+  `2026-12-09-pow-cr-gives-1-for-a-signaling-nan`, now archived; its repro went 5 → 0.
+- **`scripts/oracle/cr_verify.py` runs again.** From 1.3.2 it stopped at its first step, looking for `var` constants
+  that G-14 had made `const`; past that, it took the quieting of a signalling NaN, which the public names do and the
+  kernels under them do not, for a fast path that disagrees. Not shipped in `dist/`.
+
+### Added
+
+- **Tests.** 27 rows: both rules in both formats with exact bits, quiet NaNs and infinities as controls, two NaN
+  operands, typed binary32 arguments, the helper, and plain pow unchanged. Ten of them fail without the fix. The 1.3.2
+  rows that pinned pow_cr(1, sNaN) = 1 now pin the quiet NaN's 1. The fuzz harness holds `pow_cr` to a NaN for every
+  signalling operand, in both formats, and fails without the fix too (8 seeds: 2,236,163 calls, 9,311,752 checks,
+  digest 0xac13c72f1048557f, all unchanged). `mpfr_ref.py`'s `pow` follows the same rule, since MPFR has no signalling
+  NaN.
+- **Differential against 1.5.0.** 14,012,596 calls of both `pow_cr` forms, each with its plain twin (random patterns,
+  moderate pairs, results of exactly 1, and a signed grid of special values), hash the same before and after; the 204
+  calls inside the two rules went from 1 to a NaN, every one. A smaller run of the same program (1,062,596 calls) gives
+  one hash on x86_64, aarch64 and PE.
+
+### Changed
+
+- **cyrius 6.7.18 → 6.7.21.** `lib/` is the 116-file 6.7.21 snapshot (74 files changed; `alloc_scope.cyr`, `heap.cyr`
+  and `sort.cyr` are new) and `cyrius.lock` is re-locked. No source change was needed: 1.5.0's own source passes its
+  suites, format and lint checks on 6.7.21 with no warning. `lib/ganita.cyr`, the toolchain's fold, is now 1.5.0 (from
+  cyrius 6.7.19; it was 1.2.15).
+
+### Documentation
+
+- The NaN rules in `src/crmath_api.cyr`'s header and both `pow_cr` docs, an amendment to
+  [ADR 0006](docs/adr/0006-correctly-rounded-tier-is-opt-in.md), and the G-17 entries of the roadmap and `state.md` say
+  what a signalling NaN gives. README, the roadmap and `state.md` no longer say the toolchain folds 1.2.15.
+
 ## [1.5.0] — 2026-12-07 — an allocation-free form for everything that allocates
 
 The 1.5.x line, roadmap G-8 (F048): every linalg function that took working memory on each call, and `mul`, now
