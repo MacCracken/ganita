@@ -431,6 +431,24 @@ fn t_e_isnan32(x): i64 {
     return 0;
 }
 
+# 1 when the f64 bit pattern is a signaling NaN (bit 51 clear).
+fn t_e_issnan(x): i64 {
+    if ((x & 0x7FF8000000000000) == 0x7FF0000000000000 && (x & 0x0007FFFFFFFFFFFF) != 0) { return 1; }
+    return 0;
+}
+
+# 1 when the f32 bit pattern (low 32 bits) is a signaling NaN (bit 22 clear).
+fn t_e_issnan32(x): i64 {
+    if ((x & 0x7FC00000) == 0x7F800000 && (x & 0x003FFFFF) != 0) { return 1; }
+    return 0;
+}
+
+# The f32 bit pattern with a signaling NaN quieted.
+fn t_e_quiet32(x): i64 {
+    if (t_e_issnan32(x) == 1) { return x | 0x00400000; }
+    return x;
+}
+
 # 1 when all n words at p are finite.
 fn t_e_allfin(p, n): i64 {
     var i = 0;
@@ -2023,6 +2041,29 @@ fn t_e_twin(got, cr, ulps, what): i64 {
     return t_e_ok(t_e_ulps(got, cr) <= ulps, what);
 }
 
+# pow against pow_cr at (x, y): within 1 ulp, and NaN together, but for a signaling operand, where pow_cr is always
+# a NaN (IEEE 754-2019 9.2.1, from 1.5.1) and pow answers 1 for pow(x, +-0) and pow(+1, y) (C99 Annex F).
+fn t_e_pow_twin(x, y, p, pc): i64 {
+    if (t_e_issnan(x) == 0 && t_e_issnan(y) == 0) {
+        return t_e_twin(p, pc, 1, "f64_pow: more than 1 ulp from pow_cr");
+    }
+    t_e_mix(p);
+    if (t_e_isnan(pc) == 0) { return t_e_ok(0, "f64_pow_cr: not NaN for a signaling operand"); }
+    if (x == 0x3FF0000000000000 || (y & 0x7FFFFFFFFFFFFFFF) == 0) {
+        return t_e_ok(p == 0x3FF0000000000000, "f64_pow: pow(sNaN, +-0) or pow(+1, sNaN) is not 1");
+    }
+    return t_e_ok(t_e_isnan(p), "f64_pow: a signaling NaN lost");
+}
+
+# The binary32 pow_cr result r at (x, y): a NaN for a signaling operand (1.5.1), which the widening to its binary64
+# twin's argument quiets, so the twin's result tw may be 1 there; else the narrowed twin.
+fn t_e_pow_narrow(x, y, r, tw): i64 {
+    if (t_e_issnan32(x) == 1 || t_e_issnan32(y) == 1) {
+        return t_e_ok(t_e_isnan32(r), "f32_pow_cr: not NaN for a signaling operand");
+    }
+    return t_e_narrow(r, tw, "f32_pow_cr: not the narrowed twin");
+}
+
 # pow, hypot, tan, asin, acos, atan2, tanh and tanh_fast against pow_cr, hypot_cr, tan_cr, asin_cr, acos_cr,
 # atan2_cr and tanh_cr.
 fn t_e_fam_twins(n): i64 {
@@ -2038,7 +2079,7 @@ fn t_e_fam_twins(n): i64 {
         t_e_after("f64_pow");
         var pc = t_e_b(ganita_f64_pow_cr(x, y));
         t_e_after("f64_pow_cr");
-        t_e_twin(p, pc, 1, "f64_pow: more than 1 ulp from pow_cr");
+        t_e_pow_twin(x, y, p, pc);
         var h = ganita_f64_hypot(x, y);
         t_e_after("f64_hypot");
         var hc = t_e_b(ganita_f64_hypot_cr(x, y));
@@ -2199,7 +2240,7 @@ fn t_e_fam_cr(n): i64 {
         t_e_narrow(ganita_f32_acos_cr(xf), ganita_f64_acos_cr(xd), "f32_acos_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_asin_cr(xf), ganita_f64_asin_cr(xd), "f32_asin_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_atan2_cr(xf, yf), ganita_f64_atan2_cr(xd, yd), "f32_atan2_cr: not the narrowed twin");
-        t_e_narrow(ganita_f32_pow_cr(xf, yf), ganita_f64_pow_cr(xd, yd), "f32_pow_cr: not the narrowed twin");
+        t_e_pow_narrow(xf, yf, ganita_f32_pow_cr(xf, yf), ganita_f64_pow_cr(xd, yd));
         t_e_narrow(ganita_f32_hypot_cr(xf, yf), ganita_f64_hypot_cr(xd, yd), "f32_hypot_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_expm1_cr(xf), ganita_f64_expm1_cr(xd), "f32_expm1_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_log2_cr(xf), ganita_f64_log2_cr(xd), "f32_log2_cr: not the narrowed twin");
@@ -2402,7 +2443,8 @@ fn t_e_fam_f32(n): i64 {
         t_e_f32cr(ganita_f32_tan(a), ganita_f32_tan_cr(a), "f32_tan");
         t_e_f32cr(ganita_f32_atan(a), ganita_f32_atan2_cr(a, one32), "f32_atan");
         t_e_f32cr(ganita_f32_atan2(a, b), ganita_f32_atan2_cr(a, b), "f32_atan2");
-        t_e_f32cr(ganita_f32_pow(a, b), ganita_f32_pow_cr(a, b), "f32_pow");
+        # pow of the quieted operands: at a signaling one pow_cr is a NaN where pow may be 1 (t_e_pow_narrow checks it)
+        t_e_f32cr(ganita_f32_pow(a, b), ganita_f32_pow_cr(t_e_quiet32(a), t_e_quiet32(b)), "f32_pow");
         t_e_f32cr(ganita_f32_hypot(a, b), ganita_f32_hypot_cr(a, b), "f32_hypot");
         t_e_f32cr(ganita_f32_exp2(a), ganita_f32_pow_cr(two32, a), "f32_exp2");
         t_e_f32cr(ganita_f32_cbrt(a), t_e_n32(ganita_f64_cbrt(ad)), "f32_cbrt");

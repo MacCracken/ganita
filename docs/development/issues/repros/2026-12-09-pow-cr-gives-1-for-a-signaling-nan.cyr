@@ -1,0 +1,85 @@
+# ganita_f64_pow_cr and ganita_f32_pow_cr returned 1 for pow(sNaN, +-0) and pow(+1, sNaN), where IEEE 754-2019 9.2.1
+# gives a quiet NaN: the two rules that answer 1 whatever the other operand hold for a quiet NaN only. Filed with
+# docs/development/issues/archived/2026-12-09-pow-cr-gives-1-for-a-signaling-nan.md.
+#
+# Self-proving: the exit code is the number of rows below that come back wrong, 0 once fixed. The quiet-NaN rows, the
+# other operands and plain ganita_f64_pow (C99 Annex F, 1 at both) are controls, right before and after.
+#
+# Build and run from the ganita repo root:
+#   cyrius build docs/development/issues/repros/2026-12-09-pow-cr-gives-1-for-a-signaling-nan.cyr /tmp/powsnan
+#   /tmp/powsnan; echo "exit=$?"      # -> 5 on 1.5.0; 0 on 1.5.1
+#
+# 1.5.1: the verdict (each row's wanted bits and the exit code) was added; the calls and the output are the filing's.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "dist/ganita.cyr"
+
+fn pc(c) {
+    var b = c;
+    print(&b, 1);
+    return 0;
+}
+
+var wrong = 0;
+
+# Prints v, and counts it when it is not `want` (the bits of 1.5.1).
+fn hex(label, v, want) {
+    print(label, strlen(label));
+    print(" = 0x", 5);
+    var i = 60;
+    while (i >= 0) {
+        var d = (v >> i) & 15;
+        if (d < 10) { pc(48 + d); } else { pc(87 + d); }
+        i = i - 4;
+    }
+    pc(10);
+    if (v != want) { wrong = wrong + 1; }
+    return 0;
+}
+
+fn w64(b): f64 {
+    var r: f64 = 0.0;
+    store64(&r, b);
+    return r;
+}
+
+fn main() {
+    var snan: f64 = w64(0x7FF0000000000001);
+    var nsnan: f64 = w64(0xFFF4000000000ABC);
+    var qnan: f64 = w64(0x7FF8000000000001);
+    var z: f64 = 0.0;
+    var nz: f64 = -z;
+    var one: f64 = 1.0;
+    var two: f64 = 2.0;
+    var r: f64 = ganita_f64_pow_cr(snan, z);
+    hex("ganita_f64_pow_cr(sNaN 0x7FF0000000000001, +0)", load64(&r), 0x7FF8000000000001);
+    r = ganita_f64_pow_cr(nsnan, nz);
+    hex("ganita_f64_pow_cr(sNaN 0xFFF4000000000ABC, -0)", load64(&r), 0xFFFC000000000ABC);
+    r = ganita_f64_pow_cr(one, snan);
+    hex("ganita_f64_pow_cr(+1, sNaN 0x7FF0000000000001)", load64(&r), 0x7FF8000000000001);
+    r = ganita_f64_pow_cr(qnan, z);
+    hex("ganita_f64_pow_cr(qNaN 0x7FF8000000000001, +0)", load64(&r), 0x3FF0000000000000);
+    r = ganita_f64_pow_cr(one, qnan);
+    hex("ganita_f64_pow_cr(+1, qNaN 0x7FF8000000000001)", load64(&r), 0x3FF0000000000000);
+    r = ganita_f64_pow_cr(snan, two);
+    hex("ganita_f64_pow_cr(sNaN 0x7FF0000000000001, 2)", load64(&r), 0x7FF8000000000001);
+    r = ganita_f64_pow_cr(two, snan);
+    hex("ganita_f64_pow_cr(2, sNaN 0x7FF0000000000001)", load64(&r), 0x7FF8000000000001);
+    r = ganita_f64_exp_cr(snan);
+    hex("ganita_f64_exp_cr(sNaN 0x7FF0000000000001)", load64(&r), 0x7FF8000000000001);
+    hex("ganita_f64_pow(sNaN 0x7FF0000000000001, +0)", ganita_f64_pow(0x7FF0000000000001, 0), 0x3FF0000000000000);
+    hex("ganita_f64_pow(+1, sNaN 0x7FF0000000000001)", ganita_f64_pow(0x3FF0000000000000, 0x7FF0000000000001), 0x3FF0000000000000);
+    var fs: f32 = 0.0;
+    store32(&fs, 0x7F800001);
+    var fz: f32 = 0.0;
+    var f1: f32 = 1.0;
+    hex("ganita_f32_pow_cr(sNaN 0x7F800001, +0)", ganita_f32_pow_cr(fs, fz) & 0xFFFFFFFF, 0x7FC00001);
+    hex("ganita_f32_pow_cr(+1, sNaN 0x7F800001)", ganita_f32_pow_cr(f1, fs) & 0xFFFFFFFF, 0x7FC00001);
+    return wrong;
+}
+var rc = main();
+syscall(60, rc);

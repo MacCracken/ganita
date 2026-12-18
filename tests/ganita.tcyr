@@ -6988,7 +6988,8 @@ assert_eq(CV_R != 0 && ganita_mat_rows(CV_R) == 2 && ganita_mat_cols(CV_R) == 3,
 test_group("the _cr tier and tanh_fast return a NaN argument quieted (1.3.2)");
 # Roadmap G-17. Through 1.3.1 every binary64 _cr function and ganita_f64_tanh_fast returned a signalling NaN as
 # it was (hypot_cr aside); the binary32 forms widen, which quiets, and are pinned here too. Exact bits: sign and
-# payload kept, bit 51 (bit 22 in binary32) set. The kernels' special-value rules stand: pow(+1, NaN) = 1.
+# payload kept, bit 51 (bit 22 in binary32) set. The kernels' special-value rules stand (pow(+1, NaN) = 1 for a
+# quiet NaN); pow(+1, sNaN) is the NaN from 1.5.1, in the group below.
 var QN_S = 0x7FF0000000000123;
 var QN_SQ = 0x7FF8000000000123;
 var QN_T = 0xFFF4000000000456;
@@ -7019,7 +7020,7 @@ assert_eq(t_fbits(ganita_f64_atan2_cr(QN_S, QN_ONE)), QN_SQ, "f64 atan2_cr(sNaN,
 assert_eq(t_fbits(ganita_f64_atan2_cr(QN_ONE, QN_S)), QN_SQ, "f64 atan2_cr(1, sNaN) quieted");
 assert_eq(t_fbits(ganita_f64_atan2_cr(QN_S, QN_T)), QN_SQ, "f64 atan2_cr(sNaN, -sNaN): y's, quieted");
 assert_eq(t_fbits(ganita_f64_pow_cr(QN_S, QN_ONE)), QN_SQ, "f64 pow_cr(sNaN, 1) quieted");
-assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, QN_S)), QN_ONE, "f64 pow_cr(1, sNaN) = 1 (C99), unchanged");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, QN_Q)), QN_ONE, "f64 pow_cr(1, qNaN) = 1 (C99), unchanged");
 assert_eq(t_fbits(ganita_f64_hypot_cr(QN_S, QN_ONE)), QN_SQ, "f64 hypot_cr(sNaN, 1) quieted (1.3.1)");
 assert_eq(ganita_f64_tanh_fast(QN_S), QN_SQ, "f64 tanh_fast(sNaN) quieted");
 assert_eq(ganita_f64_tanh_fast(QN_Q), QN_Q, "f64 tanh_fast(qNaN) unchanged");
@@ -7048,8 +7049,52 @@ assert_eq(QN_S3 == 0x7FC00123 && QN_C3 == 0x7FC00123, 1, "f32 sincos_cr(sNaN): b
 assert_eq(ganita_f32_atan2_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 atan2_cr(sNaN, 1) quiet");
 assert_eq(ganita_f32_hypot_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 hypot_cr(sNaN, 1) quiet");
 assert_eq(ganita_f32_pow_cr(QN_S32, QN_ONE32), 0x7FC00123, "f32 pow_cr(sNaN, 1) quiet");
-assert_eq(ganita_f32_pow_cr(QN_ONE32, QN_S32), QN_ONE32, "f32 pow_cr(1, sNaN) = 1 (C99)");
+var QN_Q32 = 0x7FC00AAA;
+assert_eq(ganita_f32_pow_cr(QN_ONE32, QN_Q32), QN_ONE32, "f32 pow_cr(1, qNaN) = 1 (C99)");
 assert_eq(ganita_f32_tanh_fast(QN_S32), 0x7FC00123, "f32 tanh_fast(sNaN) quiet");
+
+test_group("pow_cr: a signalling NaN is not a 1 (1.5.1)");
+# IEEE 754-2019 §9.2.1: pow(x, ±0) = 1 and pow(+1, y) = 1 hold for a QUIET NaN operand; a signalling one gives a
+# quiet NaN. Through 1.5.0 both _cr forms gave 1 there (filed 2026-12-09). Exact bits: the operand's sign and
+# payload, quieted. Every other pair, and plain ganita_f64_pow (C99 Annex F), keeps 1.5.0's bits.
+var PS_NZ = 0x8000000000000000;         # patterns a bare literal would draw a warning for are bound first
+var PS_NS = 0xFFF4000000000ABC;
+var PS_S32 = 0x7F800001;
+var PS_NS32 = 0xFFA00ABC;
+var PS_LS32 = 0xFFBFFFFF;
+var PS_Q32 = 0x7FC00AAA;
+var PS_NQ32 = 0xFFC00AAA;
+var PS_INF32 = 0x7F800000;
+var PS_NZ32 = 0x80000000;
+assert_eq(t_fbits(ganita_f64_pow_cr(0x7FF0000000000001, 0)), 0x7FF8000000000001, "f64 pow_cr(sNaN, +0) quiet");
+assert_eq(t_fbits(ganita_f64_pow_cr(PS_NS, PS_NZ)), 0xFFFC000000000ABC, "f64 pow_cr(-sNaN, -0) quiet");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, 0x7FF0000000000001)), 0x7FF8000000000001, "f64 pow_cr(1, sNaN) quiet");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, QN_T)), 0xFFFC000000000456, "f64 pow_cr(1, -sNaN) quiet, sign kept");
+assert_eq(t_fbits(ganita_f64_pow_cr(0x7FF7FFFFFFFFFFFF, 0)), 0x7FFFFFFFFFFFFFFF, "f64 pow_cr(largest sNaN, 0)");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_Q, 0)), QN_ONE, "f64 pow_cr(qNaN, +0) = 1");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_Q | PS_NZ, PS_NZ)), QN_ONE, "f64 pow_cr(-qNaN, -0) = 1");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, QN_Q | PS_NZ)), QN_ONE, "f64 pow_cr(1, -qNaN) = 1");
+assert_eq(t_fbits(ganita_f64_pow_cr(0x7FF0000000000000, 0)), QN_ONE, "f64 pow_cr(+inf, 0) = 1: an infinity is no NaN");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_ONE, 0xFFF0000000000000)), QN_ONE, "f64 pow_cr(1, -inf) = 1");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_Q, QN_S)), QN_Q, "f64 pow_cr(qNaN, sNaN) = x's NaN, unchanged");
+assert_eq(t_fbits(ganita_f64_pow_cr(QN_S, QN_T)), QN_SQ, "f64 pow_cr(sNaN, -sNaN) = x's NaN, unchanged");
+assert_eq(ganita_f32_pow_cr(PS_S32, 0), 0x7FC00001, "f32 pow_cr(sNaN, +0) quiet");
+assert_eq(ganita_f32_pow_cr(PS_NS32, PS_NZ32), 0xFFE00ABC, "f32 pow_cr(-sNaN, -0) quiet, sign, payload kept");
+assert_eq(ganita_f32_pow_cr(QN_ONE32, PS_S32), 0x7FC00001, "f32 pow_cr(1, sNaN) quiet");
+assert_eq(ganita_f32_pow_cr(QN_ONE32, PS_LS32), 0xFFFFFFFF, "f32 pow_cr(1, -largest sNaN) quiet");
+assert_eq(ganita_f32_pow_cr(PS_Q32, 0), QN_ONE32, "f32 pow_cr(qNaN, +0) = 1");
+assert_eq(ganita_f32_pow_cr(QN_ONE32, PS_NQ32), QN_ONE32, "f32 pow_cr(1, -qNaN) = 1");
+assert_eq(ganita_f32_pow_cr(PS_INF32, PS_NZ32), QN_ONE32, "f32 pow_cr(+inf, -0) = 1");
+assert_eq(ganita_f32_pow_cr(QN_ONE32, PS_INF32), QN_ONE32, "f32 pow_cr(1, +inf) = 1");
+var PS_FX: f32 = PS_S32;
+var PS_FZ: f32 = 0.0;
+assert_eq(ganita_f32_pow_cr(PS_FX, PS_FZ), 0x7FC00001, "f32 pow_cr(sNaN, +0), typed arguments");
+assert_eq(_gcr_api_quiet32(QN_S32), 0x7FC00123, "_gcr_api_quiet32(sNaN): bit 22 set, payload kept");
+assert_eq(_gcr_api_quiet32(0xFFC00AAA), 0xFFC00AAA, "_gcr_api_quiet32(-qNaN) unchanged");
+assert_eq(_gcr_api_quiet32(0xFF800000), 0xFF800000, "_gcr_api_quiet32(-inf) unchanged");
+assert_eq(_gcr_api_quiet32(QN_ONE32), QN_ONE32, "_gcr_api_quiet32(1) unchanged");
+assert_eq(ganita_f64_pow(QN_S, 0), QN_ONE, "plain f64 pow(sNaN, 0) = 1 still (C99 Annex F)");
+assert_eq(ganita_f64_pow(QN_ONE, QN_S), QN_ONE, "plain f64 pow(1, sNaN) = 1 still");
 
 test_group("linalg: lu_solve, cholesky_solve and the unmoved inverse, watched for overflow (1.4.0)");
 # Roadmap G-9 and G-10. Through 1.3.2 these solved unwatched: a product or a component past DBL_MAX

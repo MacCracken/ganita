@@ -32,7 +32,8 @@ TARGET64 arguments per binary64 function and TARGET32 per binary32 function, eve
   binary32 tier (expm1f, log1pf, log2f, log10f, tanf, tanhf, hypotf), a near-midpoint screen of pairs for powf,
   atan2f and hypotf, and every midpoint argument of scripts/oracle/f32_midpoints.tsv (all 2^32 inputs of the
   one-argument functions) and of jantu's powf list.
-Each binary64 function gets the full result (the public name) compared with MPFR; the accurate path forced on
+Each binary64 function gets the full result (the public name) compared with MPFR (pow's reference gives a NaN for
+a signalling operand, IEEE 754-2019 §9.2.1); the accurate path forced on
 N_ACC of the arguments plus the special+hard section (`_gcr_cr_<f>_acc`; hypot: impetus's fixed-point slow path
 `_gcr_im_hypot_slow` called on the scaled operands as `_gcr_im_hypot` would); the fast path checked against the full
 result wherever its rounding test passes (hypot: phase 1, read off `_gcr_im_hypot_slow_calls`); and the same bits and
@@ -41,7 +42,9 @@ arguments, where the fast path's test fails, and a run in which the public name 
 fails (1.3.1: log2's and log10's random families had not reached it). Each binary32 function gets its bits against
 MPFR at 24 bits, the binary64 result it narrows against MPFR at 53, and the driver's midpoint test
 (`_gcr_f32_is_mid`) against this script's. The two-argument specials include signalling NaNs and NaN payloads, so the
-cross-target comparison sees which NaN each target returns (1.3.1: hypot's NaN pair).
+cross-target comparison sees which NaN each target returns (1.3.1: hypot's NaN pair). At a signalling operand only the
+public name is checked: it quiets that NaN (1.3.2) and settles pow's two rules that answer 1 (1.5.1), and the kernels
+under it do neither.
 
 The driver is generated into --work and built with `cyrius build` (any compiler warning fails it). Targets run one
 at a time (one qemu at a time), and every target must give the same bits and flags as the first. Stdlib only,
@@ -1798,7 +1801,7 @@ def limits(root):
     }
     data = (root / "src" / "crmath_data.cyr").read_text(encoding="utf-8")
     for name, w in got.items():
-        line = next(ln for ln in data.split("\n") if ln.startswith(f"var _GCR_CR_{name} = "))
+        line = next(ln for ln in data.split("\n") if ln.startswith(f"const _GCR_CR_{name} = "))
         vendored = int(line.split("=")[1].split(";")[0].strip(), 16)
         if vendored != w:
             raise SystemExit(f"cr_verify: _GCR_CR_{name} is {vendored:016x} in src/crmath_data.cyr, "
@@ -1826,6 +1829,11 @@ def same32(a, b):
     if a == b:
         return True
     return a >> 32 == 0 and (a & 0x7FFFFFFF) > 0x7F800000 and (b & 0x7FFFFFFF) > 0x7F800000
+
+
+def signalling(a):
+    """An operand of a (an argument, or a pair) is a signalling NaN."""
+    return any(mpfr_ref.is_snan(v) for v in (a if isinstance(a, tuple) else (a,)))
 
 
 def ref_of(ref, a):
@@ -1900,8 +1908,10 @@ def check64(work, targets, f, xs, acc, spans, t0, tally):
         got_acc, _, _ = run_probe(work, t, fid, 1, acc)
         t_run = time.time() - t1
         bad = [j for j in range(len(want)) if got[j] != want[j] and not same(got[j], want[j])]
-        bad_acc = [j for j in range(len(want_acc)) if got_acc[j] != want_acc[j] and not same(got_acc[j], want_acc[j])]
-        bad_fast = [j for j in range(len(want)) if flags[j // k] == 1 and gotf[j] != got[j]]
+        bad_acc = [j for j in range(len(want_acc)) if got_acc[j] != want_acc[j] and not same(got_acc[j], want_acc[j])
+                   and not signalling(acc[j // k])]
+        bad_fast = [j for j in range(len(want)) if flags[j // k] == 1 and gotf[j] != got[j]
+                    and not signalling(xs[j // k])]
         for j in bad[:5]:
             print(f"  MISMATCH {call(full, xs[j // k])}{out[j % k]} on {t}: got {got[j]:016x}, want {want[j]:016x}")
         for j in bad_acc[:5]:

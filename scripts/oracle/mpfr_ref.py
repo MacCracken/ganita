@@ -119,7 +119,20 @@ def atan(x): return _call(_F64, "atan", (x,))
 def tanh(x): return _call(_F64, "tanh", (x,))
 def atan2(y, x): return _call(_F64, "atan2", (y, x))
 def hypot(x, y): return _call(_F64, "hypot", (x, y))
-def pow(x, y): return _call(_F64, "pow", (x, y))
+
+
+def is_snan(x):
+    """x is a signalling binary64 NaN (Python keeps a NaN's bits)."""
+    b = bits(x)
+    return b & 0x7FF8000000000000 == 0x7FF0000000000000 and b & 0x0007FFFFFFFFFFFF != 0
+
+
+def pow(x, y):
+    """x^y with IEEE 754-2019 §9.2.1's NaN rule: pow(x, ±0) = 1 and pow(+1, y) = 1 hold for a quiet NaN only. MPFR has
+    one NaN, a quiet one, so a signalling operand is settled here: a NaN, whatever the other operand."""
+    if is_snan(x) or is_snan(y):
+        return math.nan
+    return _call(_F64, "pow", (x, y))
 
 
 def _need32(*xs):
@@ -186,6 +199,7 @@ def self_checks():
     assert bits(log(1.0)) == 0 and math.isnan(log(-1.0)) and log(0.0) == -math.inf and log(math.inf) == math.inf
     assert exp(-math.inf) == 0.0 and bits(exp(-0.0)) == bits(1.0) and math.isnan(exp(math.nan))
     assert pow(-1.0, math.inf) == 1.0 and pow(math.nan, 0.0) == 1.0 and pow(1.0, math.nan) == 1.0
+    assert math.isnan(pow(from_bits(0x7FF0000000000001), 0.0)) and math.isnan(pow(1.0, from_bits(0xFFF4000000000ABC)))
     assert bits(pow(-0.0, 3.0)) == bits(-0.0) and pow(-0.0, -1.0) == -math.inf and math.isnan(pow(-1.0, 0.5))
     assert pow(-1.0, 1.7976931348623157e308) == 1.0
     assert bits(acos(1.0)) == 0 and acos(-1.0) == math.pi and acos(0.0) == math.pi / 2 and math.isnan(acos(1.5))

@@ -26,6 +26,6 @@ Decisions about ganita — what we chose, the context, and the consequences we a
 | [0003](0003-tan-uses-stdlib-rem-pio2.md) | `ganita_f64_tan` reduces through stdlib math's private `_f64_rem_pio2` | Accepted |
 | [0004](0004-non-finite-input.md) | NaN and infinite input: refuse where a function judges the matrix, propagate where it carries values | Accepted (QR gap closed 1.3.0; amended 1.3.1, 1.4.1; last exceptions closed 1.4.0) |
 | [0005](0005-svd-is-jacobi-on-a-pivoted-qr.md) | The SVD is one-sided Jacobi on a column- and row-pivoted QR | Accepted |
-| [0006](0006-correctly-rounded-tier-is-opt-in.md) | The correctly rounded tier is opt-in `_cr` names, vendored from sibling tags | Accepted (amended 1.3.1) |
+| [0006](0006-correctly-rounded-tier-is-opt-in.md) | The correctly rounded tier is opt-in `_cr` names, vendored from sibling tags | Accepted (amended 1.3.1, 1.5.1) |
 | [0007](0007-tanh-fast-is-opt-in.md) | A fast tanh is a separate opt-in name; `ganita_f64_tanh` keeps its bits | Accepted (amended 1.3.1) |
 | [0008](0008-hot-loops-walk-pointers.md) | Hot loops walk pointers after the shape checks, in the accessors' order | Accepted |

@@ -1,6 +1,6 @@
 # 0006 — The correctly rounded tier is opt-in `_cr` names, vendored from sibling tags
 
-**Status**: Accepted (amended at 1.3.1, see the end)
+**Status**: Accepted (amended at 1.3.1 and 1.5.1, see the end)
 **Date**: 2026-12-07
 **Version**: 1.3.0
 
@@ -151,3 +151,13 @@ untyped.
   `scripts/vendor_crmath.py`, and `--check` verifies that record first: without the siblings it
   exits 0 only when the record matches (the tags are not re-read), and with them it also
   regenerates both files from the tags and compares them byte for byte. CI runs it from 1.3.1.
+
+## Amended at 1.5.1
+
+- **pow_cr and a signalling NaN.** pow(x, ±0) = 1 and pow(+1, y) = 1 hold for a quiet NaN operand only
+  (IEEE 754-2019 §9.2.1). The vendored kernel answers both before it tests for a NaN, so through 1.5.0
+  both `pow_cr` forms gave 1 for a signalling operand too. From 1.5.1 they return that operand
+  quieted, sign and payload kept. The test is in ganita's own `src/crmath_api.cyr`, not in the
+  vendored kernel, and the binary32 form makes it on the binary32 bits, because widening quiets the
+  NaN. Plain `ganita_f64_pow` and `ganita_f32_pow` keep 1: they follow C99 Annex F, which does not
+  tell the two kinds of NaN apart.
