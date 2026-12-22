@@ -1,6 +1,6 @@
 # 0006 — The correctly rounded tier is opt-in `_cr` names, vendored from sibling tags
 
-**Status**: Accepted (amended at 1.3.1 and 1.5.1, see the end)
+**Status**: Accepted (amended at 1.3.1, 1.5.1 and 1.5.2, see the end)
 **Date**: 2026-12-07
 **Version**: 1.3.0
 
@@ -63,7 +63,8 @@ typed value does not always cross by its bits (cyrius 6.7.18): a typed f64 given
 parameter is narrowed, rounded to the nearest binary32; a typed f32 given to an `f64` parameter is
 passed by its 32-bit pattern, not widened, and the compiler does not warn, so a typed-code port
 must widen with `f32_to` before calling a binary64 function. (1.3.0 said every value crossed by its
-bits; 1.3.1 corrects it here and in the module header, which spells the rules out.)
+bits; 1.3.1 corrects it here and in the module header, which spells the rules out. From cyrius 6.7.23
+the typed f32 is widened: the 1.5.2 amendment.)
 `ganita_f64_tanh_fast` and `ganita_f32_tanh_fast` ([ADR 0007](0007-tanh-fast-is-opt-in.md)) are
 untyped.
 
@@ -161,3 +162,13 @@ untyped.
   vendored kernel, and the binary32 form makes it on the binary32 bits, because widening quiets the
   NaN. Plain `ganita_f64_pow` and `ganita_f32_pow` keep 1: they follow C99 Annex F, which does not
   tell the two kinds of NaN apart.
+
+## Amended at 1.5.2
+
+- **A typed f32 is widened on its way into a binary64 function, from cyrius 6.7.23.** The compiler now
+  stores an f32 value into an `f64` slot (a parameter, a variable, a return) as the exact binary64
+  value, so `ganita_f64_exp_cr` of a typed f32 0.75 is RN(e^0.75), as with `f32_to`. Through cyrius
+  6.7.22 the 32-bit pattern was read as a binary64 and that call returned 1, with no warning. Nothing
+  in ganita changed: the parameters were `f64` already. `f32_to` gives the same value on every
+  toolchain, so code that must build on an older one keeps it. An untyped value still crosses by its
+  bits, and a binary32 function's i64 result is still a pattern, never to be bound to an f64.

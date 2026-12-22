@@ -103,12 +103,14 @@ arithmetic does. See [ADR 0004](../adr/0004-non-finite-input.md).
   pattern in an i64. An untyped value crosses that boundary by its bits, so ganita's
   bit-pattern style works (example 06 uses both styles), as long as a binary32 function
   gets an f32's pattern (`f32_from`): an f64's there is read by its low 32 bits. A typed
-  `f64` given to a binary32 function is narrowed, but a typed `f32` given to a binary64
-  function is read by its bits, not widened (`ganita_f64_exp_cr` of a typed f32 0.75
-  returns 1): `f32_to` it first. The compiler warns about none of these (cyrius 6.7.18).
-  A bare integer literal keeps its integer bits, and the compiler warns about only some:
-  a non-zero one below 2^52, such as `2` or a binary32 pattern like `0x3F800000`, but not
-  `0` or a binary64 pattern like `0x3FF0000000000000`; pass a variable instead. A binary64
+  `f64` given to a binary32 function is narrowed, and a typed `f32` given to a binary64
+  function is widened exactly, from cyrius 6.7.23. Through 6.7.22 that f32 was read by its
+  bits, with no warning (`ganita_f64_exp_cr` of a typed f32 0.75 returned 1); `f32_to` it
+  first where your code must build on an older toolchain. A bare integer literal keeps its
+  integer bits, and the compiler warns about most (6.7.23 on): in an `f32` parameter any
+  non-zero one, such as `2` or `0x3F800000`, but not an infinity's or a NaN's pattern; in
+  an `f64` one, a non-zero literal below 2^52, but not a binary64 pattern like
+  `0x3FF0000000000000`; pass a variable instead. A binary64
   result bound with a plain `var y` is an `f64`: passing it on keeps its bits, but
   arithmetic on it is binary64 (`y + 1` leaves y as it is), so integer work on the
   pattern starts from `load64(&y)`. `tanh_fast` is untyped in both formats: a typed `f64`

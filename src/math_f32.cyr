@@ -46,9 +46,10 @@
 # these params arrive as untyped i64 bit patterns". That last clause is the part that was
 # wrong: a param can simply BE typed. `fn f(a: f32, b: f32)` puts the incoming pattern in
 # an xmm lane as a single, `var s: f32 = a + b` emits the single-precision op, and
-# returning `s` as `i64` hands the pattern back. Only the RETURN type is still barred
-# (`fn f(): f32` -> "fn return type must be struct or i8/i16/i32/i64/.../f64"), and that
-# does not matter here because the bit pattern is the interchange form anyway.
+# returning `s` as `i64` hands the pattern back. The RETURN type stays i64: `fn f(): f32`
+# was refused through cyrius 6.7.22, and from 6.7.23, where it compiles, declaring it here
+# would turn a caller's untyped `var r = f(x)` into an f32 binding, whose `+` and `<` are
+# float operations. The bit pattern is this tier's interchange form.
 #
 # NATIVE VS WIDENED. For a SINGLE +, -, * or /, widen-compute-narrow is correctly rounded
 # — f64's 53 bits exceed 2*24+2, so double rounding cannot bite — so the two forms give the

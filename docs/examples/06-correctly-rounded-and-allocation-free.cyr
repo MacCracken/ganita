@@ -226,8 +226,8 @@ fn main(): i64 {
     # The binary32 functions take x: f32 and return the binary32 pattern in the
     # low 32 bits of an i64, like the rest of the f32 tier (example 05). A typed
     # f32 and an untyped pattern (f32_from) are accepted alike. A typed f32 given
-    # to a BINARY64 function, though, is read by its bits, not widened, and the
-    # compiler does not warn: f32_to it first.
+    # to a BINARY64 function is widened from cyrius 6.7.23; before that its bits
+    # were read, with no warning. f32_to first is right on both.
     println("");
     println("Correctly rounded in binary32:");
     var xf: f32 = 0.5;

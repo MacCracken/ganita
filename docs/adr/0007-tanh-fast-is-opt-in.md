@@ -82,7 +82,8 @@ unchanged. A caller that wants the speed opts in by name.
   an f64 binding, so its later arithmetic and comparisons would change meaning. Typing the binary32
   form would change no result for a bit-pattern caller (checked at all 2^32 patterns), but a non-zero
   integer literal passed to it, as ganita's own tests pass two, would then draw a compiler warning (at
-  cyrius 6.7.18 any non-zero literal below 2^52 in a typed slot does, nested in another call or not),
+  cyrius 6.7.18 any non-zero literal below 2^52 in a typed slot does, nested in another call or not;
+  from 6.7.23 an infinity's or a NaN's binary32 pattern in an f32 slot does not),
   which a warnings-as-errors build (ganita's gate among them) rejects. So a typed f64 given to
   `ganita_f32_tanh_fast` is read by its low 32 bits, not narrowed as `ganita_f32_tanh_cr` narrows it.
   The module header's calling convention says what a typed caller must pass. Typing the binary32

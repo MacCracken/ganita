@@ -20,7 +20,7 @@
 # CALLING CONVENTION. The binary64 functions are typed for typed-code ports: `x: f64` parameters and an `: f64`
 # return (`ganita_f64_sincos_cr`: `(f64, f64)`). The binary32 functions take `x: f32` parameters and return the
 # binary32 bit pattern in the low 32 bits of an i64, as the rest of ganita's f32 tier does (src/math_f32.cyr). How a
-# value crosses a typed boundary depends on its type (cyrius 6.7.18; none of these warns, bar small literals):
+# value crosses a typed boundary depends on its type (checked on cyrius 6.8.0; none of these warns, bar literals):
 # - An UNTYPED value crosses by its bits, so ganita's untyped bit-pattern style works unchanged: `var y =
 #   ganita_f64_exp_cr(xb)` with xb holding an f64's bit pattern gives the bits of RN(e^x). An untyped argument of a
 #   binary32 function must hold a binary32 pattern: an f64 pattern there is read by its low 32 bits.
@@ -31,12 +31,15 @@
 # - A typed F64 (a variable, a float literal, an f64 builtin's or an `: f64` function's result) given to an `: f32`
 #   parameter, or bound to an f32, is NARROWED: rounded to the nearest binary32, ties to even, as f32_from rounds.
 #   (A binary64 result narrowed so is rounded twice: for RN32 call the binary32 function.)
-# - A typed F32 given to an `: f64` parameter, or bound to an f64, is NOT widened: its 32-bit pattern is read as a
-#   binary64 (a tiny positive subnormal), so ganita_f64_exp_cr of a typed f32 0.75 returns 1. Widen with f32_to
-#   first. A binary32 function's i64 result is a bit pattern: bind it untyped or to an f32, never to an f64.
-# - A bare integer literal keeps its integer bits. The compiler warns for a non-zero one below 2^52, in an f32 or an
-#   f64 slot, nested in another call or not; 0 and a literal from 2^52 up (a binary64 pattern) pass silently.
-#   Pass a variable or a float expression.
+# - A typed F32 given to an `: f64` parameter, or bound to an f64, is WIDENED, exactly, from cyrius 6.7.23:
+#   ganita_f64_exp_cr of a typed f32 0.75 is RN(e^0.75). Through cyrius 6.7.22 its 32-bit pattern was read as a
+#   binary64 (a tiny positive subnormal) and that call returned 1, with no warning: code that must build there too
+#   widens with f32_to, the same value on both. A binary32 function's i64 result is a bit pattern, not a typed f32:
+#   bind it untyped or to an f32, never to an f64.
+# - A bare integer literal keeps its integer bits. From cyrius 6.7.23 the compiler warns for every non-zero one in an
+#   f32 slot but an infinity's or a NaN's pattern (0x7F800000), and in an f64 slot for a non-zero one below 2^52: 0
+#   and a binary64 pattern pass silently. (Before, 2^52 was the line in an f32 slot too.) Pass a variable or a float
+#   expression.
 # ganita_f64_tanh_fast and ganita_f32_tanh_fast (end of file) are UNTYPED, unlike their `_cr` twins: a typed f64
 # given to ganita_f32_tanh_fast is read by its low 32 bits, not narrowed, and ganita_f64_tanh_fast's result bound to
 # an f32 keeps its low 32 bits. tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
