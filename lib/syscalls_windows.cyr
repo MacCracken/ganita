@@ -525,6 +525,25 @@ fn _win_send_chunk(n): i64 {
     return n;
 }
 
+# One Winsock send of at most _win_send_chunk(len) bytes, asked again for half while Windows refuses
+# it WSAENOBUFS (10055), down to 64 KiB. The request is charged to the system commit whole (above), so
+# on a box near its commit limit 16 MiB was refused where a smaller one is taken: measured on cass at
+# ~1.9 GB commit free, net_rw_over_int_max.tcyr's S1 / S2 failed 10055 in 7 of 30 runs, and in two of
+# 6.8.0's release-gate runs. A short count is legal for every caller (sock_send_all, the TLS writer
+# and async_relay_once send the rest). Returns send's own result: the count, or SOCKET_ERROR (-1)
+# with WSAGetLastError still set for the caller to read. CHANGELOG [6.8.0]
+fn _win_send_nobufs(fd, buf, len): i64 {
+    if (_win_fd_aliases(fd) == 1) { return 0 - 9; }        # never a descriptor (6.7.16)
+    var n = _win_send_chunk(len);
+    var w = syscall(0xF047, fd, buf, _win_send_chunk(n), 0);     # send
+    while (w < 0 && n > 65536) {
+        if (_sw_wsa_err() != 0 - 10055) { return w; }       # only WSAENOBUFS is asked again
+        n = n / 2;
+        w = syscall(0xF047, fd, buf, _win_send_chunk(n), 0);
+    }
+    return w;
+}
+
 # Seek within `fd`. `whence`: 0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END.
 # Rerouted to kernel32!SetFilePointerEx (the 64-bit-capable form).
 # Returns the new offset, or a negative errno when the seek fails: -22
@@ -573,6 +592,22 @@ fn sys_chdir(path): i64 { return 0 - 38; }
 # fchdir — NOT WIRED on Windows, for sys_chdir's reason (no SetCurrentDirectoryW reroute).
 # Declines with -ENOSYS (-38). CHANGELOG [6.7.20]
 fn sys_fchdir(fd): i64 { return 0 - 38; }
+
+# symlinkat — no Windows equivalent: a descriptor here names no directory to resolve a path against.
+# sys_symlink makes a link by path. Declines with -ENOSYS (-38). CHANGELOG [6.7.22]
+fn sys_symlinkat(target, dirfd, linkpath): i64 { return 0 - 38; }
+
+# readlinkat — declines with -ENOSYS (-38), writing nothing: lib/io.cyr's xreadlink has the same
+# answer here (no route reads a reparse point). CHANGELOG [6.7.22]
+fn sys_readlinkat(dirfd, path, buf, bufsize): i64 { return 0 - 38; }
+
+# getcwd — NOT WIRED on Windows, for sys_chdir's reason (no GetCurrentDirectoryW reroute).
+# Declines with -ENOSYS (-38), writing nothing. CHANGELOG [6.7.22]
+fn sys_getcwd(buf, size): i64 { return 0 - 38; }
+
+# fchmodat2 — no Windows equivalent (no POSIX mode bits). Declines with -ENOSYS (-38).
+# CHANGELOG [6.7.22]
+fn sys_fchmodat2(dirfd, path, mode, flags): i64 { return 0 - 38; }
 
 # fchownat — no Windows equivalent (no POSIX uid/gid model). Declines with -ENOSYS (-38), as
 # sys_chdir does (6.7.20's D17). CHANGELOG [6.7.20]

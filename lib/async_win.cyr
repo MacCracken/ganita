@@ -776,10 +776,11 @@ fn _asw_relay_read(fd, buf, len): i64 {
 # Write up to `len` bytes to `fd`: send on a socket, WriteFile on any other HANDLE. The send asks
 # for at most 16 MiB (_win_send_chunk: Windows copies a send whole into kernel memory and refuses a
 # large one WSAENOBUFS, CHANGELOG [6.7.20]) — async_relay_once reads no more than that, so a
-# blocking send takes all it read; WriteFile at most 1 GiB (its DWORD, 6.7.19).
+# blocking send takes all it read, unless a WSAENOBUFS made _win_send_nobufs ask for less (6.8.0),
+# whose short count _asw_relay_write_all's loop writes out; WriteFile at most 1 GiB (its DWORD, 6.7.19).
 fn _asw_relay_write(fd, buf, len): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
-    var w = syscall(0xF047, fd, buf, _win_send_chunk(len), 0);    # send
+    var w = _win_send_nobufs(fd, buf, len);    # send; WSAENOBUFS asked again for half (6.8.0)
     if (w >= 0) { return w; }
     var e = _asw_wsa_err();
     if (_asw_notsock(e) == 1) { return sys_write(fd, buf, _asw_buf_len(len)); }
@@ -953,15 +954,24 @@ fn _async_send_task(ctx): i64 {
     if (load64(ctx + 40) == 0) {
         if (_win_fd_aliases(load64(ctx + 48)) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
         var rt = load64(ctx + 72);
-        store32(ctx + 80, _win_send_chunk(load64(ctx + 64)));    # WSABUF.len: 16 MiB at most (6.7.20)
-        store64(ctx + 88, load64(ctx + 56));             # WSABUF.buf
-        store64(ctx, 0); store64(ctx + 8, 0); store64(ctx + 16, 0); store64(ctx + 24, 0);
-        store64(ctx + 32, load64(rt + 40));
-        store64(ctx + 40, 1);
-        # WSASend(s, &WSABUF, 1, NULL, dwFlags=0, &overlapped=ctx, NULL)
-        var rc = syscall(0xF02A, load64(ctx + 48), ctx + 80, 1, 0, 0, ctx, 0);
-        if ((rc & 0xFFFFFFFF) != 0) {   # SOCKET_ERROR — a non-pending failure queues no completion; don't park
-            if ((syscall(0xF024) & 0xFFFFFFFF) != 997) { return 0 - 1; }   # not WSA_IO_PENDING
+        # WSABUF.len: 16 MiB at most (6.7.20). A send Windows refuses WSAENOBUFS (10055) is issued
+        # again for half, down to 64 KiB, as _win_send_nobufs does for a blocking send: the request
+        # is charged to the system commit whole (lib/syscalls_windows.cyr). CHANGELOG [6.8.0]
+        var sl = _win_send_chunk(load64(ctx + 64));
+        while (1) {
+            store32(ctx + 80, sl);
+            store64(ctx + 88, load64(ctx + 56));             # WSABUF.buf
+            store64(ctx, 0); store64(ctx + 8, 0); store64(ctx + 16, 0); store64(ctx + 24, 0);
+            store64(ctx + 32, load64(rt + 40));
+            store64(ctx + 40, 1);
+            # WSASend(s, &WSABUF, 1, NULL, dwFlags=0, &overlapped=ctx, NULL)
+            var rc = syscall(0xF02A, load64(ctx + 48), ctx + 80, 1, 0, 0, ctx, 0);
+            if ((rc & 0xFFFFFFFF) == 0) { break; }       # sent at once: the completion is queued
+            # SOCKET_ERROR — a non-pending failure queues no completion; don't park
+            var we = syscall(0xF024) & 0xFFFFFFFF;
+            if (we == 997) { break; }                    # WSA_IO_PENDING
+            if (we != 10055 || sl <= 65536) { return 0 - 1; }
+            sl = sl / 2;
         }
         _async_win_park(rt);
         return 0;

@@ -15,9 +15,17 @@
 #                     So do mutex_trylock / mutex_timedlock when they answer 1.
 #   - mutex_unlock(m) has RELEASE semantics: all writes made under the lock are
 #                     visible to the next acquirer before it observes the lock
-#                     free. On Linux/macOS this is an explicit atomic_fence
-#                     pairing; on Windows (x86_64 only) the `lock cmpxchg`
-#                     itself (lib/sync_windows.cyr's ⚠ note).
+#                     free.
+#   What provides it, by architecture (6.8.0):
+#   - x86_64 (Linux, macOS, Windows): atomic_cas itself. `lock cmpxchg` is a full
+#     barrier whether it swaps or not, and unlock's plain store of 0 after a failed
+#     one is a release under TSO. ⚠ No fence beside it: atomic_fence is an `mfence`,
+#     and the pair that stood here took the uncontended lock / unlock from 8 to 44 ns
+#     on a Ryzen 7 5800H and from 16 to 68 ns on a Ryzen AI 9 HX PRO 370.
+#   - aarch64 (Linux, macOS): atomic_cas is ldaxr / stlxr, and every acquire and
+#     release here adds an explicit atomic_fence (`dmb ish`) under
+#     #ifdef CYRIUS_ARCH_AARCH64.
+#   sync_mutex_three_state.sh axis 8 holds both halves. CHANGELOG [6.8.0]
 #   A mutex is one 8-byte cell (MUTEX_SIZE). mutex_new() returns a non-zero
 #   pointer (heap cell); callers may null-check it. A zeroed cell is a free lock.
 #
@@ -71,6 +79,14 @@ include "lib/atomic.cyr"
 include "lib/chrono.cyr"
 
 var MUTEX_SIZE = 8;
+
+# Make the MUTEX_SIZE bytes at `m` an unlocked mutex: 0 on every backend below. For a mutex inside
+# another block (a channel's, lib/thread.cyr), whose storage may hold an earlier owner's bytes. It
+# lives here so that this file stays the one owner of what a cell is. CHANGELOG [6.7.22]
+fn _mutex_cell_init(m): i64 {
+    store64(m, 0);
+    return 0;
+}
 
 #ifdef CYRIUS_TARGET_WIN
 include "lib/sync_windows.cyr"
@@ -126,7 +142,9 @@ fn mutex_new(): i64 {
 fn mutex_lock(m): i64 {
     # Fast path — free → held-without-waiters.
     if (atomic_cas(m, 0, 1) == 1) {
+        #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();   # acquire barrier
+        #endif
         return 0;
     }
     _mutex_wait(m, 0, 0);
@@ -136,7 +154,9 @@ fn mutex_lock(m): i64 {
 # Non-blocking acquire: 1 when it took the lock, 0 when it is held. One CAS, never a syscall.
 fn mutex_trylock(m): i64 {
     if (atomic_cas(m, 0, 1) == 1) {
+        #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();   # acquire barrier
+        #endif
         return 1;
     }
     return 0;
@@ -146,7 +166,9 @@ fn mutex_trylock(m): i64 {
 # first. Uncontended it is mutex_trylock's one CAS.
 fn mutex_timedlock(m, deadline_ns): i64 {
     if (atomic_cas(m, 0, 1) == 1) {
+        #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();   # acquire barrier
+        #endif
         return 1;
     }
     return _mutex_wait(m, 1, deadline_ns);
@@ -187,13 +209,17 @@ fn _mutex_wait(m, timed, deadline): i64 {
         atomic_cas(m, 1, 2);
         if (expired == 1 && atomic_load(m) == 2) { return 0; }
     }
+    #ifdef CYRIUS_ARCH_AARCH64
     atomic_fence();   # acquire barrier
+    #endif
     return 1;
 }
 
 # Release. Syscalls ONLY when the cell says a waiter may be parked.
 fn mutex_unlock(m): i64 {
+    #ifdef CYRIUS_ARCH_AARCH64
     atomic_fence();   # release barrier
+    #endif
     # A successful 1→0 proves the pre-value was 1: held, and nobody announced themselves.
     # Nothing to wake, so return without entering the kernel — this is the 392→48 ns.
     if (atomic_cas(m, 1, 0) == 1) { return 0; }

@@ -9,6 +9,7 @@
 # this file included neither. CHANGELOG [6.6.9]
 include "lib/fmt.cyr"
 include "lib/string.cyr"
+include "lib/fatal.cyr"   # the abort's exit (6.8.0)
 
 # Print "bounds: {msg} index {idx} >= len {len}\n" to stderr and abort.
 fn _bounds_fail(msg, mlen, idx, len): i64 {
@@ -20,16 +21,9 @@ fn _bounds_fail(msg, mlen, idx, len): i64 {
     var _lb[24]; var _ll = fmt_int_buf(len, &_lb);
     syscall(1, 2, &_lb, _ll);
     syscall(1, 2, "\n", 1);
-    # Portable abort: agnos exit=#0; else #60. v6.2.39 — was a bare
-    # syscall(60,1) that no-op'd on agnos (#60 undefined → -1), so a bounds
-    # violation FAILED-OPEN and continued past the bad index. Same guard as
-    # vec/str/hashmap/tagged _die.
-    #ifdef CYRIUS_TARGET_AGNOS
-    syscall(0, 1);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    syscall(60, 1);
-    #endif
+    # Exit 1 on every target, agnos included: lib/fatal.cyr's one fatal exit (CHANGELOG [6.8.0]). A bare
+    # syscall(60, 1) was another call on agnos, so a bounds violation ran on past the bad index. CHANGELOG [6.2.39]
+    _fatal_exit(1);
     return 0;
 }
 
@@ -38,16 +32,9 @@ fn _bounds_neg(msg, mlen): i64 {
     syscall(1, 2, "bounds: ", 8);
     syscall(1, 2, msg, mlen);
     syscall(1, 2, "\n", 1);
-    # Portable abort: agnos exit=#0; else #60. v6.2.39 — was a bare
-    # syscall(60,1) that no-op'd on agnos (#60 undefined → -1), so a bounds
-    # violation FAILED-OPEN and continued past the bad index. Same guard as
-    # vec/str/hashmap/tagged _die.
-    #ifdef CYRIUS_TARGET_AGNOS
-    syscall(0, 1);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    syscall(60, 1);
-    #endif
+    # Exit 1 on every target, agnos included: lib/fatal.cyr's one fatal exit (CHANGELOG [6.8.0]). A bare
+    # syscall(60, 1) was another call on agnos, so a bounds violation ran on past the bad index. CHANGELOG [6.2.39]
+    _fatal_exit(1);
     return 0;
 }
 

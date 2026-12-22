@@ -4,7 +4,8 @@
 # iso8601 writes a year outside 0000-9999 in ISO 8601's expanded form ("+10000-...", "-0001-...");
 # iso8601_parse's -1 error is also 1969-12-31T23:59:59Z, so iso8601_parse_ok carries a flag.
 # Includes its own definers (6.6.9): syscalls.cyr (clock_gettime; the agnos uptime/sleep
-# wrappers), alloc.cyr + string.cyr (the formatters), atomic.cyr (the init fence).
+# wrappers), alloc.cyr + string.cyr (the formatters), atomic.cyr (the init fence), str.cyr (the
+# string builder rfc3339_fmt appends to, 6.7.22).
 # v6.5.39: atomic.cyr, for the aarch64 release fence on the lazy-init publish below.
 # ⚠ MEASURED ZERO COST: alloc.cyr already pulls atomic.cyr and includes are once-only, so
 # adding this changed NOTHING — A/B on tests/tcyr/stdlib/chrono.tcyr is byte-identical on
@@ -16,138 +17,19 @@ include "lib/atomic.cyr"
 include "lib/syscalls.cyr"
 include "lib/alloc.cyr"
 include "lib/string.cyr"
+include "lib/str.cyr"
 
 var CLOCK_REALTIME = 0;
 var CLOCK_MONOTONIC = 1;
+var CLOCK_REALTIME_COARSE = 5;   # Linux: the wall clock as of the last tick (6.7.22)
 
-# Windows monotonic nanoseconds from QueryPerformanceCounter.
-#
-# ⛔ v6.6.5 — THE TWO ROUTES ARE SPELLED RAW HERE ON PURPOSE. The first cut of this bite
-# called `sys_qpc_ns()` from lib/syscalls_windows.cyr, which made chrono.cyr STOP BEING
-# SELF-SUFFICIENT: this file includes only atomic.cyr, every other clock arm in it is a
-# bare `syscall(...)` builtin, and a consumer whose `[deps] stdlib` lists "chrono" without
-# "syscalls" therefore stopped building for PE with `undefined function 'sys_qpc_ns'`.
-# Nothing in-repo caught it (every in-repo consumer pulls lib/syscalls.cyr) and the
-# vendoring closure cannot rescue it either — it derives its edges from
-# literal `include "lib/X.cyr"` lines, and there is no chrono→syscalls edge. Pinned by
-# tests/gates/toolchain/bench_timer_floor_measured.sh axis E, which
-# cross-builds a chrono-only consumer for PE. CHANGELOG [6.6.5].
-#
-# 0xF038 = 61496 → kernel32!QueryPerformanceCounter(LARGE_INTEGER*)
-# 0xF039 = 61497 → kernel32!QueryPerformanceFrequency(LARGE_INTEGER*)
-# Both return the Win32 BOOL and write a 64-bit count at the pointer argument.
-#
-# The ns conversion is SPLIT so it cannot overflow: a raw `count * 1e9` wraps i64 after
-# ~29 years of uptime at a 10 MHz counter. A non-positive frequency (impossible on any
-# supported Windows) falls back to GetTickCount64 × 1e6 — coarse beats wrong-scaled and
-# silent. Mirrors lib/syscalls_windows.cyr's sys_qpc_ns; the two are pinned to agree by
-# the same gate axis.
-var _chrono_qpf_hz = 0;
-#ifdef CYRIUS_TARGET_AGNOS
-var _chrono_agnos_ms40 = 0;   # 1 once #95 has answered < 0 — see clock_now_ns
-#endif
-fn _chrono_qpc_ns(): i64 {
-    #ifdef CYRIUS_TARGET_WIN
-    var c[16];
-    if (_chrono_qpf_hz == 0) {
-        store64(&c, 0);
-        syscall(61497, &c);                  # QueryPerformanceFrequency(&hz)
-        _chrono_qpf_hz = load64(&c);
-    }
-    if (_chrono_qpf_hz <= 0) {
-        return syscall(228, 1, &c) * 1000000;    # GetTickCount64 ms -> ns
-    }
-    store64(&c, 0);
-    syscall(61496, &c);                      # QueryPerformanceCounter(&count)
-    var t = load64(&c);
-    return (t / _chrono_qpf_hz) * 1000000000 + ((t % _chrono_qpf_hz) * 1000000000) / _chrono_qpf_hz;
-    #endif
-    return 0;
-}
-
-# Get current time in nanoseconds (monotonic clock).
-#
-# ⛔ v6.6.1 — AGNOS NOW READS #95 (uptime_us, rdtsc), NOT #40 (uptime_ms, timer_ticks).
-# A foreground `run` program on AGNOS executes with IF CLEARED — only /bin/agnsh gets IF=1 —
-# so the 100 Hz timer ISR never fires, `timer_ticks` never advances, and #40 is FROZEN for
-# that program's entire run. Anything timing itself with it measured exactly zero, forever,
-# with no error. #95 is read via rdtsc and needs no interrupts, so it is the only correct
-# monotonic source on that path.
-#
-# ⚠ The trap was already documented TWO FILES AWAY, above the wrapper this function did not
-# call (`lib/syscalls_x86_64_agnos.cyr`, sys_uptime_us): "*#95 is the only correct clock
-# there*". AGNOS's own ABI note records that it cost two iron burns on the 3D arc's rung-10
-# gate before it was understood. The general-purpose clock still walked into it for four
-# minors. Filed 2026-09-07 from sakshi's 2.5.0 P(-1) audit.
-#
-# v6.2.6 bound it to #40 and that was correct WHEN WRITTEN — #95 did not exist yet.
-# Resolution improves as a side effect: µs rather than the 10 ms tick.
-#
-# ⛔ #95 ANSWERS -1 WHEN TSC CALIBRATION WAS REFUSED, and that is PERMANENT for the boot (and
-# ALWAYS under mirshi, which does not emulate #95). Multiplying the sentinel gave -1000 ns and
-# clock_now_ms truncated it to exactly 0 — a clock that stood still, so every
-# `while (clock_now_ms() - t0 < N)` wait on such a boot spun forever. So: #95 first, and on
-# the first negative answer LATCH to #40 (since agnos 1.57.7 #40 rides the calibrated TSC and
-# on a refused boot it is ticks x10, degraded but advancing). The latch, not a per-call retry:
-# one ENOSYS line under mirshi instead of one per read, one syscall per read instead of two,
-# and it cannot jump BACKWARDS from ms-since-boot to µs-since-calibration on a TSC_SELFTEST
-# kernel where #95 can turn valid mid-run. An idempotent scalar every thread computes the
-# same way, like _chrono_qpf_hz above. ⚠ On agnos <= 1.57.6 a foreground program on a
-# refused boot has NO working clock at all (#40 is frozen at IF=0). CHANGELOG [6.6.7]
+# Get current time in nanoseconds (monotonic clock): lib/syscalls.cyr's sys_clock_monotonic_ns, which
+# carries each target's source and the reasons (agnos #95 / #40, the macOS reroutes, Windows QPC).
+# A program that needs only this read can include lib/syscalls.cyr alone. Until 6.7.22 the per-target
+# bodies were here, the Windows one spelled raw because this file did not include the syscall peer
+# (it has since 6.6.9). CHANGELOG [6.7.22]
 fn clock_now_ns(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    if (_chrono_agnos_ms40 == 0) {
-        var us = sys_uptime_us();
-        if (us >= 0) { return us * 1000; }
-        _chrono_agnos_ms40 = 1;
-    }
-    return sys_uptime_ms() * 1000000;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    var ts[16];
-    #ifdef CYRIUS_TARGET_MACOS
-    # v6.2.13 (issue 2026-06-16): the **arm64** Mach-O backend routes syscall(228)
-    # to libSystem `_clock_gettime_nsec_np(clock_id)`, which RETURNS the ns count
-    # in the return register — it does NOT fill the `&ts` timespec. So take the
-    # return value (ns) with the Darwin id; `&ts` is just the 3rd-arg placeholder
-    # the route expects.
-    # x86-macOS takes this SAME arm and is not "dead": since v6.5.16 EMACHO_CLOCK_X86 issues
-    # BSD gettimeofday and returns ns in rax — the same return-value contract. For clock id 0
-    # it is the timeval composed to ns (wall time, µs resolution); for EVERY other id, since
-    # 6.6.12, it is the mach_absolute_time gettimeofday copies out through its third argument,
-    # which is ns at Intel's 1:1 timebase — so this id-4 read is monotonic there too (until
-    # 6.6.12 the id was ignored and it was the REALTIME clock). It ALSO writes a timeval into
-    # `&ts` for every id, which is why nothing may read the buffer. This line read "x86-macOS
-    # does not route 228 → clock stays dead there; HELD" until 6.6.8; lib/bench.cyr's twin was
-    # corrected at 6.6.5.
-    # ⚠ The raw-228 contract across the reroutes is "returns the value; the buffer is
-    # unspecified": ns in the return register on both Macs (ms on PE, GetTickCount64), with
-    # arm64-macOS and PE never touching the buffer and x86-macOS filling a timeval. Portable
-    # code calls clock_now_ns() rather than spelling 228. CHANGELOG [6.6.8]
-    #
-    # ⚠ v6.6.5: id **4** (CLOCK_MONOTONIC_RAW → mach_continuous_time), not 6. Darwin's
-    # CLOCK_MONOTONIC (6) is `gettimeofday - boottime` in Apple's Libc
-    # (gen/clock_gettime.c) and its `clock_getres` is NSEC_PER_USEC — MICROSECOND
-    # resolution, which is the 1,000 ns tick measured on ecb and ach. lib/sakshi.cyr and
-    # src/backend/common/runtime.cyr `_prof_clock_ns` already passed 4. CHANGELOG [6.6.5].
-    return syscall(228, 4, &ts);
-    #endif
-    #ifdef CYRIUS_TARGET_WIN
-    # v6.6.5: QueryPerformanceCounter (PE reroutes 0xF038/0xF039), ~100 ns tick.
-    # v6.2.13 bound this to syscall(228) → kernel32!GetTickCount64, whose counter
-    # advances in **15 ms** steps — so every duration under 15 ms measured as 0 or as
-    # one whole tick, on every cyrius program on Windows. QPC is the monotonic source
-    # (since system start; never wraps in practice). Spelled raw in `_chrono_qpc_ns`
-    # above so this module stays self-sufficient — see the note there.
-    return _chrono_qpc_ns();
-    #endif
-    #ifndef CYRIUS_TARGET_MACOS
-    #ifndef CYRIUS_TARGET_WIN
-    syscall(228, CLOCK_MONOTONIC, &ts);
-    return load64(&ts) * 1000000000 + load64(&ts + 8);
-    #endif
-    #endif
-    #endif
+    return sys_clock_monotonic_ns();
 }
 
 # Get current time in milliseconds (monotonic)
@@ -158,8 +40,17 @@ fn clock_now_ms(): i64 {
 # Get current epoch seconds (wall clock). v6.2.3: agnos now has a real
 # wall clock via time_unix(#46, RTC-derived) — returns whole Unix seconds
 # (no sub-second), or 0 if the RTC is mid-update/unreadable (callers treat
-# 0 as "unknown", not epoch; sigil's _x509_in_window skips the cert window
-# when now==0). This is what tls_native's cert-validity check binds to.
+# 0 as "unknown", not epoch). ⚠ Never hand that 0 to a certificate check as the
+# time: to sigil's _x509_in_window it means "do not check the dates". Native TLS
+# reads the same sources itself (_tn_now_unix) and fails a verifying handshake
+# TLS_ERR_CLOCK on a 0. CHANGELOG [6.7.22]
+#
+# Linux reads CLOCK_REALTIME_COARSE: the wall time the kernel cached at its last tick (1 - 10 ms ago),
+# so the call never reads the clocksource, which costs about a microsecond on an HPET host. A whole
+# second cannot show the difference but at its edge: for up to one tick after a second begins this can
+# answer one second less than clock_epoch_ns() / 1000000000, which reads the exact clock.
+# cx keeps CLOCK_REALTIME: a cxvm before 6.7.22 serves every id but 0 from the MONOTONIC clock, so a
+# guest asking it for id 5 would get its host's uptime. CHANGELOG [6.7.22]
 fn clock_epoch_secs(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return sys_time_unix();
@@ -180,7 +71,12 @@ fn clock_epoch_secs(): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     #ifndef CYRIUS_TARGET_WIN
+    #ifdef CYRIUS_TARGET_CX
     syscall(228, CLOCK_REALTIME, &ts);
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    syscall(228, CLOCK_REALTIME_COARSE, &ts);
+    #endif
     return load64(&ts);
     #endif
     #endif
@@ -368,7 +264,7 @@ fn _chrono_init_mdays(): i64 {
     # ⚠ The reader is safe with a writer-side fence ONLY because it has an address
     # dependency on the published pointer (it loads `_chrono_mdays`, then loads through
     # it), which aarch64 honours. A flag publish with no such dependency needs an acquire
-    # on the reader too — which is why `lib/regex.cyr` is deliberately NOT fenced here.
+    # on the reader too.
     #ifdef CYRIUS_ARCH_AARCH64
     atomic_fence();
     #endif
@@ -555,46 +451,247 @@ fn iso8601_now(): i64 {
     return iso8601(clock_epoch_secs());
 }
 
-# Parse ISO-8601 "YYYY-MM-DDTHH:MM:SSZ" (bytes past the 19th are not read): stores its epoch
-# seconds at out and returns 1, or returns 0 when it does not parse (out unchanged). Any year
-# 0000-9999, before 1970 too. The form to use when -1 is a possible answer: -1 is
-# 1969-12-31T23:59:59Z, and also iso8601_parse's error. CHANGELOG [6.7.21]
-# A day the month does not have (2023-02-29, 2023-04-31) does not parse (day 00 never did): until
-# 6.7.21 the day was counted on from the month's first, so 2023-02-29 read as 2023-03-01 (a25).
-# Every digit field must hold digits (_chrono_rd answers -1 for any other byte): until 6.7.21
-# each byte was read as `byte - 48`, so a non-digit counted as a digit. That matters now that
-# iso8601 writes a year outside 0000-9999 with a sign: "+100001-01-01T00:00:00Z" would read as
-# the year -4900 at 01:00 instead of being refused. The separators are not checked, as before.
-fn iso8601_parse_ok(s, out): i64 {
-    var len = strlen(s);
-    if (len < 19) { return 0; }
-    # Parse digits
-    var yr = _chrono_rd(s, 0, 4);
-    var mo = _chrono_rd(s, 5, 2);
-    var dy = _chrono_rd(s, 8, 2);
-    var hr = _chrono_rd(s, 11, 2);
-    var mn = _chrono_rd(s, 14, 2);
-    var sc = _chrono_rd(s, 17, 2);
-    # Validate ranges (-1 is a field that held a non-digit)
+# Append the instant (secs, nanos) to the string builder `sb` as RFC 3339 in UTC:
+# "2026-11-14T10:00:00.123Z". The fraction is the shortest of 0, 3, 6 or 9 digits that loses nothing (the
+# form Rust's chrono serializes), or exactly `digits` of them (0 - 9, the rest cut off) when `digits`
+# is given. `nanos` counts forward from `secs`, before 1970 too: (-1, 500000000) is
+# "1969-12-31T23:59:59.5Z" with digits 1. A `nanos` of 1000000000 - 1999999999 on a second 59 is the leap
+# second after it, ":60", as rfc3339_parse reads one. Any epoch: a year outside 0000-9999 is
+# written in iso8601's expanded form, which rfc3339_parse reads with `relaxed`.
+# Returns 0, or -1 with nothing appended: a `nanos` or a `digits` outside those ranges, or a refused
+# allocation of the calendar's month table. CHANGELOG [6.7.22]
+fn rfc3339_fmt(sb, secs, nanos, digits = 0 - 1): i64 {
+    if (digits < 0 - 1) { return 0 - 1; }
+    if (digits > 9) { return 0 - 1; }
+    if (nanos < 0) { return 0 - 1; }
+    if (nanos > 1999999999) { return 0 - 1; }
+    var d[48];
+    if (_epoch_to_date_into(secs, &d) == 0) { return 0 - 1; }
+    var ns = nanos;
+    if (ns > 999999999) {
+        if (load64(&d + 40) != 59) { return 0 - 1; }
+        store64(&d + 40, 60);
+        ns = ns - 1000000000;
+    }
+    var fd = digits;
+    if (fd < 0) {
+        fd = 9;
+        if (ns % 1000 == 0) { fd = 6; }
+        if (ns % 1000000 == 0) { fd = 3; }
+        if (ns == 0) { fd = 0; }
+    }
+    var buf[48];                              # 29 for the longest date, 10 for ".nnnnnnnnn", the NUL
+    var p = _chrono_iso_write(&buf, &d) - 1;  # at the 'Z'
+    if (fd > 0) {
+        store8(&buf + p, 46);                 # '.'
+        var div = 100000000;
+        var k = 1;
+        while (k <= fd) {
+            store8(&buf + p + k, 48 + (ns / div) % 10);
+            div = div / 10;
+            k = k + 1;
+        }
+        p = p + fd + 1;
+        store8(&buf + p, 90);                 # 'Z'
+        store8(&buf + p + 1, 0);
+    }
+    str_builder_add_cstr(sb, &buf);
+    return 0;
+}
+
+# The index after any blanks (space, \t, \n, VT, FF, \r) at p[i ..n); i itself when `relaxed` is 0.
+fn _rfc3339_ws(p, n, i, relaxed): i64 {
+    if (relaxed == 0) { return i; }
+    var k = i;
+    while (k < n) {
+        var c = load8(p + k);
+        if (c != 32) {
+            if (c < 9) { return k; }
+            if (c > 13) { return k; }
+        }
+        k = k + 1;
+    }
+    return k;
+}
+
+# The two-digit field at p[i ..n), or -1 when two digits are not there.
+fn _rfc3339_d2(p, n, i): i64 {
+    if (i + 2 > n) { return 0 - 1; }
+    return _chrono_rd(p, i, 2);
+}
+
+# The index after the byte c at p[i ..n), blanks round it skipped when `relaxed`; -1 when c is not there.
+fn _rfc3339_lit(p, n, i, c, relaxed): i64 {
+    var k = _rfc3339_ws(p, n, i, relaxed);
+    if (k >= n) { return 0 - 1; }
+    if (load8(p + k) != c) { return 0 - 1; }
+    return _rfc3339_ws(p, n, k + 1, relaxed);
+}
+
+# The time zone at p[i ..n): stores the seconds east of UTC at `off` and returns the index after it, or
+# -1. Z, z and (+|-)HH:MM; with `relaxed` also UTC in any case, and the colon may be missing or blank.
+fn _rfc3339_zone(p, n, i, off, relaxed): i64 {
+    if (i >= n) { return 0 - 1; }
+    var c = load8(p + i);
+    store64(off, 0);
+    if (c == 90 || c == 122) { return i + 1; }              # Z z
+    if (c != 43 && c != 45) {                               # + -
+        if (relaxed == 0 || i + 3 > n) { return 0 - 1; }
+        if ((c | 32) != 117) { return 0 - 1; }              # u t c
+        if ((load8(p + i + 1) | 32) != 116) { return 0 - 1; }
+        if ((load8(p + i + 2) | 32) != 99) { return 0 - 1; }
+        return i + 3;
+    }
+    var oh = _rfc3339_d2(p, n, i + 1);
+    if (oh < 0 || oh > 23) { return 0 - 1; }
+    var k = _rfc3339_lit(p, n, i + 3, 58, relaxed);         # ':'
+    if (k < 0) {
+        if (relaxed == 0) { return 0 - 1; }
+        k = _rfc3339_ws(p, n, i + 3, relaxed);
+    }
+    var om = _rfc3339_d2(p, n, k);
+    if (om < 0 || om > 59) { return 0 - 1; }
+    var east = oh * 3600 + om * 60;
+    if (c == 45) { east = 0 - east; }
+    store64(off, east);
+    return k + 2;
+}
+
+# Parse the n bytes at p as an RFC 3339 date-time: stores the epoch seconds at secs_out and the
+# nanoseconds at nanos_out and returns 1, or returns 0 with both unchanged when the text is not one.
+# The whole text must parse; no NUL is needed and nothing past n is read.
+#
+# Strict (the default): YYYY-MM-DD, T or t, HH:MM:SS, an optional fraction of any length (the first nine
+# digits kept), then Z, z or an offset +HH:MM / -HH:MM, which is applied: 12:34:56+01:00 is 11:34:56Z.
+# `relaxed` (non-zero) also reads these forms, which Rust's chrono reads: a space for the T, ASCII blanks
+# round the fields and the whole text, an offset +HHMM, UTC for Z, and the expanded year (a sign and
+# 4 - 12 digits) iso8601 and rfc3339_fmt write outside 0000-9999. chrono reads a few more (a one-digit
+# field, U+2212 for an offset's minus); rfc3339_parse does not.
+#
+# nanos is 0 - 999999999 and counts forward from secs, before 1970 too. A leap second (:60, in any
+# minute) is second 59 with 1000000000 added to nanos, chrono's form: an epoch second has no 60.
+# A day its month does not have and a field out of range are refused. One parser: iso8601_parse_ok and
+# iso8601_parse call it. issues/archived/2026-11-14-chrono-rfc3339-has-no-fraction-or-offset.md,
+# CHANGELOG [6.7.22]
+fn rfc3339_parse(p, n, secs_out, nanos_out, relaxed = 0): i64 {
+    var i = _rfc3339_ws(p, n, 0, relaxed);
+    # the year
+    var neg = 0;
+    var yw = 4;
+    if (relaxed != 0 && i < n) {
+        var sign = load8(p + i);
+        if (sign == 43 || sign == 45) {
+            neg = sign == 45;
+            i = i + 1;
+            yw = 0;
+            while (i + yw < n && _chrono_rd(p, i + yw, 1) >= 0) { yw = yw + 1; }
+            if (yw < 4 || yw > 12) { return 0; }
+        }
+    }
+    if (i + yw > n) { return 0; }
+    var yr = _chrono_rd(p, i, yw);
     if (yr < 0) { return 0; }
-    if (mo < 1) { return 0; }
-    if (mo > 12) { return 0; }
-    if (dy < 1) { return 0; }
-    if (dy > _chrono_mlen(yr, mo)) { return 0; }
-    if (hr < 0) { return 0; }
-    if (hr > 23) { return 0; }
-    if (mn < 0) { return 0; }
-    if (mn > 59) { return 0; }
-    if (sc < 0) { return 0; }
-    if (sc > 59) { return 0; }
-    store64(out, _chrono_ymd_to_epoch_secs(yr, mo, dy, hr, mn, sc));
+    if (neg == 1) { yr = 0 - yr; }
+    # -MM-DD
+    i = _rfc3339_lit(p, n, i + yw, 45, relaxed);
+    if (i < 0) { return 0; }
+    var mo = _rfc3339_d2(p, n, i);
+    if (mo < 1 || mo > 12) { return 0; }
+    i = _rfc3339_lit(p, n, i + 2, 45, relaxed);
+    if (i < 0) { return 0; }
+    var dy = _rfc3339_d2(p, n, i);
+    if (dy < 1 || dy > _chrono_mlen(yr, mo)) { return 0; }
+    i = i + 2;
+    # T t, or a space
+    if (i >= n) { return 0; }
+    var t = load8(p + i);
+    if (t != 84 && t != 116) {
+        if (relaxed == 0 || t != 32) { return 0; }
+    }
+    i = _rfc3339_ws(p, n, i + 1, relaxed);
+    # HH:MM:SS
+    var hr = _rfc3339_d2(p, n, i);
+    if (hr < 0 || hr > 23) { return 0; }
+    i = _rfc3339_lit(p, n, i + 2, 58, relaxed);
+    if (i < 0) { return 0; }
+    var mn = _rfc3339_d2(p, n, i);
+    if (mn < 0 || mn > 59) { return 0; }
+    i = _rfc3339_lit(p, n, i + 2, 58, relaxed);
+    if (i < 0) { return 0; }
+    var sc = _rfc3339_d2(p, n, i);
+    if (sc < 0 || sc > 60) { return 0; }
+    i = i + 2;
+    # .fraction
+    var ns = 0;
+    if (i < n && load8(p + i) == 46) {
+        var fd = 0;
+        i = i + 1;
+        while (i < n) {
+            var g = _chrono_rd(p, i, 1);
+            if (g < 0) { break; }
+            if (fd < 9) { ns = ns * 10 + g; }
+            fd = fd + 1;
+            i = i + 1;
+        }
+        if (fd == 0) { return 0; }
+        while (fd < 9) {
+            ns = ns * 10;
+            fd = fd + 1;
+        }
+    }
+    if (sc == 60) {
+        sc = 59;
+        ns = ns + 1000000000;
+    }
+    # the zone, then the end
+    var off = 0;
+    i = _rfc3339_zone(p, n, _rfc3339_ws(p, n, i, relaxed), &off, relaxed);
+    if (i < 0) { return 0; }
+    if (_rfc3339_ws(p, n, i, relaxed) != n) { return 0; }
+    # UTC, as a day and a second of it: an expanded year can be past the last i64 epoch
+    # (106751991167300 days and 55807 s; the first is -106751991167301 days and 30592 s).
+    var days = _chrono_days_from_civil(yr, mo, dy);
+    var tod = hr * 3600 + mn * 60 + sc - off;
+    if (tod < 0) {
+        tod = tod + 86400;
+        days = days - 1;
+    }
+    if (tod >= 86400) {
+        tod = tod - 86400;
+        days = days + 1;
+    }
+    if (days > 106751991167300) { return 0; }
+    if (days == 106751991167300 && tod > 55807) { return 0; }
+    if (days < 0 - 106751991167301) { return 0; }
+    if (days == 0 - 106751991167301 && tod < 30592) { return 0; }
+    store64(secs_out, days * 86400 + tod);
+    store64(nanos_out, ns);
     return 1;
 }
 
-# Parse ISO-8601 string "YYYY-MM-DDTHH:MM:SSZ" to epoch seconds
-# Returns epoch seconds or -1 on parse error. ⚠ -1 is also 1969-12-31T23:59:59Z, a date this
-# parser reads since 6.7.21: iso8601_parse_ok tells the two apart. O(1) in the year (it walked
-# a year at a time from 1970, so a date before 1970 parsed as 1970's). CHANGELOG [6.7.21]
+# Parse the RFC 3339 date-time `s` (the form iso8601 writes, and an offset or a fraction): stores its
+# epoch seconds at out and returns 1, or returns 0 when it does not parse (out unchanged). Any year
+# 0000-9999, before 1970 too. The form to use when -1 is a possible answer: -1 is
+# 1969-12-31T23:59:59Z, and also iso8601_parse's error. CHANGELOG [6.7.21]
+# It is rfc3339_parse's strict reading with the fraction dropped, so the second is the whole one at or
+# before the instant. Until 6.7.22 only the digit positions of bytes 0-18 were read: an offset was
+# taken for Z ("...T12:34:56+01:00" read an hour late), and a wrong separator, no Z and text after it
+# were accepted. A leap second (":60") does not parse, as before: whole epoch seconds have no value
+# for it, and rfc3339_parse reads one. CHANGELOG [6.7.22]
+fn iso8601_parse_ok(s, out): i64 {
+    var e = 0;
+    var ns = 0;
+    if (rfc3339_parse(s, strlen(s), &e, &ns) == 0) { return 0; }
+    if (ns > 999999999) { return 0; }
+    store64(out, e);
+    return 1;
+}
+
+# Parse an RFC 3339 / ISO-8601 string "YYYY-MM-DDTHH:MM:SSZ" to epoch seconds: an offset is applied, a
+# fraction dropped (iso8601_parse_ok). Returns epoch seconds or -1 on parse error. ⚠ -1 is also
+# 1969-12-31T23:59:59Z, a date this parser reads since 6.7.21: iso8601_parse_ok tells the two apart.
+# O(1) in the year (it walked a year at a time from 1970, so a date before 1970 parsed as 1970's).
+# CHANGELOG [6.7.21]
 fn iso8601_parse(s): i64 {
     var e[8];
     if (iso8601_parse_ok(s, &e) == 0) { return 0 - 1; }

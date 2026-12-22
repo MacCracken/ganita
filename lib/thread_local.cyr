@@ -119,9 +119,11 @@ fn _tlocal_map(n): i64 {
 }
 
 # The thread machinery's small blocks: `n` zeroed bytes, 16-aligned, carved from private mappings
-# of _TLOCAL_SLAB bytes and never freed (the heap blocks they replace never were either: the bump
-# heap frees nothing). For the Windows per-thread slot blocks, and macOS's thread control blocks,
-# slot blocks and registry chunks (lib/thread_macos.cyr). On the heap, alloc_reset() zeroed them and
+# of _TLOCAL_SLAB bytes. The slab frees nothing; its users hand a block from one thread to the next
+# instead (the pool below, and arm64 macOS's registry entries, which keep theirs), so it grows with
+# the threads live at once and not with the threads ever started. CHANGELOG [6.7.22] For the Windows
+# per-thread slot blocks, and macOS's thread control blocks, slot blocks and registry chunks
+# (lib/thread_macos.cyr). On the heap, alloc_reset() zeroed them and
 # issued them again while their threads still read and wrote them. Lock-free, so no lock is ever
 # held across a fork: a CAS installs a fresh mapping, and each mapping's first word is its own bump
 # offset. One mapping per block would cost a 64 KB VirtualAlloc reservation and a 4 KB commit per
@@ -148,6 +150,55 @@ fn _tlocal_slab(n): i64 {
     }
     return 0;
 }
+
+# Zero the `n` bytes at `p` (a multiple of 8): a block its last thread wrote reads as a fresh one.
+fn _tlocal_zero(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(p + i, 0);
+        i += 8;
+    }
+    return 0;
+}
+
+#ifdef CYRIUS_ARCH_X86
+# A POOL OF SLAB BLOCKS, for the two targets whose threads keep one past their stack: the Windows
+# slot blocks and x86 macOS's joinable control blocks. `pool` is the address of a word, the list of
+# every block the pool ever carved, newest first. A block is two words, { next, held }, then its
+# `n` bytes; its address is that of the bytes.
+# ⛔ A BLOCK IS NEVER UNLINKED. Taking one is a CAS on ITS OWN held word, so the list only grows at
+# its head and there is no pop for a thread to lose to ABA (a head read, the block taken and given
+# back by others meanwhile, and the stale CAS handing one block to two threads). The walk costs a
+# load for each block held, as arm64 macOS's registry scan does. No lock, so none is ever held
+# across a fork. CHANGELOG [6.7.22]
+fn _tlocal_pool_take(pool, n): i64 {
+    var b = atomic_load_acquire(pool);
+    while (b != 0) {
+        if (load64(b + 8) == 0) {
+            if (atomic_cas(b + 8, 0, 1) == 1) {
+                _tlocal_zero(b + 16, n);
+                return b + 16;
+            }
+        }
+        b = load64(b);
+    }
+    b = _tlocal_slab(n + 16);                          # every block is held: one more
+    if (b == 0) { return 0; }
+    store64(b + 8, 1);
+    while (1 == 1) {
+        var head = atomic_load(pool);
+        store64(b, head);
+        if (atomic_cas(pool, head, b) == 1) { return b + 16; }
+    }
+    return 0;
+}
+
+# Give back the block at `p`. Its thread's last word on it: the next taker owns it from here.
+fn _tlocal_pool_give(p): i64 {
+    atomic_store_release(p - 8, 0);
+    return 0;
+}
+#endif
 
 #ifdef CYRIUS_TARGET_MACOS
 var _tlocal_macos[_TLOCAL_MAX_SLOTS];     # i64 slots (top-level var[N] = N*8 bytes), zero-init .bss
@@ -190,13 +241,21 @@ const _TLS_REG_MAX = 64;          # entries per registry chunk
 var TLS_REG_MAX = _TLS_REG_MAX;   # tells; the scans below are bounded by the const (6.7.9)
 # A chunk is one run of words: the keys at [0, N), each key's slot block at [N, 2N), and the
 # next chunk's address at 2N (0 = the last chunk). Chunks are linked and never unlinked.
+# ⛔ AN ENTRY KEEPS ITS BLOCK. The first claim carves it, every later claim zeroes its slots and uses
+# it again, so a thread leaves nothing behind it. The block was carved per thread and dropped with
+# it, 1 KB a thread. CHANGELOG [6.7.22]
 const _TLS_REG_WORDS = _TLS_REG_MAX * 2 + 1;
 const _TLS_REG_BLKS = _TLS_REG_MAX * 8;      # byte offset of the blocks within a chunk
 const _TLS_REG_NEXT = _TLS_REG_MAX * 16;     # byte offset of the next-chunk word
 var _tls_reg[_TLS_REG_WORDS];     # the first chunk, in .bss
-# A key is the owner's TPIDRRO_EL0, 0 = free, or this value: claimed by thread_create for a
-# thread that has not stored its key yet. A TSD address is never 1.
+# A key is the owner's TPIDRRO_EL0, 0 = free, or this value: the entry is taken and no running
+# thread matches it, because thread_create claimed it for a thread that has not stored its key yet,
+# or because its thread has exited and waits for its thread_join. A TSD address is never 1.
 const _TLS_KEY_HELD = 1;
+# An entry's block: the thread's slots, then its control block, _TLS_CTL_NB bytes (laid out in
+# lib/thread_macos.cyr's arm64 arm).
+const _TLS_CTL_OFF = _TLOCAL_MAX_SLOTS * 8;
+const _TLS_CTL_NB = 40;
 var _tls_main = 0;                # the main thread's key, recorded by the first thread_create
 
 # Thread identity. The asm block is the fn's TAIL deliberately: cyrius's aarch64 epilogue is
@@ -221,10 +280,11 @@ fn _tls_grow(c): i64 {
     return load64(c + _TLS_REG_NEXT);
 }
 
-# Creator side (thread_create, before the thread exists): claim a free entry for the thread and
-# point it at `blk`. Returns the entry's address (its key word). Returns 0 only when every entry
-# is held and no chunk can be added. pthread_create publishes the block store to the new thread.
-fn _tls_claim(blk): i64 {
+# Creator side (thread_create, before the thread exists): claim a free entry for the thread, its
+# slots zeroed. Returns the entry's address (its key word). Returns 0 only when every entry is held
+# and no chunk can be added, or an entry's first block is refused. pthread_create publishes the
+# block to the new thread.
+fn _tls_claim(): i64 {
     var c = &_tls_reg;
     while (c != 0) {
         var i = 0;
@@ -232,6 +292,16 @@ fn _tls_claim(blk): i64 {
             var k = c + i * 8;
             if (load64(k) == 0) {
                 if (atomic_cas(k, 0, _TLS_KEY_HELD) == 1) {
+                    var blk = load64(k + _TLS_REG_BLKS);
+                    if (blk != 0) {
+                        _tlocal_zero(blk, _TLS_CTL_OFF);
+                        return k;
+                    }
+                    blk = _tlocal_slab(_TLS_CTL_OFF + _TLS_CTL_NB);    # zeroed
+                    if (blk == 0) {
+                        atomic_store(k, 0);
+                        return 0;
+                    }
                     store64(k + _TLS_REG_BLKS, blk);
                     return k;
                 }
@@ -249,10 +319,18 @@ fn _tls_bind(ent): i64 {
     return 0;
 }
 
-# Release an entry: at the thread's exit, or by thread_create when pthread_create fails.
+# An exiting thread that will be joined: its key goes, its entry stays taken until thread_join. ⛔ The
+# key cannot wait for the join: libpthread gives a new thread the pthread of one that exited, and with
+# it the same TPIDRRO_EL0, so a stale key would answer the new thread with this one's slots.
+fn _tls_hold(ent): i64 {
+    atomic_store(ent, _TLS_KEY_HELD);
+    return 0;
+}
+
+# Release an entry, its slots and its control block to the next thread_create: a detached thread's
+# last act, thread_join's once the thread is done, or thread_create's when pthread_create fails.
 fn _tls_unbind(ent): i64 {
-    atomic_fence();                                    # the slot stores are done before reuse
-    atomic_store(ent, 0);
+    atomic_store_release(ent, 0);                      # the slot stores are done before reuse
     return 0;
 }
 
@@ -642,15 +720,21 @@ fn _tlocal_win_index(): i64 {
 
 # A thread's block is carved from private mappings (`_tlocal_slab`), never alloc(): TlsGetValue goes
 # on answering a block after alloc_reset() has zeroed the heap and issued it again. CHANGELOG [6.7.19]
-const _TLOCAL_WIN_NB = _TLOCAL_MAX_SLOTS * 8;    # one thread's block
+# And it comes from a pool: lib/thread_win.cyr's thread_create takes one for the thread it starts, and
+# that thread gives it back when its body returns, so the next thread uses it again. A thread took
+# its block on its first slot access and kept it past its exit, 1 KB a thread. CHANGELOG [6.7.22]
+const _TLOCAL_WIN_NB = _TLOCAL_MAX_SLOTS * 8;    # one thread's slots
+const _TLOCAL_WIN_REC = _TLOCAL_WIN_NB + 16;     # then thread_create's two words: the body, its argument
+var _tlocal_win_pool = 0;
 
-# Resolve (lazily allocating) THIS thread's _TLOCAL_MAX_SLOTS-slot block:
-# the process-global TLS index, then this thread's own zeroed block at it.
+# Resolve THIS thread's _TLOCAL_MAX_SLOTS-slot block: the process-global TLS index, then this
+# thread's own zeroed block at it. thread_create's threads have theirs from the start; the main
+# thread, and one the program started some other way, take theirs here and keep it.
 fn _tlocal_win_block(): i64 {
     var idx = _tlocal_win_index();
     var blk = syscall(61453, idx);                   # TlsGetValue(idx)
     if (blk == 0) {
-        blk = _tlocal_slab(_TLOCAL_WIN_NB);          # zeroed
+        blk = _tlocal_pool_take(&_tlocal_win_pool, _TLOCAL_WIN_REC);   # zeroed
         if (blk == 0) { return 0; }
         syscall(61454, idx, blk);                    # TlsSetValue(idx, blk)
     }

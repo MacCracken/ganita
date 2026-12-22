@@ -59,6 +59,7 @@
 # two undefined functions (ud2 stubs). Include-once: a caller that already has fmt pays nothing.
 # CHANGELOG [6.6.9]
 include "lib/fmt.cyr"
+include "lib/fatal.cyr"   # result_unwrap's exit (6.8.0)
 
 enum Result<T, E>: stack {
     Ok(v);
@@ -107,16 +108,9 @@ fn result_unwrap(t, v): i64 {
         var elen = fmt_int_buf(v, &ebuf);
         syscall(1, 2, &ebuf, elen);
         syscall(1, 2, ")\n", 2);
-        # Portable abort: agnos exit=#0; else #60 (backend → per-target exit).
-        # v6.2.39 — was a bare syscall(60,1) that no-op'd on agnos (#60 is an
-        # undefined number → kernel returns -1), so unwrap-on-Err FAILED-OPEN
-        # and continued with garbage. Same guard as vec/str/hashmap/tagged _die.
-        #ifdef CYRIUS_TARGET_AGNOS
-        syscall(0, 1);
-        #endif
-        #ifndef CYRIUS_TARGET_AGNOS
-        syscall(60, 1);
-        #endif
+        # Exit 1 on every target, agnos included: lib/fatal.cyr's one fatal exit (CHANGELOG [6.8.0]). A bare
+        # syscall(60, 1) was another call on agnos, so unwrap on an Err ran on with garbage. CHANGELOG [6.2.39]
+        _fatal_exit(1);
     }
     return v;
 }

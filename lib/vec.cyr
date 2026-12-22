@@ -9,6 +9,7 @@
 # 'default_alloc') and TRAPPED at run time, an undefined fn being a ud2/SIGILL stub. Includes
 # are include-once, so a caller that already pulled alloc in pays nothing. CHANGELOG [6.6.6]
 include "lib/alloc.cyr"
+include "lib/fatal.cyr"   # _vec_die's exit (6.8.0)
 #
 # A Vec is a heap-allocated struct: { data_ptr, len, cap }
 # Elements are 8 bytes each (i64).
@@ -81,19 +82,10 @@ fn vec_cap(v): i64 {
     return load64(v + 16);
 }
 
-# v6.0.56: target-aware fatal exit. agnos exit is syscall(0), not Linux's
-# syscall(60) (out of agnos's 0-33 range → a no-op that lets a fatal error
-# path keep running). Kept raw — vec.cyr is deliberately syscalls.cyr-free.
+# A vec abort's exit, 1, on every target: lib/fatal.cyr's one fatal exit. CHANGELOG [6.8.0]
+# Never a call to itself (v6.0.56's `_vec_die()` recursed into a SIGSEGV, not a clean abort). CHANGELOG [6.1.34]
 fn _vec_die(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    syscall(0, 1);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    # the vec_die recursion bug (v6.1.34): exit(1) — the backend translates 60 to the per-target
-    # exit (Darwin/PE/aarch64). v6.0.56 regressed this to `_vec_die()` (infinite
-    # self-recursion → stack-overflow SIGSEGV instead of a clean abort).
-    syscall(60, 1);
-    #endif
+    _fatal_exit(1);
     return 0;
 }
 # 6.7.17 — WHAT A VEC ABORT RUNS FIRST: a fn pointer (0: nothing). A program holding output it has not written yet sets

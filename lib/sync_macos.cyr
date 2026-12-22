@@ -39,6 +39,8 @@
 # layout change and needs no two-step bootstrap. atomic_cas/atomic_fence/atomic_store come from
 # lib/atomic.cyr; sys_ulock_wait/sys_ulock_wake from the macOS syscall peer (v6.5.43);
 # clock_now_ns (mutex_timedlock's deadline) from lib/chrono.cyr, which lib/sync.cyr includes.
+#
+# The fences are aarch64's alone: lib/sync.cyr's MEMORY-ORDERING CONTRACT says why. CHANGELOG [6.8.0]
 
 # Allocate an unlocked mutex: an 8-byte cell holding the 0/1/2 state.
 fn mutex_new(): i64 {
@@ -53,7 +55,9 @@ fn mutex_new(): i64 {
 fn mutex_lock(m): i64 {
     # Fast path — free -> held-without-waiters.
     if (atomic_cas(m, 0, 1) == 1) {
+        #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();   # acquire barrier
+        #endif
         return 0;
     }
     _mutex_wait(m, 0, 0);
@@ -63,7 +67,9 @@ fn mutex_lock(m): i64 {
 # Non-blocking acquire: 1 when it took the lock, 0 when it is held. One CAS, never a syscall.
 fn mutex_trylock(m): i64 {
     if (atomic_cas(m, 0, 1) == 1) {
+        #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();   # acquire barrier
+        #endif
         return 1;
     }
     return 0;
@@ -73,7 +79,9 @@ fn mutex_trylock(m): i64 {
 # first. Uncontended it is mutex_trylock's one CAS. CHANGELOG [6.7.21]
 fn mutex_timedlock(m, deadline_ns): i64 {
     if (atomic_cas(m, 0, 1) == 1) {
+        #ifdef CYRIUS_ARCH_AARCH64
         atomic_fence();   # acquire barrier
+        #endif
         return 1;
     }
     return _mutex_wait(m, 1, deadline_ns);
@@ -117,13 +125,17 @@ fn _mutex_wait(m, timed, deadline): i64 {
         atomic_cas(m, 1, 2);
         if (expired == 1 && atomic_load(m) == 2) { return 0; }
     }
+    #ifdef CYRIUS_ARCH_AARCH64
     atomic_fence();   # acquire barrier
+    #endif
     return 1;
 }
 
 # Release. Syscalls ONLY when the cell says a waiter may be parked.
 fn mutex_unlock(m): i64 {
+    #ifdef CYRIUS_ARCH_AARCH64
     atomic_fence();   # release barrier
+    #endif
     # A successful 1->0 proves the pre-value was 1: held, and nobody announced themselves.
     # Nothing to wake, so return without entering the kernel.
     if (atomic_cas(m, 1, 0) == 1) { return 0; }

@@ -5,12 +5,13 @@
 # lock / unlock is one CAS each and no call at all. MUTEX_SIZE (8) comes from the parent
 # lib/sync.cyr and a zeroed cell is a free lock, as SRWLOCK_INIT was.
 #
-# ⚠ NO atomic_fence HERE, unlike the Linux and macOS arms. PE is x86_64 only, where atomic_cas is
-# `lock cmpxchg` — a full barrier, so the CAS that takes the lock is its acquire and the CAS (or
-# the plain store, a release under x86's TSO) that frees it is its release. Each fence is an
-# `mfence`: with them the uncontended lock / unlock pair measured 61 – 64 ns on cass, without
-# them 35 – 39 ns, against the SRWLOCK's 30 – 33 ns and two bare CAS's 28 – 32 ns (sync_mutex_
-# contended.tcyr's instrument, 2026-12-14). A Windows target on another arch must add them back.
+# ⚠ NO atomic_fence HERE (the Linux and macOS arms keep theirs on aarch64 only, 6.8.0). PE is
+# x86_64 only, where atomic_cas is `lock cmpxchg` — a full barrier, so the CAS that takes the lock
+# is its acquire and the CAS (or the plain store, a release under x86's TSO) that frees it is its
+# release. Each fence is an `mfence`: with them the uncontended lock / unlock pair measured
+# 61 – 64 ns on cass, without them 35 – 39 ns, against the SRWLOCK's 30 – 33 ns and two bare CAS's
+# 28 – 32 ns (sync_mutex_contended.tcyr's instrument, 2026-12-14). A Windows target on another arch
+# must add them back.
 #
 # WHY NOT SRWLOCK ANY MORE (6.7.21). Through 6.7.20 the mutex was an in-place SRWLOCK driven by
 # the kernel32 reroutes 0xF008 / 0xF009 / 0xF00A. An SRWLOCK cannot be waited on with a deadline

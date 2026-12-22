@@ -8,8 +8,9 @@
 #
 # Calling convention (documented in Linux-PAM's pam_unix source):
 #   argv: [ "unix_chkpwd", username, mode ]
-#     where mode is "nullok" (accept empty passwords — typical for
-#     interactive auth) or "nonull" (reject empty).
+#     where mode is "nullok" (accept an empty password) or "nonull"
+#     (reject it). pam_unix_authenticate passes "nonull": an account
+#     with no password never authenticates (CHANGELOG [6.8.0]).
 #   stdin: the password bytes FOLLOWED BY ONE NUL (no newline); close
 #          the write end when done to send EOF. Without the NUL the
 #          helper reads no password at all (6.7.18 — see the write).
@@ -81,7 +82,8 @@ fn _pam_find_chkpwd(): i64 {
 # Returns:
 #    PAM_AUTH_OK (0)            — password verified
 #    PAM_AUTH_FAIL (1)          — rejected (wrong password, locked,
-#                                  disabled, …), or the helper's verdict
+#                                  disabled, no password set (6.8.0:
+#                                  `nonull`), …), or the helper's verdict
 #                                  was never observed (waitpid failed —
 #                                  e.g. an inherited SIGCHLD = SIG_IGN),
 #                                  or the password is longer than
@@ -115,8 +117,7 @@ fn pam_unix_authenticate(user, password): i64 {
     # PAM_MAX_PASSWORD is refused before anything runs (the helper could never check it whole),
     # and the parent keeps the pipe's read end until its write is done — pam_unix's own `close
     # (fds[0])` after the write — so the pipe always has a reader and the write can never raise
-    # SIGPIPE; a write that still fails is PAM_AUTH_FAIL once the helper is reaped. nullok is
-    # kept (the user, 2026-10-22). CHANGELOG [6.7.18]
+    # SIGPIPE; a write that still fails is PAM_AUTH_FAIL once the helper is reaped. CHANGELOG [6.7.18]
     var plen = strlen(password);
     if (plen > _PAM_MAX_PASSWORD) { return PAM_AUTH_FAIL; }
 
@@ -144,8 +145,11 @@ fn pam_unix_authenticate(user, password): i64 {
         var argv[40];   # N BYTES (CLAUDE.md buffer contract): 4 ptrs = 32 B.
         store64(&argv,      helper);     # was argv[4]/envp[1] = 8 B each → envp[0]
         store64(&argv + 8,  user);       # aliased argv[1] and store64(&envp,0)
-        store64(&argv + 16, "nullok");   # zeroed `user`, so the helper got no user.
+        store64(&argv + 16, "nonull");   # zeroed `user`, so the helper got no user.
         store64(&argv + 24, 0);
+        # `nonull`: an empty password never authenticates — not with an empty field in /etc/shadow
+        # or /etc/passwd, nor with a stored hash of the empty string; `nullok` took all three (the
+        # user, 2026-10-22: refuse it at 6.8.0). CHANGELOG [6.8.0]
 
         var envp[16];
         store64(&envp, 0);
@@ -159,8 +163,8 @@ fn pam_unix_authenticate(user, password): i64 {
     # capacity, so it never blocks.
     # ⛔ The NUL is the protocol: unix_chkpwd (Linux-PAM >= 1.1, pam_read_passwords) takes a
     # password only up to a NUL, and bytes with none read as NO password — "" — so without it a
-    # correct password never verified, and with nullok an account with an empty hash accepted
-    # ANY password. Measured against a stand-in /etc/shadow (user + mount namespace): "hunter2"
+    # correct password never verified, and under the nullok mode of then an account with an empty
+    # hash accepted ANY password. Measured against a stand-in /etc/shadow (user + mount namespace): "hunter2"
     # unterminated -> 7, "hunter2\0" -> 0; an empty hash, "anything" unterminated -> 0. pam_unix
     # writes the password then "" the same way (support.c). CHANGELOG [6.7.18]
     var pbuf[_PAM_MAX_PASSWORD + 8];   # the password + its NUL, in BYTES; wiped after the write

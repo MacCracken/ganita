@@ -57,8 +57,9 @@ include "lib/process_agnos.cyr"
 #endif
 
 # ── path_which: a bare program name looked up on $PATH, on every target (6.7.20) ──────────────
-# execve(2) does no PATH lookup (that is libc's execvp), and every exec_* verb here takes a resolved
-# path, so a caller that runs a tool by name without a shell needs the lookup itself. The rules
+# execve(2) does no PATH lookup (that is libc's execvp), and every exec_* verb here but exec_feed
+# (6.7.22, which asks path_which itself) takes a resolved path, so a caller that runs a tool by name
+# without a shell needs the lookup itself. The rules
 # (proposals/archived/2026-11-06-path-which.md; 6.7.20's D2 and a2):
 #   1. Only ABSOLUTE entries are searched. An empty entry, `.` and any relative one are skipped: what
 #      they name is chosen by the current directory, the PATH hijack (6.6.20 started the stdlib's own
@@ -147,6 +148,16 @@ fn path_which_in(path_env, name): i64 {
         }
     }
     return 0;
+}
+
+# The program an argv's element 0 names, for exec_feed on every target: the string itself when it is a
+# path, path_which's answer for a bare name, and 0 — nothing to run — for a null or empty element, or a
+# name PATH does not have. CHANGELOG [6.7.22]
+fn _proc_prog(a0): i64 {
+    if (a0 == 0) { return 0; }
+    if (load8(a0) == 0) { return 0; }
+    if (_pwh_name_len(a0) < 0) { return a0; }
+    return path_which(a0);
 }
 
 # The length of `name` when it can be looked up, else -1: 0, empty, or holding a `/` (on Windows a
@@ -697,6 +708,8 @@ fn _proc_tree_sweep(n, sig): i64 {
 # wait-status buffer — at least 4 bytes; never a signal number). TERM first, a grace of
 # `_PROC_GRACE_MS` (5 s) for the tree to go, then KILL whatever is left. Returns 0. The caller
 # must NOT waitpid `pid` again: it has been reaped here.
+# A `pid` of 1 or below is no child: it returns -1, signals nothing and leaves `stbuf` as it was.
+# ⛔ A refused fork answers -errno, and kill(-1) is every process of this user. CHANGELOG [6.7.23]
 #   Linux: the descendants are snapshotted from /proc/<pid>/task/*/children before the TERM;
 #          `pid` gets its TERM first, and each descendant ONE TERM once `pid` has gone (a
 #          second TERM kills a shell mid-EXIT-trap — see lib/regression.cyr's twin).
@@ -711,6 +724,7 @@ fn _proc_tree_sweep(n, sig): i64 {
 # stdlib — lib/async.cyr's async_run_process, cbt's test runner — SIGKILLed the pid alone and
 # left the grandchildren running. CHANGELOG [6.6.10]
 fn proc_kill_tree(pid, stbuf): i64 {
+    if (pid <= 1) { return 0 - 1; }
     #ifdef CYRIUS_TARGET_MACOS
     var g = _proc_kill_group(pid, stbuf);
     return g;
@@ -1491,6 +1505,209 @@ fn exec_cmd(cmdline): i64 {
     if (envp == 0) { envp = _proc_no_env(); }
     if (envp == 0) { return 0 - 1; }
     return _proc_exec_wait("/bin/sh", &argv, envp, false);
+}
+
+# ── exec_feed: bytes into a child's stdin while its stderr is read (6.7.22) ───────────────────
+# Every other verb here leaves the child the caller's stdin, so piping data into a tool (wl-copy,
+# gpg, zstd, a formatter) meant a fork, pipes and an execve of one's own — and these four, which
+# are what this verb is for (issues/archived/2026-11-14-process-has-no-spawn-that-feeds-stdin.md):
+#   1. NO DEADLOCK. A child filling its stderr pipe while its parent writes stdin blocks both. One
+#      poll loop moves both, and stderr is drained past `err_cap` (the rest is dropped).
+#   2. NO SIGPIPE. A write to a pipe with no reader raises it, and its default action ends the
+#      caller. ⭐ The parent keeps its own copy of the read end until it has stopped writing, so the
+#      pipe always has a reader and the signal is never raised: no mask to change, no signal to
+#      take back, the caller's own pending SIGPIPE untouched, and the same code on Linux and macOS
+#      (which has no signalfd). What a gone reader would have said with EPIPE, waitpid says.
+#   3. THE CHILD'S EXIT ENDS IT, not the end of its stderr: wl-copy and xclip leave a process
+#      behind that holds both pipes for as long as it serves the selection. waitpid is asked on
+#      every pass; what the child itself wrote is in the pipe by then and is read first.
+#   4. A BARE NAME is looked up on PATH (`_proc_prog`) and the child gets this process's environment.
+# The deadline is the captures' IDLE one, and the total is bounded as theirs is: only input the child
+# took and stderr that was KEPT count as progress, and both are finite — stderr past `err_cap` does
+# not, or a child that never stops writing it would never be cut. CHANGELOG [6.7.22]
+
+# A pump's state, i64 slots: +0 the stdin pipe's write end and +8 the held read end (both -1 once the
+# input is over), +16 stderr's read end (-1 at its end), +24 input bytes written, +32 stderr bytes kept.
+const _PROC_FEED_STATE = 40;
+
+# 1 when `r`, a read or write on a non-blocking pipe, says "nothing now" — EINTR, or the target's
+# EAGAIN (Linux 11, Darwin 35) — rather than an end or an error.
+fn _proc_would_block(r): i64 {
+    if (r == 0 - 4) { return 1; }
+    #ifdef CYRIUS_TARGET_MACOS
+    if (r == 0 - 35) { return 1; }
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    if (r == 0 - 11) { return 1; }
+    #endif
+    return 0;
+}
+
+# End the child's input: close the write end, so it reads end of file, and only then the read end
+# held against SIGPIPE.
+fn _proc_feed_eof(fs): i64 {
+    if (load64(fs) < 0) { return 0; }
+    sys_close(load64(fs));
+    sys_close(load64(fs + 8));
+    store64(fs, 0 - 1);
+    store64(fs + 8, 0 - 1);
+    return 0;
+}
+
+# Write what the stdin pipe has room for, ending the input once all `n` bytes are in it (or the pipe
+# refuses them). 1 when something moved, else 0.
+fn _proc_feed_in(fs, data, n): i64 {
+    var off = load64(fs + 24);
+    if (off < n) {
+        var w = sys_write(load64(fs), data + off, _io_rw_chunk(n - off));
+        if (_proc_would_block(w) == 1) { return 0; }
+        if (w > 0) { off += w; store64(fs + 24, off); }
+        if (w > 0 && off < n) { return 1; }
+    }
+    _proc_feed_eof(fs);
+    return 1;
+}
+
+# Read the stderr that is waiting, at most 64 KiB past what `cap` keeps in `buf`; its end closes
+# the pipe. 1 when bytes were kept or it ended, else 0 (nothing waiting, or only bytes to drop).
+fn _proc_feed_err(fs, buf, cap): i64 {
+    var fd = load64(fs + 16);
+    if (fd < 0) { return 0; }
+    var drop[4096];
+    var kept = load64(fs + 32);
+    var moved = 0;
+    for (var i = 0; i < 16; i += 1) {
+        var to = &drop;
+        var want = 4096;
+        if (kept < cap) { to = buf + kept; want = _io_rw_chunk(cap - kept); }
+        var r = sys_read(fd, to, want);
+        if (r <= 0) {
+            if (r != 0 && _proc_would_block(r) == 1) { break; }
+            sys_close(fd);
+            store64(fs + 16, 0 - 1);
+            moved = 1;
+            break;
+        }
+        if (kept < cap) { kept += r; moved = 1; }
+    }
+    store64(fs + 32, kept);
+    return moved;
+}
+
+# The child is over, or is about to be ended: keep what it left in its stderr pipe (bounded by `cap`;
+# a survivor may still be writing), then close every pipe end — before a kill, so a child stuck on a
+# full stderr or an empty stdin is let go of.
+fn _proc_feed_close(fs, buf, cap): i64 {
+    while (load64(fs + 32) < cap && _proc_feed_err(fs, buf, cap) == 1) { }
+    if (load64(fs + 16) >= 0) { sys_close(load64(fs + 16)); store64(fs + 16, 0 - 1); }
+    _proc_feed_eof(fs);
+    return 0;
+}
+
+# Pump child `pid` until it exits: 1 reaped (its status at `stbuf`), 0 the deadline ended its tree,
+# -1 waitpid never saw it — `_proc_wait_deadline`'s answers. `quiet` counts the ms since anything
+# moved, in poll's own slices, so a child that says nothing costs 20 wakeups a second, not a spin.
+fn _proc_feed_pump(fs, pid, data, n, buf, cap, stbuf): i64 {
+    var tmo = proc_timeout_ms();
+    var quiet = 0;
+    while (load64(fs) >= 0 || load64(fs + 16) >= 0) {
+        var w = sys_waitpid(pid, stbuf, 1);                      # WNOHANG
+        if (w == pid) { _proc_feed_close(fs, buf, cap); return 1; }
+        if (w < 0 && w != 0 - 4) { break; }                      # ECHILD: the wait below says so
+        if (tmo > 0 && quiet >= tmo) {
+            _proc_deadline_kills += 1;
+            _proc_feed_close(fs, buf, cap);
+            proc_kill_tree(pid, stbuf);
+            return 0;
+        }
+        var slice = 1;
+        if (quiet >= 50) { slice = 10; }
+        if (quiet >= 2000) { slice = 50; }
+        var pfd[16];                                             # an fd of -1 is an entry poll skips
+        store32(&pfd, load64(fs));
+        store32(&pfd + 4, 4);                                    # POLLOUT, revents 0
+        store32(&pfd + 8, load64(fs + 16));
+        store32(&pfd + 12, 1);                                   # POLLIN, revents 0
+        var pr = syscall(7, &pfd, 2, slice);
+        var moved = 0;
+        if (pr > 0) {
+            if (load16(&pfd + 6) != 0) { moved = _proc_feed_in(fs, data, n); }
+            if (load16(&pfd + 14) != 0) { moved += _proc_feed_err(fs, buf, cap); }
+        }
+        if (moved > 0) { quiet = 0; }
+        else {
+            if (pr != 0) { syscall(7, 0, 0, 1); slice = 1; }     # dropped bytes, or EINTR: time still passes
+            quiet += slice;
+        }
+    }
+    _proc_feed_close(fs, buf, cap);
+    return _proc_wait_deadline(pid, stbuf, tmo);                 # nothing left to move: only the exit
+}
+
+# The child of exec_feed: stdin from `ifd`, stderr into `efd`, stdout to /dev/null. Never returns.
+fn _proc_feed_child(ifd, efd, prog, argv, envp): i64 {
+    _proc_redirect(ifd, 0);
+    _proc_redirect(efd, 2);
+    var devnull = sys_open("/dev/null", 1, 0);                   # 1 = O_WRONLY (mirrors run_capture)
+    if (devnull >= 0) { _proc_redirect(devnull, 1); }
+    sys_execve(prog, argv, envp);
+    sys_exit(127);
+}
+
+# Run `args` (a cstr vec) with data[0..n) on its stdin, stdout to /dev/null and stderr kept in
+# err_buf[0..err_cap), and wait for its EXIT — not for a process it leaves behind holding the pipes.
+# args[0] with no `/` is looked up on PATH (path_which); the child gets this process's environment.
+# Returns the input bytes handed to the child's stdin — fewer than `n` when it ended first — or -1
+# when nothing ran: an empty argv, a name PATH does not have, a negative `n`, no pipe, no fork.
+# `err_len_out` (0: not wanted) gets the stderr bytes kept; what is past `err_cap` is read and dropped.
+# `status_out` is filled as exec_capture_status fills it: [0] the exit code, 128+sig, -2 at the
+# deadline, -1 nothing ran or the end was not seen; [1] 1 iff a signal ended it. Under
+# proc_set_timeout_ms a child that for that long neither takes input nor writes stderr that is kept,
+# nor exits, is ended with its whole tree. CHANGELOG [6.7.22]
+fn exec_feed(args, data, n, err_buf, err_cap, err_len_out, status_out): i64 {
+    store64(status_out, 0 - 1);
+    store64(status_out + 8, 0);
+    if (err_len_out != 0) { store64(err_len_out, 0); }
+    if (n < 0 || vec_len(args) < 1) { return 0 - 1; }
+    var prog = _proc_prog(vec_get(args, 0));
+    if (prog == 0) { return 0 - 1; }
+    var argv = _proc_ptrs(args);
+    if (argv == 0) { return 0 - 1; }
+    var envp = _read_environ_envp();
+    if (envp == 0) { envp = _proc_no_env(); }
+    if (envp == 0) { return 0 - 1; }
+    var ip[16];
+    var ep[16];
+    if (sys_pipe(&ip) < 0) { return 0 - 1; }
+    if (sys_pipe(&ep) < 0) { sys_close(load32(&ip)); sys_close(load32(&ip + 4)); return 0 - 1; }
+    var fs[_PROC_FEED_STATE];
+    store64(&fs, load32(&ip + 4));
+    store64(&fs + 8, load32(&ip));
+    store64(&fs + 16, load32(&ep));
+    store64(&fs + 24, 0);
+    store64(&fs + 32, 0);
+    if (fd_set_nonblocking(load64(&fs)) < 0 || fd_set_nonblocking(load64(&fs + 16)) < 0) {
+        sys_close(load32(&ep + 4));
+        _proc_feed_close(&fs, 0, 0);
+        return 0 - 1;
+    }
+    var _pg_ppid = sys_getpid();
+    var pid = sys_fork();
+    if (pid == 0) {
+        _proc_child_guard(_pg_ppid);
+        sys_close(load64(&fs));
+        sys_close(load64(&fs + 16));
+        _proc_feed_child(load64(&fs + 8), load32(&ep + 4), prog, argv, envp);
+    }
+    sys_close(load32(&ep + 4));
+    if (pid < 0) { _proc_feed_close(&fs, 0, 0); return 0 - 1; }
+    if (err_buf == 0) { err_cap = 0; }
+    var stbuf[4];
+    store32(&stbuf, 0 - 1);
+    var reaped = _proc_feed_pump(&fs, pid, data, n, err_buf, err_cap, &stbuf);
+    if (err_len_out != 0) { store64(err_len_out, load64(&fs + 32)); }
+    _proc_store_status(status_out, reaped, load32(&stbuf));
+    return load64(&fs + 24);
 }
 
 #endif

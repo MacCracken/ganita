@@ -69,6 +69,7 @@ include "lib/string.cyr"
 include "lib/str.cyr"
 include "lib/vec.cyr"
 include "lib/fmt.cyr"
+include "lib/fatal.cyr"   # _hm_die's exit (6.8.0)
 
 # v5.8.26 — key_type symbolic constants. Replaces raw 0/1/2
 # integer literals at the 6 read/write sites in this file.
@@ -81,21 +82,7 @@ enum KeyType {
     KeyTypeU64;
 }
 
-# FNV-1a hash for null-terminated string (cstr keys).
-fn hash_str(s): i64 {
-    if (s == 0) { return 0; }
-    # v6.5.39: seeded basis + finalizer — see lib/hashseed.cyr for why both are needed.
-    var h = 0xCBF29CE484222325 ^ _hm_seed_get();
-    var hi = 0;
-    while (load8(s + hi) != 0) {
-        h = h ^ load8(s + hi);
-        h = h * 0x100000001B3;
-        hi = hi + 1;
-    }
-    return _hm_mix(h);
-}
-
-# FNV-1a hash for Str struct (fat pointer keys).
+# FNV-1a hash for Str struct (fat pointer keys); `hash_str`, a cstr key's, is in lib/hashseed.cyr.
 # Walks str_data for str_len bytes — content-derived, not address-derived.
 # Added v5.4.14 as part of the majra-surfaced Str-key map fix.
 fn hash_str_v(s): i64 {
@@ -344,25 +331,16 @@ fn _map_lookup(m, key): i64 {
 # and map_u64_set exit 1, "map: capacity overflow" / "map_u64: capacity overflow").
 var MAP_CAP_MAX = 0x4000000;
 
-# v5.8.35 — Allocator-as-first-arg internal grow. Returns 0 on
-# success, -1 on grow OOM (the back-compat _map_grow aborts the
-# process; map_set_a propagates the -1 to its caller).
-# v6.0.56: target-aware fatal exit (agnos exit = syscall(0), not Linux's
-# syscall(60) which is out of agnos's 0-33 range). Kept raw — hashmap.cyr is
-# syscalls.cyr-free.
+# A map abort's exit, 1, on every target: lib/fatal.cyr's one fatal exit. CHANGELOG [6.8.0]
+# Never a call to itself (v6.0.56's `_hm_die()` recursed into a SIGSEGV, not a clean abort). CHANGELOG [6.1.34]
 fn _hm_die(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    syscall(0, 1);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    # the vec_die recursion bug (v6.1.34): exit(1) — backend translates 60 per target. v6.0.56
-    # regressed this to `_hm_die()` (infinite self-recursion → SIGSEGV instead
-    # of a clean abort).
-    syscall(60, 1);
-    #endif
+    _fatal_exit(1);
     return 0;
 }
 
+# v5.8.35 — Allocator-as-first-arg internal grow. Returns 0 on
+# success, -1 on grow OOM (the back-compat _map_grow aborts the
+# process; map_set_a propagates the -1 to its caller).
 fn _map_grow_a(a, m): i64 {
     return _map_rehash_a(a, m, load64(m + 8) * 2);
 }

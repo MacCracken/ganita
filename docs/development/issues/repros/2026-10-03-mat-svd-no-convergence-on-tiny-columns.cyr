@@ -79,7 +79,8 @@ fn hex(v) {
 # 1 when |got - want| <= 2^-50 * s1 + 2^-1073. NaN-safe: f64_le is 0 for a NaN.
 fn close(got, want, s1) {
     var d = f64_abs(f64_sub(got, want));
-    var bound = f64_add(f64_mul(s1, 0x3CD0000000000000), 0x0000000000000002);
+    var tiny2 = 0x0000000000000002;   # 2^-1073's pattern, untyped: as a literal here it draws a warning (cyrius 6.7.23)
+    var bound = f64_add(f64_mul(s1, 0x3CD0000000000000), tiny2);
     return f64_le(d, bound);
 }
 

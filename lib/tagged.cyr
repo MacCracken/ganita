@@ -49,6 +49,7 @@
 include "lib/result.cyr"
 include "lib/boxed.cyr"
 include "lib/fmt.cyr"    # option_print's fmt_int (6.6.9)
+include "lib/fatal.cyr"  # _tagged_die's exit (6.8.0)
 
 # ================================================================
 # Core tagged union operations
@@ -100,16 +101,9 @@ fn is_some(t): i64 {
     return is_tag(t, Some);
 }
 
-# v6.0.56: target-aware fatal exit (agnos exit = syscall(0), not Linux's
-# syscall(60), out of agnos's 0-33 range). Kept raw — tagged.cyr is
-# syscalls.cyr-free.
+# unwrap's abort exit, 1, on every target: lib/fatal.cyr's one fatal exit. CHANGELOG [6.8.0]
 fn _tagged_die(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    syscall(0, 1);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    syscall(60, 1);
-    #endif
+    _fatal_exit(1);
     return 0;
 }
 

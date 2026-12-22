@@ -1,0 +1,38 @@
+# fatal.cyr — the stdlib's one fatal exit: end the process with a code, on every target
+# Usage: include "lib/fatal.cyr" (alloc, vec, str, hashmap, tagged, result, overflow and bounds include it;
+#        no public fn of its own)
+# Includes nothing.
+# cybs (the bootstrap compiler) compiles this file on the seed chain (lib/alloc.cyr and lib/vec.cyr are compiler
+# source): no const, loop, do/while, if-expression, unary minus, `>>>` or `>>=`.
+#
+# WHY ONE DEFINITION. An abort path that cannot return an error ends the process here: _vec_die (lib/vec.cyr), _hm_die
+# (lib/hashmap.cyr), _sb_die (lib/str.cyr), _tagged_die (lib/tagged.cyr), _overflow_die (lib/overflow.cyr), _bounds_fail
+# and _bounds_neg (lib/bounds.cyr), result_unwrap on an Err (lib/result.cyr) and arena_alloc under ARENA_FULL_ABORT
+# (lib/alloc.cyr). Each carried its own copy of the two arms below until 6.8.0, and the copy that lacked the agnos arm
+# was wrong there: the arena's abort was a bare `syscall(60, 70)`, and 60 is SYS_WINSIZE on agnos, so it printed its
+# message and returned 0 instead of exiting 70. The agnos exit is syscall 0. Every other target's is 60, which each
+# backend lowers to its own exit (Darwin's, PE's ExitProcess, aarch64's, cx's). CHANGELOG [6.8.0]
+#
+# WHY NOT lib/syscalls.cyr's sys_exit. lib/alloc.cyr includes lib/syscalls.cyr only under CYRIUS_TARGET_AGNOS, so
+# vec / str / tagged / overflow / bounds / result and alloc have no sys_exit elsewhere. Including it adds 16,480 bytes
+# to a program that includes lib/result.cyr alone (41,856 -> 58,336) and 28,920 to one with lib/overflow.cyr alone, and
+# from lib/vec.cyr it is compiler source that BREAKS THE SEED CHAIN: cybs refuses lib/syscalls_*'s
+# `const EPOLL_EVENT_SIZE = 12;` (alloc.cyr's 6.6.6 comment has the earlier measurement).
+#
+# NOT ROUTED HERE (6.8.0's agent default a5): the raw exit-60 calls of the per-target allocator backends. Each sits in
+# an arm only its own target compiles, where 60 is that target's exit: lib/alloc.cyr's alloc_init (under
+# CYRIUS_TARGET_LINUX), lib/alloc_macos.cyr's, lib/alloc_windows.cyr's (PE reroutes 60 to ExitProcess) and
+# lib/alloc_cx.cyr's two (lib/alloc_agnos.cyr exits nowhere). So this is the one definition of the exit for every
+# target-neutral abort, and those five lines are each their own target's.
+
+# End the process with exit code `code` (the agnos exit is syscall 0; every other target's is 60, lowered per target
+# by the backend). Never returns; the `return 0` is for the parser. Callers keep their own names (_vec_die, _hm_die, …).
+fn _fatal_exit(code): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    syscall(0, code);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    syscall(60, code);
+    #endif
+    return 0;
+}

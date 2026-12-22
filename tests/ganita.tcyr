@@ -6395,15 +6395,16 @@ var D_SF = 0x7F800BBB;
 assert_eq(ganita_f32_hypot_cr(D_QF, D_SF), 0x7FC00AAA, "f32 hypot_cr(qNaN, sNaN) = x");
 assert_eq(ganita_f32_hypot_cr(D_SF, D_QF), 0x7FC00BBB, "f32 hypot_cr(sNaN, qNaN) = x, quieted");
 
-test_group("the typed tier's boundary: f64 into f32 narrows, f32 into f64 keeps its bits (1.3.1)");
+test_group("the typed tier's boundary: f64 into f32 narrows, f32 into f64 widens (1.3.1, 1.5.2)");
 # src/crmath_api.cyr's CALLING CONVENTION, pinned so that a compiler change in either direction shows here (then
-# update that paragraph). Expected bits: MPFR's.
+# update that paragraph). Expected bits: MPFR's. The f32-into-f64 row changed so: through cyrius 6.7.22 a typed f32
+# kept its 32-bit pattern there and exp_cr of it was 1; from 6.7.23 it is widened exactly.
 var D_TF32: f32 = 0.75;
 var D_TF64: f64 = 0.75;
 assert_eq(ganita_f32_exp_cr(D_TF64), 0x40077CEE, "a typed f64 into a binary32 _cr function is narrowed: RN32(e^0.75)");
 assert_eq(ganita_f64_exp_cr(f32_to(D_TF32)), 0x4000EF9DB467DCF8, "a typed f32 widened with f32_to: RN(e^0.75)");
-assert_eq(ganita_f64_exp_cr(D_TF32), 0x3FF0000000000000,
-  "a typed f32 into a binary64 _cr function is NOT widened: its bits are a subnormal, e^that = 1");
+assert_eq(ganita_f64_exp_cr(D_TF32), 0x4000EF9DB467DCF8,
+  "a typed f32 into a binary64 _cr function is widened: RN(e^0.75), as with f32_to (1 through cyrius 6.7.22)");
 # tanh_fast is untyped in both formats (bit patterns in and out), unlike its _cr twins: both call styles.
 var D_TB = 0x3F400000;
 assert_eq(ganita_f32_tanh_fast(D_TB), 0x3F22991F, "f32 tanh_fast(the bits of 0.75f) = RN32(tanh 0.75)");

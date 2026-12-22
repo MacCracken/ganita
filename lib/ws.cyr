@@ -50,7 +50,7 @@ enum WsRecvStatus {
     WS_RECV_OK      = 0;   # a frame was read: its payload is returned
     WS_RECV_TIMEOUT = 1;   # no frame began within the wait: nothing was read, the state is unchanged
     WS_RECV_CLOSED  = 2;   # not OPEN, or it ended while the frame was read (a refused frame too)
-    WS_RECV_ERROR   = 3;   # the wait itself failed (agnos has no poll: -38); the state is unchanged
+    WS_RECV_ERROR   = 3;   # the wait itself failed (agnos before 1.57.18 has none); the state is unchanged
 }
 
 # WebSocket handle layout (56 bytes)
@@ -500,14 +500,15 @@ fn ws_recv_frame(ws, opcode_out, len_out): i64 {
 # connection was not OPEN or ended while the frame was read (a frame that stops part-way, or one
 # ws_recv_frame refuses — a control frame over 125 bytes or fragmented among them, 6.7.19 — stays
 # fatal: the stream position is lost); WS_RECV_ERROR returns 0 with the state unchanged when the
-# wait itself failed (agnos, which has no poll). Bytes ws_connect read past the 101 are a frame
+# wait itself failed (an agnos kernel before 1.57.18 has none). Bytes ws_connect read past the 101 are a frame
 # already there: no wait. len_out is 0 unless a frame is returned.
 #
 # ⛔ 6.7.19 (yantra 1.2.1's filing,
 # issues/archived/2026-12-06-ws-read-timeout-between-frames-closes-the-connection.md): a client that bounded
 # its reads with sock_set_recv_timeout could not tell "no frame yet" from "the stream broke" — the
-# first expiry closed the connection for good. This waits for readiness (fd_wait_ready: poll on
-# Linux and macOS, WSAPoll on Windows) instead, so a timeout consumes nothing. CHANGELOG [6.7.19]
+# first expiry closed the connection for good. This waits for readiness (_net_wait_ms: poll on
+# Linux and macOS, WSAPoll on Windows, epoll on agnos) instead, so a timeout consumes nothing.
+# CHANGELOG [6.7.19]
 fn ws_recv_frame_timeout(ws, ms, opcode_out, len_out, status_out): i64 {
     store64(len_out, 0);
     if (ws_state(ws) != WS_OPEN) {

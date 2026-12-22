@@ -132,10 +132,20 @@ fn atomic_cas(ptr, expected, new): i64 {
         # v6.0.67: param_load(reg, idx) replaces the hand-rolled [rbp-N] param
         # loads — prologue-drift-proof (the sigil/atomic coupling bug class). Frame:
         # [rbp-32]=ret. param_load resolves param slots at emit time.
+        # Win64 makes rdi nonvolatile (the callee hands it back unchanged), so the PE arm takes
+        # ptr in rdx, volatile on both ABIs. CHANGELOG [6.8.0]
+        #ifndef CYRIUS_TARGET_WIN
         param_load(rdi, 0);            # ptr
         param_load(rax, 1);            # expected (cmpxchg implicit src)
         param_load(rcx, 2);            # new
         0xF0; 0x48; 0x0F; 0xB1; 0x0F;  # lock cmpxchg [rdi], rcx
+        #endif
+        #ifdef CYRIUS_TARGET_WIN
+        param_load(rdx, 0);            # ptr
+        param_load(rax, 1);            # expected (cmpxchg implicit src)
+        param_load(rcx, 2);            # new
+        0xF0; 0x48; 0x0F; 0xB1; 0x0A;  # lock cmpxchg [rdx], rcx
+        #endif
         0x0F; 0x94; 0xC0;              # sete al            ; ZF -> al (1 if swap, 0 if not)
         0x48; 0x0F; 0xB6; 0xC0;        # movzx rax, al
         0x48; 0x89; 0x45; 0xE0;        # mov [rbp-32], rax  ; ret
@@ -191,9 +201,17 @@ fn atomic_fetch_add(ptr, delta): i64 {
     #ifdef CYRIUS_ARCH_X86
     asm {
         # v6.0.67: param_load replaces hand-rolled [rbp-N] param loads. Frame: [rbp-24]=ret.
+        # The PE arm takes ptr in rdx: Win64's rdi is nonvolatile (see atomic_cas). CHANGELOG [6.8.0]
+        #ifndef CYRIUS_TARGET_WIN
         param_load(rdi, 0);            # ptr
         param_load(rax, 1);            # delta (also receives old)
         0xF0; 0x48; 0x0F; 0xC1; 0x07;  # lock xadd [rdi], rax
+        #endif
+        #ifdef CYRIUS_TARGET_WIN
+        param_load(rdx, 0);            # ptr
+        param_load(rax, 1);            # delta (also receives old)
+        0xF0; 0x48; 0x0F; 0xC1; 0x02;  # lock xadd [rdx], rax
+        #endif
         0x48; 0x89; 0x45; 0xE8;        # mov [rbp-24], rax  ; ret = old
     }
     #endif
