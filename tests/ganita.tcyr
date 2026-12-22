@@ -7732,6 +7732,24 @@ assert_eq(_linalg_tri_prod(0x3FF8000000000001, 0xBFF8000000000001, 0), f64_mul(0
 assert_eq(_linalg_tri_prod(0x7FE0000000000000, 0x7FE0000000000000, 0 - 64), 0x7FF0000000000000,
   "  ... (2^1023, 2^1023, -64): +inf, 2^1982");
 assert_eq(_linalg_tri_prod(0x8000000000000000, 0x4000000000000000, 64), 0x8000000000000000, "  ... (-0, 2, 64): -0");
+# A term that is lost alone: row 0 follows x_1 = 2^2060, 17 levels down, where b_0 = 2^70 and 2^70·x_2 are exact and
+# cancel, and x_3 = 1 + 2^-52 is 0. Only that product says the row must go back up a scale.
+var P2_C = ganita_mat_identity(4);
+ganita_mat_set(P2_C, 0, 2, 0x4450000000000000);   # 2^70
+ganita_mat_set(P2_C, 0, 3, F64_ONE);
+ganita_mat_set(P2_C, 1, 1, 0x0000000000004000);   # 2^-1060
+store64(P2_B, 0x4450000000000000);
+store64(P2_B + 8, 0x7E70000000000000);            # 2^1000
+store64(P2_B + 16, F64_ONE);
+store64(P2_B + 24, 0x3FF0000000000001);
+assert_eq(ganita_mat_lu_solve(P2_C, P2_P, P2_B, P2_X) == 0 && load64(P2_X) == 0xBFF0000000000001
+  && load64(P2_X + 8) == 0x7FF0000000000000, 1, "lu_solve, 2^70 - 2^70·1 - (1 + 2^-52) after x_1 = 2^2060: x_0 = -(1 + 2^-52)");
+# The end of the range, exactly: x_1 = 2^2060 and x_0 = -c·2^2060. Level 32 holds 2^3071 and not 2^3072.
+assert_eq(ganita_mat_lu_solve(t_m2(F64_ONE, 0x7F20000000000000, 0, 0x0000000000004000), P2_P,
+    t_arr2(0, 0x7E70000000000000), P2_X) == 0 && load64(P2_X) == 0xFFF0000000000000, 1,
+  "lu_solve, x_0 = -2^3071: 0 and -inf, the last component the 32 levels hold");
+assert_eq(ganita_mat_lu_solve(t_m2(F64_ONE, 0x7F30000000000000, 0, 0x0000000000004000), P2_P,
+    t_arr2(0, 0x7E70000000000000), P2_X), 0 - 2, "  ... x_0 = -2^3072: -2");
 
 test_group("linalg: a watched pass keeps a level for every row, however many moves it makes (1.5.2)");
 # Through 1.5.1 a pass recorded its level changes in 96 words, and past 63 of them it no longer took a row down a
@@ -7815,5 +7833,22 @@ while (P3_I < 98) {
     P3_I = P3_I + 1;
 }
 assert_eq(t_alt_wrong(P3_X, 98), 0, "  ... and the same x");
+# The record's last byte, and the refusal past it: the back pass's last row alone, x_0 = 2^1000 / 2^-30 with every
+# other x_j = 0, all coefficients read from one word (both strides 0). No solver can ask for the second.
+var P3_C = t_arr2(0x3E10000000000000, 0);
+var P3_L = alloc(8 * (_LINALG_TRI_ROWS + 1));
+var P3_M = alloc(_LINALG_TRI_ROWS);
+P3_I = 1;
+while (P3_I <= _LINALG_TRI_ROWS) {
+    store64(P3_L + P3_I * 8, 0);
+    P3_I = P3_I + 1;
+}
+store64(P3_L, 0x7E70000000000000);
+assert_eq(_linalg_tri_pass(P3_L, 8, _LINALG_TRI_ROWS, P3_C, 0, 0, 0, 0, 0, 0, P3_M, _LINALG_TRI_ROWS - 1) == 1
+  && load8(P3_M + _LINALG_TRI_ROWS - 2) == 0 && load8(P3_M + _LINALG_TRI_ROWS - 1) == 1, 1,
+  "_linalg_tri_pass, _LINALG_TRI_ROWS rows, a move at the last: 1, its level in the record's last byte");
+store64(P3_L, 0x7E70000000000000);
+assert_eq(_linalg_tri_pass(P3_L, 8, _LINALG_TRI_ROWS + 1, P3_C, 0, 0, 0, 0, 0, 0, P3_M, _LINALG_TRI_ROWS), 0 - 1,
+  "  ... one row more: -1, nothing written past the record");
 
 var r = assert_summary();
