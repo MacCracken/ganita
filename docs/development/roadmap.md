@@ -236,16 +236,17 @@ release is additive.
 - **Special functions** — in scope, arriving when a second consumer needs them (*Scope decisions*
   below). They would take a 1.N.x line of their own, after 1.7.x's correctly rounded primitives.
 - **G-5 — `_f64_rem_pio2` is a stdlib-private dependency**
-  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.7.21 pin, and
-  cyrius's W2 notes say it must not become `private`. If cyrius ever restricts it, ganita needs a
-  public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
+  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.0 pin, and
+  cyrius's roadmap (*Constraints on any fold release*) names it among the internals it must not make
+  `private`. If cyrius ever restricts it, ganita needs a public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
   `F64_*` constants (*Upstream*).
 - **The cyrius pin.** It moves only when asked (*Pin history* below has the sequence).
 
 ## Upstream
 
 Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3.1 audit report
-(appendix); none is filed yet.
+(appendix). Re-checked on cyrius 6.8.0 at 1.5.2: the typed f32 → f64 boundary and the re-fold are
+done, the constants are part of an open cyrius issue, and impetus's two are not filed.
 
 - **impetus — `_im_cr_hypot`'s NaN pair.** With both arguments NaN it returns x + y, so the target
   picks the NaN: x86_64 returns x's, aarch64 y's when x is quiet and y signalling. ganita 1.3.1
@@ -254,25 +255,23 @@ Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3
 - **impetus — `_im_cr_hypot_slow_calls`.** Test instrumentation in library code: a plain global
   incremented on every slow-path call, so not thread-safe, and the only global ganita's library
   writes at run time (vendored as `_gcr_im_hypot_slow_calls`; it never feeds a result).
-- **cyrius — the typed f32 → f64 boundary.** A typed f32 given to an f64 parameter keeps its 32-bit
-  pattern, not widened and with no warning (`ganita_f64_exp_cr` of a typed f32 0.75 returns 1.0),
-  while a typed f64 given to an f32 parameter is narrowed. Request: widen, or warn. The
-  integer-literal warning is uneven besides: at 6.7.18 it fires for a non-zero literal below 2^52,
-  wherever the call sits, so a binary64 pattern such as 0x3FE8000000000000 passes into an f64
-  parameter silently while every non-zero binary32 pattern warns in an f32 one, as a small integer
-  does in either.
+- ~~**cyrius — the typed f32 → f64 boundary.**~~ **Done in cyrius 6.7.23**: an f32 value stored into
+  an f64 slot is widened exactly, so `ganita_f64_exp_cr` of a typed f32 0.75 is RN(e^0.75) (it was
+  1.0, with no warning). The integer-literal warning went with it: a binary64 pattern in an f32 slot,
+  the case that lost the value silently, now warns.
 - **stdlib — the `F64_*` constants are writable `var`s**, and stdlib code ganita calls reads them:
   `_f64_rem_pio2`'s large-argument path (F64_ONE and F64_HALF; `ganita_f64_tan` from
   |x| = 2^20·π/2, on every target); the sin and cos polyfills every target lowers `f64_sin` /
   `f64_cos` to, whose kernels read F64_HALF and F64_ONE (`ganita_f32_sin` / `ganita_f32_cos`);
   and, on aarch64, the exp, ln, log2, exp2 and atan polyfills. A consumer that writes one still
   moves ganita's results there, although math_advanced's own reads are private consts from 1.3.1.
-  The fix is stdlib's: make them `const` (still `var`s at 6.7.21). With G-5, `_f64_rem_pio2` is
-  still a plain `fn` at 6.7.21.
-- **cyrius — re-fold ganita: done at cyrius 6.7.19**, whose `lib/ganita.cyr` is 1.5.0 (1.2.15 through
-  6.7.18), and 6.7.21's still is; 1.5.1 waits on the next fold. A consumer that needs a release
-  newer than its toolchain's fold vendors `dist/ganita.cyr` and leaves `ganita` out of
-  `[deps].stdlib` (README, *Consuming*).
+  The fix is stdlib's: make them `const`, or have its kernels read private copies. Still `var`s at
+  6.8.0, where F64_HALF = 0.25 moves `f64_cos(0.5)` itself. cyrius has the open issue
+  `2026-10-08-lib-public-constants-const-migration`, placed in its roadmap.
+- ~~**cyrius — re-fold ganita.**~~ **Done**: cyrius 6.7.19 to 6.7.21 carry 1.5.0 and 6.7.22 to 6.8.0
+  carry 1.5.1, `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
+  that needs one its toolchain does not carry yet vendors `dist/ganita.cyr` and leaves `ganita` out
+  of `[deps].stdlib` (README, *Consuming*).
 
 ## Scope decisions
 
