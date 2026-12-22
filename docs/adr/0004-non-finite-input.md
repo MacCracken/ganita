@@ -1,6 +1,6 @@
 # ADR 0004 — NaN and infinite input: refuse where a function judges the matrix, propagate where it carries values
 
-**Status**: Accepted (amended at 1.3.0, 1.3.1, 1.4.0 and 1.4.1; each change names its release where it is made)
+**Status**: Accepted (amended at 1.3.0, 1.3.1, 1.4.0, 1.4.1 and 1.5.2; each change names its release where it is made)
 **Date**: 2026-10-03
 **Version**: 1.2.12
 
@@ -157,6 +157,11 @@ them, as IEEE arithmetic does.**
     (it is ±∞ above DBL_MAX, as from lu_solve); and an unmoved inverse's column with an entry
     below 2^-1022 is solved 2^64 up. What still rounds in the subnormals is listed in
     `state.md`'s Known gap 19: none of it is non-finite output.
+  - *Repaired at 1.5.2.* The opposite failure: past a first overflow, that pass could return a
+    finite component where the exact one is another number, or infinite, with a success status. A
+    product whose two orders both left the range lost its term, and after 63 level changes no row
+    came back down to a scale that held it. Both are closed, and a solve whose lost term lay past
+    the 32 levels is now refused.
 
 ## Alternatives considered
 

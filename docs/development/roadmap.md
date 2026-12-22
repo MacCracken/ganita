@@ -144,6 +144,13 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   G-17 (1.3.2) had left at the kernel's 1. A quiet NaN still gives 1, and no other result changes
   ([ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md)'s 1.5.1 amendment). The MPFR sweep
   `scripts/oracle/cr_verify.py`, broken since 1.3.2, runs again.
+- **1.5.2 — the watched substitution keeps every term and every row's level (2026-12-22).** Toolchain
+  6.7.21 → **6.8.0**. Two defects of G-18 (1.4.1), each a finite wrong component with a success
+  status from lu_solve, cholesky_solve, the unmoved inverse, gaussian_elim and least_squares, in a
+  system where some component passes 2^1024: a product whose two orders both leave the range lost its
+  term (`_linalg_tri_prod` forms it with the exponent apart), and past 63 level changes no row was
+  taken back down (the record is a byte a row now, not a list of 96 changes). *Upstream*'s f32 and
+  re-fold items closed; G-19 opened.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -183,7 +190,8 @@ CHANGELOG._ Exit criterion: the decisions below are taken and recorded (in ADR 0
   for a bit-pattern caller (checked at all 2^32 patterns), and a typed f64 argument would be
   narrowed, as `ganita_f32_tanh_cr` narrows it, instead of read by its low 32 bits. What it costs:
   an integer literal in an f32 slot draws a compiler warning, so a consumer's literal call starts
-  to warn (`tests/ganita.tcyr`'s two, tanh_fast of +inf and of −0, move into variables), the
+  to warn (in `tests/ganita.tcyr`, tanh_fast of −0 moves into a variable; its +inf pattern draws none
+  from cyrius 6.7.23), the
   assertion that pins the low-32-bit read flips to 0x3F22991F (RN32(tanh 0.75)), and ADR 0006,
   ADR 0007's 1.3.1 amendment, the `src/crmath_api.cyr` header and the function's doc change with
   it. The binary64 form stays untyped: typing it would make an untyped caller's
@@ -306,7 +314,15 @@ Deliberately not in ganita, so that nobody adds them by accident:
 
 ---
 
-## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21)
+## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0)
+
+**1.5.2 moved it to `cyrius = "6.8.0"`** by the same sequence, before any other change: the pin, then
+`cyrius lib sync --full --relock` (125 files, byte-identical to the 6.8.0 snapshot, whose
+`SOURCE_COMMIT` records it matches the tag: 79 changed against 6.7.21, 9 new) and `cyrius deps
+--verify`. 1.5.1's own source was green but for one row, which pinned the f32-into-f64 crossing that
+cyrius 6.7.23 changed, and one archived repro drew a new warning. `cyrius deps` alone does not
+re-lock across a pin move: it names `lib sync --full`. `_f64_rem_pio2` is still a plain `fn` in
+6.8.0's `lib/math.cyr` (G-5).
 
 **1.5.1 moved it to `cyrius = "6.7.21"`**, with its one fix: the pin, then `cyrius lib sync --full
 --relock` (116 files, byte-identical to the 6.7.21 snapshot: 74 changed against 6.7.18, and

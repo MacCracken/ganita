@@ -4,6 +4,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.2] — 2026-12-22 — a watched solve keeps every term and every row's scale; cyrius 6.8.0
+
+Two defects in 1.4.1's watched substitution, found by a review of the code no audit had read. Each returned a **finite
+wrong component with a success status** from `lu_solve`, `cholesky_solve`, `inv` / `inv_into`, `gaussian_elim` and
+`least_squares`. Both need a system in which some component, or a row's sum, passes 2^1024 beside ordinary ones: a
+solve that overflows nowhere keeps its bits.
+- **Assertions:** **10,881** (was 10,856): 2,392 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. Green on x86_64 (plain, poison and bounds-checked), and on hardware on aarch64 Linux, macOS arm64, macOS
+  x86_64 and Windows.
+- **Public functions:** 151, unchanged, plus the 55 aliases (`cyrius coverage` 206/206). Word-boundary coverage
+  **309/309**: one new private helper, `_linalg_tri_prod`, called by name.
+- **Bits:** only the solves the two defects reached (the differential below). The fuzz digest is unchanged on every
+  target.
+- **Toolchain:** pin **6.7.21 → 6.8.0**, the latest release. No library change was needed for it.
+
+### Fixed
+
+- **A term lost between two scales.** A watched solve holds each component at a scale of its own, x·2^(-64·level), and
+  takes a product c·x_j from x_j's level to the row's. Where c·x_j overflowed, x_j was taken down first; where x_j taken
+  up overflowed, the product was formed first. Either second order can underflow: the term became 0 and the row
+  finished without it. U = [[2^-1060, 2^1023], [0, 1]] with b = (0, 2) gave x_0 = 0 with status 0, for an exact −2^2084
+  (now −∞). At the default `LINALG_EPS` a 62×62 with a unit diagonal and superdiagonal entries from 2^-900 to −2^39
+  gave 2^-1000 for a finite −2^142 from `lu_solve`, `gaussian_elim` and `least_squares`. The product is now formed with
+  its exponent apart in those two cases, and rounded once.
+- **A row solved at another row's scale.** A watched solve recorded its level changes in 96 words, and with 63 of them
+  used no longer took a row back down. Every later row was then solved at the highest level yet, where an ordinary
+  component underflows to 0: 150 equations alternating 1·x = 1 with 2^-1060·x = 2^1000 answered 0 to 44 of the 75
+  1·x = 1, and a 160×160 with a unit diagonal lost 28 components at the default `LINALG_EPS`. It now keeps a level for
+  every row, one byte each, so there is no limit.
+
+### Changed
+
+- **Some solves that returned a wrong answer are now refused.** Where the lost term belonged to a component, or a row's
+  sum, past about 2^3072, the solve now reaches the documented end of its range: −2 from `lu_solve`, `cholesky_solve`
+  and `least_squares`, 0 from `inv_into` and `gaussian_elim`, null from `inv`. 16 of the 720,000 systems below.
+- **Stack:** the watch of `lu_solve`, `cholesky_solve` and `inv` takes 11.6 KB of stack (was 1.5 KB), and only once a
+  row has overflowed; `gaussian_elim` and `least_squares` hold 5.8 KB in their own frame (was 0.8 KB).
+- **cyrius 6.7.21 → 6.8.0.** `lib/` is the 125-file 6.8.0 snapshot (79 files changed, 9 new) and `cyrius.lock` is
+  re-locked. 1.5.1's own source passed every suite on it but one row: from cyrius 6.7.23 **a typed `f32` given to a
+  binary64 `_cr` function is widened**, so `ganita_f64_exp_cr` of a typed f32 0.75 is RN(e^0.75), where through 6.7.22
+  its bits were read and the result was 1. ganita's signatures did not change; `f32_to` first is right on every
+  toolchain. The bundle still compiles without a warning from cyrius 6.7.8 on, with the same library results.
+- An archived repro binds a bit pattern to a variable: as a literal it draws a warning from cyrius 6.7.23.
+
+### Added
+
+- **Tests.** 25 rows: both defects through all five solvers, at `LINALG_EPS` 0 and at its default, the new helper, and
+  the level record's size against `GANITA_MAT_MAX_ELEMS`. Twelve of them fail on 1.5.1's code. The rows that read the
+  old record were rewritten for the new one.
+- **Differential against 1.5.1**, and against the same solves in 53-bit arithmetic with an unbounded exponent: 720,000
+  random systems (n ≤ 12, exponents over the whole binary64 range, `LINALG_EPS` = 0) through the five solvers. 87
+  results move, each changed solution to within 2 ulps of the unbounded solve's, almost all exactly; 16 are refused,
+  each of which 1.5.1 had answered wrongly; no component moves away. At n = 70 to 220, 12 of 1,000 move, none away.
+
+### Documentation
+
+- The calling convention (`src/crmath_api.cyr`, [ADR 0006](docs/adr/0006-correctly-rounded-tier-is-opt-in.md)'s 1.5.2
+  amendment, example 06 and the examples README) says how a typed f32 crosses into a binary64 function on each
+  toolchain, and which integer literals draw a warning.
+- Two of the roadmap's *Upstream* items are done (the f32 widening; cyrius carries ganita 1.5.1 from 6.7.22). A new item,
+  G-19, asks whether `hypot_cr` of an infinity and a signalling NaN should be a quiet NaN, as IEEE 754-2019 has it; it
+  stays +∞ here, now stated in the doc.
+
 ## [1.5.1] — 2026-12-18 — pow_cr gives a quiet NaN for a signalling one; cyrius 6.7.21
 
 One filing closed: `ganita_f64_pow_cr` and `ganita_f32_pow_cr` answered 1 for pow(sNaN, ±0) and pow(+1, sNaN), where
