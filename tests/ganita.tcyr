@@ -7209,26 +7209,28 @@ assert_eq(ganita_mat_least_squares(Q4_B, t_arr3(F64_ONE, 0x4000000000000000, 0x4
 
 test_group("linalg: the watched triangular passes and their callers, directly (1.4.0)");
 # The private helpers behind G-9 and G-10, each called by name on a case worked by hand.
-# 1.4.1: a pass records level CHANGES, position·64 + level (G-18).
-var W5_MV = alloc(64);
-store64(W5_MV, 66);
-store64(W5_MV + 8, 192);
-assert_eq(_linalg_tri_level(W5_MV, 2, 0), 0, "_linalg_tri_level(to 2 at 1, to 0 at 3) at 0: 0, before the first");
-assert_eq(_linalg_tri_level(W5_MV, 2, 2), 2, "  ... at 1 and 2: 2");
-assert_eq(_linalg_tri_level(W5_MV, 2, 3), 0, "  ... at 3: 0, a change counts at its own position");
-assert_eq(_linalg_tri_level(W5_MV, 2, 9), 0, "  ... past the last: the last change's");
-assert_eq(_linalg_tri_level(0, 0, 9), 0, "  ... no changes: 0");
+# 1.5.2: a pass that moved records every row's level, one byte a position (1.4.1 – 1.5.1: a list of changes).
+var W5_MV = alloc(8);
+store8(W5_MV, 0);
+store8(W5_MV + 1, 2);
+store8(W5_MV + 2, _LINALG_TRI_CAP);
+assert_eq(_linalg_tri_level(W5_MV, 1, 0), 0, "_linalg_tri_level(0, 2, 32) at 0: 0");
+assert_eq(_linalg_tri_level(W5_MV, 1, 1), 2, "  ... at 1: 2");
+assert_eq(_linalg_tri_level(W5_MV, 1, 2), 32, "  ... at 2: 32, the cap");
+assert_eq(_linalg_tri_level(0, 0, 9), 0, "  ... a pass that never moved, with no record: 0");
+assert_eq(_LINALG_TRI_ROWS * _LINALG_TRI_ROWS <= GANITA_MAT_MAX_ELEMS
+  && (_LINALG_TRI_ROWS + 1) * (_LINALG_TRI_ROWS + 1) > GANITA_MAT_MAX_ELEMS, 1,
+  "_LINALG_TRI_ROWS is the largest n of an n×n under GANITA_MAT_MAX_ELEMS: a record holds any solver's rows");
 # A back pass on diag(1, 2^-30) with x = (1, 2^1000): row 1 overflows (2^1030) and moves at position 0,
 # so the pass ends at level 1 with x' = (2^-64, 2^966); unscaled, (1, +inf).
 var W5_U = t_m2(F64_ONE, 0, 0, 0x3E10000000000000);
 var W5_X = alloc(32);
 store64(W5_X, F64_ONE);
 store64(W5_X + 8, 0x7E70000000000000);
-# room for _LINALG_TRI_SLOTS changes, as the callers' var fmv[768]
-var W5_M = alloc(768);
+var W5_M = alloc(_LINALG_TRI_ROWS);
 assert_eq(_linalg_tri_pass(W5_X, 8, 2, W5_U + 16, 16, 8, 0, 0, 0, 0, W5_M, 0), 1,
-  "_linalg_tri_pass, back, diag(1, 2^-30), (1, 2^1000): one level change");
-assert_eq(load64(W5_M), 1, "  ... at position 0, to level 1 (0·64 + 1)");
+  "_linalg_tri_pass, back, diag(1, 2^-30), (1, 2^1000): 1, it moved");
+assert_eq(load8(W5_M) == 1 && load8(W5_M + 1) == 1, 1, "  ... both positions at level 1");
 assert_eq(load64(W5_X) == 0x3BF0000000000000 && load64(W5_X + 8) == 0x7C50000000000000, 1,
   "  ... x = (2^-64, 2^966) at level 1");
 _linalg_tri_unscale(W5_X, 8, 2, W5_M, 1, 0);
@@ -7236,11 +7238,11 @@ assert_eq(load64(W5_X) == F64_ONE && load64(W5_X + 8) == 0x7FF0000000000000, 1,
   "_linalg_tri_unscale: (1, +inf), each component times 2^64 once");
 store64(W5_X, F64_ONE);
 _linalg_tri_unscale(W5_X, 8, 1, 0, 0, 128);
-assert_eq(load64(W5_X), 0x47F0000000000000, "  ... e0 = 128, no changes: 1 becomes 2^128");
+assert_eq(load64(W5_X), 0x47F0000000000000, "  ... e0 = 128, a pass that never moved: 1 becomes 2^128");
 store64(W5_X, t_d(3));
 store64(W5_X + 8, t_d(4));
 assert_eq(_linalg_tri_pass(W5_X, 8, 2, W5_U + 16, 16, 8, 0, 0, 0, 0, W5_M, 1), 0,
-  "_linalg_tri_pass from position 1 (row 0), nothing overflows: no level change");
+  "_linalg_tri_pass from position 1 (row 0), nothing overflows: 0, it never moved");
 assert_eq(load64(W5_X) == t_d(3) && load64(W5_X + 8) == t_d(4), 1, "  ... x_0 = 3, x_1 as it was");
 # The 4x4 U of 2^-1000 on the diagonal and 2^1000 above it (see the group before): its back pass needs
 # more than 32 levels, so _linalg_tri_pass gives up (-1) and both solvers' watches refuse (-2).
@@ -7338,22 +7340,22 @@ assert_eq(ganita_mat_cholesky_solve(L1_L, t_arr2(0x7E70000000000000, 0x00C000000
   "cholesky_solve(diag(2^-30, 1), (2^1000, 2^-1011)): 0");
 assert_eq(load64(L1_Y) == 0x7FF0000000000000 && load64(L1_Y + 8) == 0x00C0000000000000, 1,
   "  ... x = (+inf, 2^-1011) (1.4.0: (+inf, 0))");
-# The pass itself on the first system: two level changes, to 1 at position 0 (x_2) and back to 0 at
-# position 1 (x_1), and x' = (-4095, 2^-1011, 2^966) before _linalg_tri_unscale.
-var L1_MV = alloc(768);
+# The pass itself on the first system: x_2 (position 0) at level 1, x_1 and x_0 back at level 0, and
+# x' = (-4095, 2^-1011, 2^966) before _linalg_tri_unscale.
+var L1_MV = alloc(_LINALG_TRI_ROWS);
 var L1_W = t_arr3(F64_ONE, 0x00C0000000000000, 0x7E70000000000000);
-assert_eq(_linalg_tri_pass(L1_W, 8, 3, L1_U + 16, 24, 8, 0, 0, 0, 0, L1_MV, 0), 2,
-  "_linalg_tri_pass, back, on U: two level changes");
-assert_eq(load64(L1_MV) == 1 && load64(L1_MV + 8) == 64, 1, "  ... 0·64 + 1 and 1·64 + 0");
+assert_eq(_linalg_tri_pass(L1_W, 8, 3, L1_U + 16, 24, 8, 0, 0, 0, 0, L1_MV, 0), 1,
+  "_linalg_tri_pass, back, on U: 1, it moved");
+assert_eq(load8(L1_MV) == 1 && load8(L1_MV + 1) == 0 && load8(L1_MV + 2) == 0, 1, "  ... levels 1, 0, 0 by position");
 assert_eq(load64(L1_W) == 0xC0AFFE0000000000 && load64(L1_W + 8) == 0x00C0000000000000
   && load64(L1_W + 16) == 0x7C50000000000000, 1, "  ... x' = (-4095, 2^-1011, 2^966)");
-# One row by hand: row 0 of diag(1, 2^-30) with x_1' = 2^966 at level 1 (one change, 0·64 + 1) and its
+# One row by hand: row 0 of diag(1, 2^-30) with x_1' = 2^966 at level 1 (position 0's byte) and its
 # right-hand side 2^-1011. At level 1 that side is 2^-1075, rounded to 0: lost. At level 0 x_1 goes up to
 # 2^1030, +inf, so its product with the coefficient 0 is formed first: 0, and x_0 = 2^-1011, nothing lost.
 var L1_D = t_m2(F64_ONE, 0, 0, 0x3E10000000000000);
 var L1_R = t_arr2(0x00C0000000000000, 0x7C50000000000000);
 var L1_M1 = alloc(8);
-store64(L1_M1, 1);
+store8(L1_M1, 1);
 var L1_LOST = alloc(8);
 assert_eq(_linalg_tri_row(L1_R, 8, 2, L1_D + 16, 16, 8, 0, 0, 0, 0, L1_M1, 1, 1, L1_LOST), 0,
   "_linalg_tri_row, row 0 at level 1: 0");
@@ -7730,5 +7732,88 @@ assert_eq(_linalg_tri_prod(0x3FF8000000000001, 0xBFF8000000000001, 0), f64_mul(0
 assert_eq(_linalg_tri_prod(0x7FE0000000000000, 0x7FE0000000000000, 0 - 64), 0x7FF0000000000000,
   "  ... (2^1023, 2^1023, -64): +inf, 2^1982");
 assert_eq(_linalg_tri_prod(0x8000000000000000, 0x4000000000000000, 64), 0x8000000000000000, "  ... (-0, 2, 64): -0");
+
+test_group("linalg: a watched pass keeps a level for every row, however many moves it makes (1.5.2)");
+# Through 1.5.1 a pass recorded its level changes in 96 words, and past 63 of them it no longer took a row down a
+# level: every later row was solved at the highest level yet, and an ordinary component underflowed to 0 there, with a
+# success status. 150 equations by turns 1·x = 1 and 2^-1060·x = 2^1000 (exact 2^2060): 44 of the 75 ones were 0.
+var P3_D = ganita_mat_new(150, 150);
+var P3_P = alloc(8 * 160);
+var P3_B = alloc(8 * 160);
+var P3_X = alloc(8 * 160);
+var P3_I = 0;
+while (P3_I < 160) {
+    store64(P3_P + P3_I * 8, P3_I);
+    store64(P3_B + P3_I * 8, F64_ONE);
+    P3_I = P3_I + 1;
+}
+P3_I = 0;
+while (P3_I < 150) {
+    if ((P3_I & 1) == 1) {
+        ganita_mat_set(P3_D, P3_I, P3_I, 0x0000000000004000);
+        store64(P3_B + P3_I * 8, 0x7E70000000000000);
+    } else {
+        ganita_mat_set(P3_D, P3_I, P3_I, F64_ONE);
+    }
+    P3_I = P3_I + 1;
+}
+# The components of x (n words) that are not what a system's x_i should be: 1 where i is even and +inf where it is odd.
+fn t_alt_wrong(x, n): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        var want = 0x3FF0000000000000;
+        if ((i & 1) == 1) { want = 0x7FF0000000000000; }
+        if (load64(x + i * 8) != want) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+assert_eq(ganita_mat_lu_solve(P3_D, P3_P, P3_B, P3_X), 0, "lu_solve, 150 equations, a move at each: 0");
+assert_eq(t_alt_wrong(P3_X, 150), 0, "  ... every x_i = 1 or +inf (1.5.1: 44 of the ones were 0)");
+# Both passes of cholesky_solve on L = diag(1, 2^-530, ..): y = b/d and x = y/d, 2^1000·2^1060.
+P3_I = 1;
+while (P3_I < 150) {
+    ganita_mat_set(P3_D, P3_I, P3_I, 0x1ED0000000000000);
+    P3_I = P3_I + 2;
+}
+assert_eq(ganita_mat_cholesky_solve(P3_D, P3_B, P3_X), 0, "cholesky_solve, diag(1, 2^-530, ..): 0");
+assert_eq(t_alt_wrong(P3_X, 150), 0, "  ... every x_i = 1 or +inf, both passes moving at each row");
+# The DEFAULT LINALG_EPS: 160x160 with a unit diagonal, b all 1, a chain of 61 -2^39 above the diagonal's last 62 rows
+# (x_98 passes 2^2300) and x_98 in every odd row before them. Even rows are 1·x = 1; 28 of them were 0.
+var P3_U = ganita_mat_identity(160);
+P3_I = 98;
+while (P3_I < 159) {
+    ganita_mat_set(P3_U, P3_I, P3_I + 1, 0xC260000000000000);
+    P3_I = P3_I + 1;
+}
+P3_I = 1;
+while (P3_I < 98) {
+    ganita_mat_set(P3_U, P3_I, 98, 0xBFF0000000000000);
+    P3_I = P3_I + 2;
+}
+var P3_A = ganita_mat_new(160, 161);
+P3_I = 0;
+while (P3_I < 160) {
+    store64(P3_B + P3_I * 8, F64_ONE);
+    var P3_J = 0;
+    while (P3_J < 160) {
+        ganita_mat_set(P3_A, P3_I, P3_J, ganita_mat_get(P3_U, P3_I, P3_J));
+        P3_J = P3_J + 1;
+    }
+    ganita_mat_set(P3_A, P3_I, 160, F64_ONE);
+    P3_I = P3_I + 1;
+}
+assert_eq(ganita_mat_lu_solve(P3_U, P3_P, P3_B, P3_X) == 0 && t_alt_wrong(P3_X, 98) == 0, 1,
+  "lu_solve, a 160x160 with a unit diagonal: x_0 .. x_97 = 1, +inf, .. (1.5.1: 28 ones were 0)");
+assert_eq(ganita_mat_least_squares(P3_U, P3_B, P3_X) == 0 && t_alt_wrong(P3_X, 98) == 0, 1,
+  "  ... least_squares, default LINALG_EPS: 0 and the same");
+assert_eq(ganita_mat_gaussian_elim(P3_A), 1, "  ... gaussian_elim, default LINALG_EPS: 1");
+P3_I = 0;
+while (P3_I < 98) {
+    store64(P3_X + P3_I * 8, ganita_mat_get(P3_A, P3_I, 160));
+    P3_I = P3_I + 1;
+}
+assert_eq(t_alt_wrong(P3_X, 98), 0, "  ... and the same x");
 
 var r = assert_summary();
