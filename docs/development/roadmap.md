@@ -318,7 +318,7 @@ Deliberately not in ganita, so that nobody adds them by accident:
 
 **1.5.2 moved it to `cyrius = "6.8.0"`** by the same sequence, before any other change: the pin, then
 `cyrius lib sync --full --relock` (125 files, byte-identical to the 6.8.0 snapshot, whose
-`SOURCE_COMMIT` records it matches the tag: 79 changed against 6.7.21, 9 new) and `cyrius deps
+`SOURCE_COMMIT` records it matches the tag: 77 changed against 6.7.21, 9 new) and `cyrius deps
 --verify`. 1.5.1's own source was green but for one row, which pinned the f32-into-f64 crossing that
 cyrius 6.7.23 changed, and one archived repro drew a new warning. `cyrius deps` alone does not
 re-lock across a pin move: it names `lib sync --full`. `_f64_rem_pio2` is still a plain `fn` in

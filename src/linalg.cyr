@@ -1285,7 +1285,8 @@ fn _linalg_tri_unscale(x, xs, n, mv, moved, e0): i64 {
 # every later row was solved at the highest level (1.5.2; see _linalg_tri_pass's section).
 #
 # STACK: the watch keeps a level per row in two _LINALG_TRI_ROWS-byte arrays, 11.6 KB of stack,
-# taken only in a solve whose row overflowed (1.5.2; 1.5 KB through 1.5.1).
+# taken only in a solve whose row overflowed (1.5.2; 1.5 KB through 1.5.1). cholesky_solve and inv
+# do the same; gaussian_elim and least_squares hold one array, 5.8 KB, in their own frame.
 #
 # b and out_x hold n words and piv n entries (the caller guarantees those lengths; a
 # flat array carries none), and out_x must not overlap lu or piv.

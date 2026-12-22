@@ -10,7 +10,7 @@ Two defects in 1.4.1's watched substitution, found by a review of the code no au
 wrong component with a success status** from `lu_solve`, `cholesky_solve`, `inv` / `inv_into`, `gaussian_elim` and
 `least_squares`. Both need a system in which some component, or a row's sum, passes 2^1024 beside ordinary ones: a
 solve that overflows nowhere keeps its bits.
-- **Assertions:** **10,881** (was 10,856): 2,392 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+- **Assertions:** **10,886** (was 10,856): 2,397 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
   raw-include. Green on x86_64 (plain, poison and bounds-checked), and on hardware on aarch64 Linux, macOS arm64, macOS
   x86_64 and Windows.
 - **Public functions:** 151, unchanged, plus the 55 aliases (`cyrius coverage` 206/206). Word-boundary coverage
@@ -41,7 +41,7 @@ solve that overflows nowhere keeps its bits.
   and `least_squares`, 0 from `inv_into` and `gaussian_elim`, null from `inv`. 16 of the 720,000 systems below.
 - **Stack:** the watch of `lu_solve`, `cholesky_solve` and `inv` takes 11.6 KB of stack (was 1.5 KB), and only once a
   row has overflowed; `gaussian_elim` and `least_squares` hold 5.8 KB in their own frame (was 0.8 KB).
-- **cyrius 6.7.21 → 6.8.0.** `lib/` is the 125-file 6.8.0 snapshot (79 files changed, 9 new) and `cyrius.lock` is
+- **cyrius 6.7.21 → 6.8.0.** `lib/` is the 125-file 6.8.0 snapshot (77 files changed, 9 new) and `cyrius.lock` is
   re-locked. 1.5.1's own source passed every suite on it but one row: from cyrius 6.7.23 **a typed `f32` given to a
   binary64 `_cr` function is widened**, so `ganita_f64_exp_cr` of a typed f32 0.75 is RN(e^0.75), where through 6.7.22
   its bits were read and the result was 1. ganita's signatures did not change; `f32_to` first is right on every
@@ -50,13 +50,19 @@ solve that overflows nowhere keeps its bits.
 
 ### Added
 
-- **Tests.** 25 rows: both defects through all five solvers, at `LINALG_EPS` 0 and at its default, the new helper, and
-  the level record's size against `GANITA_MAT_MAX_ELEMS`. Twelve of them fail on 1.5.1's code. The rows that read the
-  old record were rewritten for the new one.
+- **Tests.** 30 rows: both defects through all five solvers, at `LINALG_EPS` 0 and at its default, the new helper, the
+  level record's size against `GANITA_MAT_MAX_ELEMS`, its last byte and the refusal past it, and the last component the
+  32 levels hold (2^3071, with 2^3072 refused). Twelve of the solvers' rows fail on 1.5.1's code. The rows that read
+  the old record were rewritten for the new one.
 - **Differential against 1.5.1**, and against the same solves in 53-bit arithmetic with an unbounded exponent: 720,000
   random systems (n ≤ 12, exponents over the whole binary64 range, `LINALG_EPS` = 0) through the five solvers. 87
   results move, each changed solution to within 2 ulps of the unbounded solve's, almost all exactly; 16 are refused,
   each of which 1.5.1 had answered wrongly; no component moves away. At n = 70 to 220, 12 of 1,000 move, none away.
+- **Differential against a model** that solves each row at the lowest scale that holds it finite: 2,033,000 random
+  systems (n ≤ 250, exponents uniform or crowded at the ends of the range) through `lu_solve` and `cholesky_solve`. Every solution
+  and every refusal is the model's, bit for bit. What is left is the bottom of the range, as in 1.5.1: a component below
+  2^-1022 is rounded there, and a later row that multiplies it by a large coefficient takes that error with it, under a
+  success status. Where 1.5.1 was wrong for that reason too, the two releases can give different wrong digits.
 
 ### Documentation
 
