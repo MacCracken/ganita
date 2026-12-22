@@ -995,10 +995,13 @@ fn _linalg_permute_in_place(v, piv, n): i64 {
 # [0, 1, 0], [0, 0, 2^-30]] with b = (1, 2^-1011, 2^1000) gave (1, 0, +inf) for (-4095, 2^-1011,
 # 2^1030), which it now gives, the 2^1030 as +inf.
 # A component enters a later sum at that row's level: one at a lower level (smaller scale) as its
-# product with the coefficient, formed at its own level and taken down whole, unless that product
-# overflows, when the component is taken down first; one at a higher level taken up first, exactly,
-# then multiplied, unless taking it up overflows, when the product is formed first. The right-
-# hand side enters the same way from the level the previous pass left it at. Every component is
+# product with the coefficient, formed at its own level and taken down whole; one at a higher level
+# taken up first, exactly, then multiplied. Where that product, or the component taken up,
+# overflows, _linalg_tri_prod forms the product with its exponent apart (1.5.2). Through 1.5.1 the
+# other order was tried there, the component taken down first or the product formed first, and that
+# one can underflow: the term was then lost, and the pass ended with a finite wrong component and a
+# success status (U = [[2^-1060, 2^1023], [0, 1]] with b = (0, 2) gave x_0 = 0 for -2^2084). The
+# right-hand side enters by its own shift, from the level the previous pass left it at. Every component is
 # kept at its level until _linalg_tri_unscale applies its 2^(e0 + 64·level) once, at the end: a
 # component above DBL_MAX is ±inf, correctly signed, never NaN, and one below 2^-1022 is rounded
 # once. A pass records its levels as changes (position·64 + level, one word each, in increasing
@@ -1031,6 +1034,29 @@ fn _linalg_tri_shift(x, t, plost): i64 {
     return y;
 }
 
+# c·x·2^e for finite c and x, whatever c·x and x·2^e do on their own (1.5.2): the significands' product,
+# in [1, 4), rounded once and scaled by the exponents' sum (a subnormal factor is lifted by 2^54 first,
+# exactly). Where c·x is normal this is RN(c·x)·2^e, the bits of scaling the product; only a subnormal
+# result is rounded a second time.
+fn _linalg_tri_prod(c, x, e): i64 {
+    if ((c << 1) == 0 || (x << 1) == 0) { return f64_mul(c, x); }
+    var cn = c;
+    var xn = x;
+    var en = e;
+    if ((cn & 0x7FF0000000000000) == 0) {
+        cn = f64_mul(cn, 0x4350000000000000);
+        en = en - 54;
+    }
+    if ((xn & 0x7FF0000000000000) == 0) {
+        xn = f64_mul(xn, 0x4350000000000000);
+        en = en - 54;
+    }
+    en = en + ((cn >> 52) & 0x7FF) + ((xn >> 52) & 0x7FF) - 2046;
+    var cm = (cn & 0x800FFFFFFFFFFFFF) | 0x3FF0000000000000;
+    var xm = (xn & 0x800FFFFFFFFFFFFF) | 0x3FF0000000000000;
+    return _linalg_svd_ldexp(f64_mul(cm, xm), en);
+}
+
 # Row k of a pass (position pos, see _linalg_tri_pass) solved at level lv, its right-hand side at
 # level rl: x'_k, finite or not, with 1 in *plost when the row lost something at lv that a lower
 # level could keep (see the section header). Nothing is stored in x.
@@ -1054,12 +1080,12 @@ fn _linalg_tri_row(x, xs, n, cb, ck, cj, unit, fwd, k, rl, mv, m, lv, plost): i6
         var xj = load64(pj);
         var p = 0;
         if (t > 0) {
-            # x_j is larger than this row's scale: up first, exactly, then one rounding
+            # x_j is at a smaller scale than this row's: up first, exactly, then one rounding
             var xu = _linalg_ldexp_any(xj, 64 * t);
             if ((xu & 0x7FF0000000000000) != 0x7FF0000000000000) {
                 p = f64_mul(c, xu);
             } else {
-                p = _linalg_ldexp_any(f64_mul(c, xj), 64 * t);
+                p = _linalg_tri_prod(c, xj, 64 * t);
             }
         } else {
             p = f64_mul(c, xj);
@@ -1067,7 +1093,7 @@ fn _linalg_tri_row(x, xs, n, cb, ck, cj, unit, fwd, k, rl, mv, m, lv, plost): i6
                 if ((p & 0x7FF0000000000000) != 0x7FF0000000000000) {
                     p = _linalg_ldexp_any(p, 64 * t);
                 } else {
-                    p = f64_mul(c, _linalg_ldexp_any(xj, 64 * t));
+                    p = _linalg_tri_prod(c, xj, 64 * t);
                 }
             }
         }

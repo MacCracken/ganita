@@ -7635,4 +7635,100 @@ assert_eq(_linalg_qr(G8_A, G8_Q1, G8_R1, 0) == 0 && t_words_eq(G8_R1 + 16, G8_R 
 assert_eq(_linalg_least_squares(G8_A, G8_B4, G8_X1, 0) == 0 && t_words_eq(G8_X1, G8_X, 3) == 1, 1,
   "_linalg_least_squares(A, b, x, 0): 0 and least_squares' x");
 
+test_group("linalg: a watched product whose two orders both fail keeps its term (1.5.2)");
+# In a watched pass a product c·x_j crosses from x_j's level to the row's. Through 1.5.1 it was formed in one of two
+# orders, and where the first overflowed the second could underflow: the term went to 0, or was rounded away, and the
+# solver returned a finite wrong component with a success status. All of it under LINALG_EPS = 0 but the last system.
+# x_j at the lower level: U = [[2^-1060, 2^1023], [0, 1]], b = (0, 2). x_1 = 2 and x_0 = -2^2084, 17 levels up, where
+# c·x_1 overflows and x_1·2^-1088 is 0. x_0 was 0.
+var P2_U = t_m2(0x0000000000004000, 0x7FE0000000000000, 0, F64_ONE);
+var P2_P = alloc(8 * 64);
+var P2_I = 0;
+while (P2_I < 64) {
+    store64(P2_P + P2_I * 8, P2_I);
+    P2_I = P2_I + 1;
+}
+var P2_X = alloc(8 * 64);
+assert_eq(ganita_mat_lu_solve(P2_U, P2_P, t_arr2(0, 0x4000000000000000), P2_X), 0,
+  "lu_solve([[2^-1060, 2^1023], [0, 1]], (0, 2)): 0");
+assert_eq(load64(P2_X) == 0xFFF0000000000000 && load64(P2_X + 8) == 0x4000000000000000, 1,
+  "  ... x = (-inf, 2), exact (-2^2084, 2) (1.5.1: (0, 2))");
+assert_eq(ganita_mat_cholesky_solve(ganita_mat_transpose(P2_U), t_arr2(0, 0x4000000000000000), P2_X), 0,
+  "cholesky_solve(U^T, (0, 2)): 0");
+assert_eq(load64(P2_X) == 0xFFF0000000000000 && load64(P2_X + 8) == 0x4000000000000000, 1,
+  "  ... the same x (1.5.1: (0, 2))");
+var P2_EPS = LINALG_EPS;
+LINALG_EPS = 0;
+var P2_V = ganita_mat_inv(P2_U);
+var P2_VO = ganita_mat_new(2, 2);
+var P2_VS = alloc(ganita_mat_inv_scratch_bytes(2));
+var P2_VR = ganita_mat_inv_into(P2_U, P2_VO, P2_VS);
+LINALG_EPS = P2_EPS;
+assert_eq(P2_V != 0 && ganita_mat_get(P2_V, 0, 0) == 0x7FF0000000000000
+  && ganita_mat_get(P2_V, 0, 1) == 0xFFF0000000000000 && ganita_mat_get(P2_V, 1, 0) == 0
+  && ganita_mat_get(P2_V, 1, 1) == F64_ONE, 1,
+  "inv of that U: [[+inf, -inf], [0, 1]], exact [[2^1060, -2^2083], [0, 1]] (1.5.1: 0 for the -inf)");
+assert_eq(P2_VR == 1 && t_words_eq(P2_VO + 16, P2_V + 16, 4) == 1, 1, "  ... inv_into: 1, the same bits");
+# x_j at the higher level: a graded 6x6. x_3 = -2^2250 takes the pass 20 levels down and x_1 = -2^1030 stays there, as
+# -2^-250, where it loses nothing. Row 0 (c = 2^-900, b_0 = 2^-1000) needs level 0: x_1 taken up overflows, and
+# c·(-2^-250) is 0. Exact x_0 = 2^-1000 + 2^130, a finite answer.
+var P2_G = ganita_mat_identity(6);
+ganita_mat_set(P2_G, 0, 1, 0x07B0000000000000);   # 2^-900
+ganita_mat_set(P2_G, 1, 2, 0x1F70000000000000);   # 2^-520
+ganita_mat_set(P2_G, 2, 3, 0x1430000000000000);   # 2^-700
+ganita_mat_set(P2_G, 3, 4, 0x52B0000000000000);   # 2^300
+ganita_mat_set(P2_G, 4, 4, 0x0170000000000000);   # 2^-1000
+var P2_B = alloc(8 * 64);
+P2_I = 0;
+while (P2_I < 64) {
+    store64(P2_B + P2_I * 8, 0);
+    P2_I = P2_I + 1;
+}
+store64(P2_B, 0x0170000000000000);                # 2^-1000
+store64(P2_B + 32, 0x7B50000000000000);           # 2^950
+assert_eq(ganita_mat_lu_solve(P2_G, P2_P, P2_B, P2_X), 0, "lu_solve, a graded 6x6: 0");
+assert_eq(load64(P2_X), 0x4810000000000000, "  ... x_0 = 2^130, correctly rounded (1.5.1: 2^-1000, its term lost)");
+# The same at the DEFAULT LINALG_EPS: a unit diagonal, 2^-900, 2^-520, 2^-700 and then -2^39 above it, n = 62, and
+# b = (2^-1000, 0, .., 0, 1). x_61 = 1, x_3 = 2^2262, x_2 = -2^1562, x_1 = 2^1042 and x_0 = -2^142 (rounded).
+var P2_D = ganita_mat_identity(62);
+var P2_AUG = ganita_mat_new(62, 63);
+P2_I = 0;
+while (P2_I < 61) {
+    ganita_mat_set(P2_D, P2_I, P2_I + 1, 0xC260000000000000);
+    P2_I = P2_I + 1;
+}
+ganita_mat_set(P2_D, 0, 1, 0x07B0000000000000);
+ganita_mat_set(P2_D, 1, 2, 0x1F70000000000000);
+ganita_mat_set(P2_D, 2, 3, 0x1430000000000000);
+store64(P2_B + 32, 0);
+store64(P2_B + 61 * 8, F64_ONE);
+P2_I = 0;
+while (P2_I < 62) {
+    var P2_J = 0;
+    while (P2_J < 62) {
+        ganita_mat_set(P2_AUG, P2_I, P2_J, ganita_mat_get(P2_D, P2_I, P2_J));
+        P2_J = P2_J + 1;
+    }
+    ganita_mat_set(P2_AUG, P2_I, 62, load64(P2_B + P2_I * 8));
+    P2_I = P2_I + 1;
+}
+assert_eq(ganita_mat_lu_solve(P2_D, P2_P, P2_B, P2_X) == 0 && load64(P2_X) == 0xC8D0000000000000, 1,
+  "lu_solve, a 62x62 with a unit diagonal: x_0 = -2^142 (1.5.1: 2^-1000)");
+assert_eq(ganita_mat_gaussian_elim(P2_AUG) == 1 && ganita_mat_get(P2_AUG, 0, 62) == 0xC8D0000000000000, 1,
+  "  ... gaussian_elim, default LINALG_EPS: 1 and the same x_0");
+assert_eq(ganita_mat_least_squares(P2_D, P2_B, P2_X) == 0 && load64(P2_X) == 0xC8D0000000000000, 1,
+  "  ... least_squares, default LINALG_EPS: 0 and the same x_0");
+# _linalg_tri_prod itself: c·x·2^e with the exponent apart, rounded once.
+assert_eq(_linalg_tri_prod(0x7FE0000000000000, 0x4000000000000000, 0 - 1088), 0x3BF0000000000000,
+  "_linalg_tri_prod(2^1023, 2, -1088): 2^-64");
+assert_eq(_linalg_tri_prod(0x0000000000000003, 0x7C50000000000000, 64), 0x3D48000000000000,
+  "  ... (3·2^-1074, 2^966, 64): 3·2^-44, a subnormal factor");
+assert_eq(_linalg_tri_prod(0x7C50000000000000, 0x8000000000000003, 64), 0xBD48000000000000,
+  "  ... (2^966, -3·2^-1074, 64): -3·2^-44, the other factor");
+assert_eq(_linalg_tri_prod(0x3FF8000000000001, 0xBFF8000000000001, 0), f64_mul(0x3FF8000000000001, 0xBFF8000000000001),
+  "  ... (1.5 + ulp, -(1.5 + ulp), 0): f64_mul's bits");
+assert_eq(_linalg_tri_prod(0x7FE0000000000000, 0x7FE0000000000000, 0 - 64), 0x7FF0000000000000,
+  "  ... (2^1023, 2^1023, -64): +inf, 2^1982");
+assert_eq(_linalg_tri_prod(0x8000000000000000, 0x4000000000000000, 64), 0x8000000000000000, "  ... (-0, 2, 64): -0");
+
 var r = assert_summary();
