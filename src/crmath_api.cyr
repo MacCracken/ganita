@@ -231,7 +231,9 @@ fn ganita_f64_atan2_cr(y: f64, x: f64): f64 {
 # pairs its phase 1 cannot decide, as hypot(1, 2^-26)) adds 1 to `_gcr_im_hypot_slow_calls`, impetus's TEST
 # INSTRUMENTATION, vendored with it (tests/crmath.tcyr and scripts/oracle/cr_verify.py read it): a plain global, so
 # not thread-safe (concurrent slow-path calls lose counts) and the library's only global written at run time. It
-# never feeds a result; it waits on impetus to move it out of the shipped code.
+# never feeds a result; it waits on impetus to move it out of the shipped code. The +∞ holds beside a SIGNALLING
+# NaN too, where IEEE 754-2019 §9.2.1 (and glibc's hypot) gives a quiet NaN, as pow_cr's rules do from 1.5.1: open,
+# roadmap G-19.
 #must_use
 fn ganita_f64_hypot_cr(x: f64, y: f64): f64 {
     var ux = load64(&x);

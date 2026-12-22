@@ -192,6 +192,12 @@ CHANGELOG._ Exit criterion: the decisions below are taken and recorded (in ADR 0
   (at most 1.35 ulp, an error bound, against tanh's 2.18) as well as faster, but adopting it
   changes every tanh bit for every consumer ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). A
   decision, not a defect; undecided at 1.3.2.
+- **G-19 — `hypot_cr` of an infinity and a signalling NaN** (1.5.2). Both formats give +∞ there, as
+  documented and pinned since 1.3.1. IEEE 754-2019 §9.2.1 gives +∞ beside a quiet NaN only, and a
+  quiet NaN beside a signalling one, as glibc's `hypot` does and as 1.5.1 settled for `pow_cr`.
+  Following it takes a test for a signalling operand under an infinite result in both wrappers (the
+  binary32 one on its 32-bit pattern, before widening), the four pinned rows and `mpfr_ref.py`;
+  plain `hypot` stays on C Annex F.
 - **The rest of the 6.7.x idioms, each only where it makes the code clearer.** The `const` half
   shipped in 1.3.1 (ganita's own 71 private knobs and `GANITA_MAT_MAX_ELEMS`) and 1.3.2 (G-14: the
   57 vendored scalars). The writable top-level globals left in `src/*.cyr`, besides the two entry
