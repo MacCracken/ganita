@@ -31,7 +31,7 @@ jobs:
       # every gate through 1.3.0. The self-test step below proves this pattern still fires.
       WARN_RE: '(^|[[:space:]])warning:'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false   # nothing here pushes; keep the token out of .git/config
 

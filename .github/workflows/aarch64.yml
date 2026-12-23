@@ -35,7 +35,7 @@ jobs:
     env:
       WARN_RE: '(^|[[:space:]])warning:'   # see ci.yml: a glued first diagnostic must still match
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false   # nothing here pushes; keep the token out of .git/config
 
