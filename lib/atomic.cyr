@@ -17,14 +17,15 @@
 #   atomic_fence()                  → full memory barrier
 #
 # Semantics: `atomic_load` / `atomic_store` are atomicity-only
-# (no ordering) — aligned 8-byte loads/stores are atomic on both
-# x86_64 (TSO) and aarch64 (naturally aligned). The flag-publish
+# (no ordering) — aligned 8-byte loads/stores are atomic on
+# x86_64 (TSO), aarch64 and riscv64 (naturally aligned). The flag-publish
 # pair is `atomic_store_release` (writer: data, then the flag) and
 # `atomic_load_acquire` (reader: the flag, then the data) — aarch64
-# `stlr` / `ldar`, plain accesses on x86_64 (TSO already orders them)
-# and cx; no full fence on either side (6.7.20). ⚠ Both need an
-# 8-aligned `ptr`: `ldar` / `stlr` fault on a misaligned address
-# where `ldr` / `str` do not. `atomic_cas` /
+# `stlr` / `ldar`, riscv64 a plain access and one fence, plain accesses on
+# x86_64 (TSO already orders them) and cx; no full fence on either side
+# (6.7.20). ⚠ Both need an 8-aligned `ptr`: `ldar` / `stlr` fault on a
+# misaligned address where `ldr` / `str` do not, and riscv64's access is not
+# atomic there. `atomic_cas` /
 # `atomic_fetch_add` carry ACQUIRE-RELEASE ordering (the aarch64 atomics-barrier bug, v6.1.38:
 # x86 lock-prefixed RMW is full/seq-cst; aarch64 uses ldaxr/stlxr =
 # acquire-release — sufficient for lock acquire/release and the
@@ -41,7 +42,14 @@
 #           `dmb ish` for `atomic_fence`. Plain `cas` / `ldadd` are
 #           ARMv8.1-LSE and not available on Pi 4 A72 (ARMv8.0-A), so
 #           the LL-SC form is used.
+# riscv64:  (6.8.1) an `lr.d.aq` / `sc.d.rl` loop for the CAS and one `amoadd.d.aqrl`
+#           for the add; `ld; fence r,rw` and `fence rw,w; sd` for the acquire load and
+#           the release store (the base has no load-acquire: Zalasr is an extension); and
+#           `fence rw,rw`. The mapping the ISA manual gives for C11's orders.
 # cx:       plain load/compare/store (cxvm is single-threaded; v6.6.8).
+# another:  refused by name when this file is compiled, never an empty body: atomic_cas would answer
+#           0 for ever, atomic_fetch_add would add nothing, and the rest would order nothing, so every
+#           lock and publish built on them would look right and hold nothing. CHANGELOG [6.8.1]
 #
 # >>> include "lib/atomic.cyr"
 
@@ -67,8 +75,8 @@
 # whichever allocator read the other one. See CHANGELOG [6.5.19].
 var _threads_active = 0;
 
-# Atomic 8-byte load. Aligned i64 loads are atomic on both x86_64
-# and aarch64 — no special instruction needed, but expose as API
+# Atomic 8-byte load. Aligned i64 loads are atomic on every
+# architecture — no special instruction needed, but expose as API
 # so callers document intent.
 fn atomic_load(ptr): i64 {
     return load64(ptr);
@@ -83,9 +91,10 @@ fn atomic_store(ptr, val): i64 {
 # Atomic 8-byte load-ACQUIRE: no later load or store of this thread is performed before it, so a
 # reader that sees a flag published by atomic_store_release also sees what was written before the
 # publish. aarch64 `ldar` (a plain `ldr` cannot order the loads after it; the alternative was a
-# full `dmb ish` after the load); x86_64 a plain load (TSO: every load is an acquire); cx a plain
-# load (cxvm is one guest thread). ⚠ `ptr` must be 8-aligned: `ldar` raises an alignment fault on
-# a misaligned address where `ldr` does not. CHANGELOG [6.7.20]
+# full `dmb ish` after the load); riscv64 a plain `ld` and `fence r, rw`, which orders that load, and
+# every one before it, before what follows; x86_64 a plain load (TSO: every load is an acquire); cx a
+# plain load (cxvm is one guest thread). ⚠ `ptr` must be 8-aligned: `ldar` raises an alignment fault on
+# a misaligned address where `ldr` does not. CHANGELOG [6.7.20] [6.8.1]
 fn atomic_load_acquire(ptr): i64 {
     var ret = 0;
     #ifdef CYRIUS_ARCH_AARCH64
@@ -95,17 +104,34 @@ fn atomic_load_acquire(ptr): i64 {
         0x00; 0xFC; 0xDF; 0xC8;        # ldar x0, [x0]
         0xA0; 0x03; 0x1F; 0xF8;        # stur x0, [x29, #-16]  ; ret
     }
-    #endif
-    #ifndef CYRIUS_ARCH_AARCH64
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # Frame: [s0-8]=ptr, [s0-16]=ret.
+        param_load(a0, 0);             # ptr
+        0x03; 0x35; 0x05; 0x00;        # ld a0, 0(a0)
+        0x0F; 0x00; 0x30; 0x02;        # fence r, rw
+        0x23; 0x38; 0xA4; 0xFE;        # sd a0, -16(s0)        ; ret
+    }
+    #else
+    #ifdef CYRIUS_ARCH_X86
     ret = load64(ptr);
+    #else
+    #ifdef CYRIUS_TARGET_CX
+    ret = load64(ptr);
+    #else
+    #assert 0 == 1, "atomic_load_acquire has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return ret;
 }
 
 # Atomic 8-byte store-RELEASE: every earlier load and store of this thread is performed before
-# it — the publish half of atomic_load_acquire. aarch64 `stlr`; x86_64 a plain store (TSO: every
-# store is a release); cx a plain store. ⚠ `ptr` must be 8-aligned (`stlr`, as `ldar`).
-# CHANGELOG [6.7.20]
+# it — the publish half of atomic_load_acquire. aarch64 `stlr`; riscv64 `fence rw, w` and a plain `sd`;
+# x86_64 a plain store (TSO: every store is a release); cx a plain store. ⚠ `ptr` must be 8-aligned
+# (`stlr`, as `ldar`). CHANGELOG [6.7.20] [6.8.1]
 fn atomic_store_release(ptr, val): i64 {
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
@@ -113,9 +139,25 @@ fn atomic_store_release(ptr, val): i64 {
         param_load(x1, 1);             # val
         0x01; 0xFC; 0x9F; 0xC8;        # stlr x1, [x0]
     }
-    #endif
-    #ifndef CYRIUS_ARCH_AARCH64
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        param_load(a0, 0);             # ptr
+        param_load(a1, 1);             # val
+        0x0F; 0x00; 0x10; 0x03;        # fence rw, w
+        0x23; 0x30; 0xB5; 0x00;        # sd a1, 0(a0)
+    }
+    #else
+    #ifdef CYRIUS_ARCH_X86
     store64(ptr, val);
+    #else
+    #ifdef CYRIUS_TARGET_CX
+    store64(ptr, val);
+    #else
+    #assert 0 == 1, "atomic_store_release has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return 0;
 }
@@ -123,8 +165,9 @@ fn atomic_store_release(ptr, val): i64 {
 # Compare-and-swap. If *ptr == expected, set *ptr = new and return
 # 1; otherwise leave *ptr unchanged and return 0. Ordering: a full
 # barrier on x86 (`lock cmpxchg`), ACQUIRE-RELEASE on aarch64
-# (`ldaxr` / `stlxr`) — not a full barrier there; bracket with
-# atomic_fence() for one (see the header). CHANGELOG [6.7.20]
+# (`ldaxr` / `stlxr`) and riscv64 (`lr.d.aq` / `sc.d.rl`) — not a full
+# barrier there; bracket with atomic_fence() for one (see the header).
+# CHANGELOG [6.7.20] [6.8.1]
 fn atomic_cas(ptr, expected, new): i64 {
     var ret = 0;
     #ifdef CYRIUS_ARCH_X86
@@ -150,7 +193,7 @@ fn atomic_cas(ptr, expected, new): i64 {
         0x48; 0x0F; 0xB6; 0xC0;        # movzx rax, al
         0x48; 0x89; 0x45; 0xE0;        # mov [rbp-32], rax  ; ret
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # v6.0.67: param_load replaces hand-rolled [x29,#-N] param loads. Frame:
@@ -175,7 +218,24 @@ fn atomic_cas(ptr, expected, new): i64 {
         # done:
         0xA3; 0x03; 0x1E; 0xF8;        # stur x3, [x29, #-32]  ; ret = x3
     }
-    #endif
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # Frame: [s0-32]=ret. What stands between lr and sc is what the ISA promises an end for (its
+        # constrained loop: no memory access, no far branch). A failed compare leaves its reservation: it is
+        # this hart's alone, and every sc.d has an lr.d of its own before it.
+        param_load(a0, 0);             # ptr
+        param_load(a1, 1);             # expected
+        param_load(a2, 2);             # new
+        0x93; 0x07; 0x00; 0x00;        # li a5, 0              ; result = 0 (fail default)
+        0xAF; 0x36; 0x05; 0x14;        # 1: lr.d.aq a3, (a0)   ; load-acquire-reserved
+        0x63; 0x98; 0xB6; 0x00;        # bne a3, a1, 2f        ; not the expected value
+        0x2F; 0x37; 0xC5; 0x1A;        # sc.d.rl a4, a2, (a0)  ; store-release-conditional: 0 = stored
+        0xE3; 0x1A; 0x07; 0xFE;        # bnez a4, 1b
+        0x93; 0x07; 0x10; 0x00;        # li a5, 1              ; success
+        0x23; 0x30; 0xF4; 0xFE;        # 2: sd a5, -32(s0)     ; ret = a5
+    }
+    #else
     # cx bytecode: cxvm runs ONE interpreter loop — no threads, no preemption
     # between guest instructions — so a plain compare-then-store IS atomic.
     # ⚠ Without this arm the body was empty on cx and every CAS reported
@@ -189,6 +249,11 @@ fn atomic_cas(ptr, expected, new): i64 {
         store64(ptr, new);
         ret = 1;
     }
+    #else
+    #assert 0 == 1, "atomic_cas has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return ret;
 }
@@ -214,7 +279,7 @@ fn atomic_fetch_add(ptr, delta): i64 {
         #endif
         0x48; 0x89; 0x45; 0xE8;        # mov [rbp-24], rax  ; ret = old
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # v6.0.67: param_load replaces hand-rolled [x29,#-N] param loads. Frame: [x29-24]=ret.
@@ -229,29 +294,55 @@ fn atomic_fetch_add(ptr, delta): i64 {
         0xA5; 0xFF; 0xFF; 0x35;        # cbnz w5, retry (-3 instrs)
         0xA3; 0x83; 0x1E; 0xF8;        # stur x3, [x29, #-24]  ; ret = old
     }
-    #endif
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # Frame: [s0-24]=ret.
+        param_load(a0, 0);             # ptr
+        param_load(a1, 1);             # delta
+        0x2F; 0x35; 0xB5; 0x06;        # amoadd.d.aqrl a0, a1, (a0)  ; old
+        0x23; 0x34; 0xA4; 0xFE;        # sd a0, -24(s0)        ; ret = old
+    }
+    #else
     # cx: single-threaded VM, so load-add-store is atomic (see atomic_cas).
     # Without it the body was empty and every fetch_add returned 0 and added
     # nothing. CHANGELOG [6.6.8]
     #ifdef CYRIUS_TARGET_CX
     ret = load64(ptr);
     store64(ptr, ret + delta);
+    #else
+    #assert 0 == 1, "atomic_fetch_add has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return ret;
 }
 
 # Full memory barrier. x86: `mfence`; aarch64: `dmb ish` (full
-# system inner-shareable barrier).
+# system inner-shareable barrier); riscv64: `fence rw, rw` (memory,
+# not device I/O, as `dmb ish`); cx: nothing (one guest thread).
 fn atomic_fence(): i64 {
     #ifdef CYRIUS_ARCH_X86
     asm {
         0x0F; 0xAE; 0xF0;              # mfence
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         0xBF; 0x3B; 0x03; 0xD5;        # dmb ish
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        0x0F; 0x00; 0x30; 0x03;        # fence rw, rw
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    #assert 0 == 1, "atomic_fence has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return 0;
 }

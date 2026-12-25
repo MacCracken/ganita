@@ -151,6 +151,10 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   term (`_linalg_tri_prod` forms it with the exponent apart), and past 63 level changes no row was
   taken back down (the record is a byte a row now, not a list of 96 changes). *Upstream*'s f32 and
   re-fold items closed; G-19 opened.
+- **1.5.3 — ganita_mat_print says when the text did not go out (2026-12-25).** Toolchain 6.8.0 →
+  **6.8.3**. It returned 0 whatever `write(2)` answered; it returns the first failed write's negative
+  errno and writes nothing after it ([ADR 0001](../adr/0001-failure-vocabulary.md)'s 1.5.3 amendment).
+  No roadmap item: the defect came from cyrius's review of its folds.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -250,7 +254,7 @@ release is additive.
 - **Special functions** — in scope, arriving when a second consumer needs them (*Scope decisions*
   below). They would take a 1.N.x line of their own, after 1.7.x's correctly rounded primitives.
 - **G-5 — `_f64_rem_pio2` is a stdlib-private dependency**
-  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.0 pin, and
+  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.3 pin, and
   cyrius's roadmap (*Constraints on any fold release*) names it among the internals it must not make
   `private`. If cyrius ever restricts it, ganita needs a public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
   `F64_*` constants (*Upstream*).
@@ -259,8 +263,9 @@ release is additive.
 ## Upstream
 
 Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3.1 audit report
-(appendix). Re-checked on cyrius 6.8.0 at 1.5.2: the typed f32 → f64 boundary and the re-fold are
-done, the constants are part of an open cyrius issue, and impetus's two are not filed.
+(appendix). Re-checked on cyrius 6.8.3 at 1.5.3: the typed f32 → f64 boundary and the re-fold are
+done, and the constants are part of an open cyrius issue. impetus's two were not filed at 1.5.2, and
+were not looked at again.
 
 - **impetus — `_im_cr_hypot`'s NaN pair.** With both arguments NaN it returns x + y, so the target
   picks the NaN: x86_64 returns x's, aarch64 y's when x is quiet and y signalling. ganita 1.3.1
@@ -280,10 +285,10 @@ done, the constants are part of an open cyrius issue, and impetus's two are not 
   and, on aarch64, the exp, ln, log2, exp2 and atan polyfills. A consumer that writes one still
   moves ganita's results there, although math_advanced's own reads are private consts from 1.3.1.
   The fix is stdlib's: make them `const`, or have its kernels read private copies. Still `var`s at
-  6.8.0, where F64_HALF = 0.25 moves `f64_cos(0.5)` itself. cyrius has the open issue
+  6.8.3, where F64_HALF = 0.25 moves `f64_cos(0.5)` itself. cyrius has the open issue
   `2026-10-08-lib-public-constants-const-migration`, placed in its roadmap.
-- ~~**cyrius — re-fold ganita.**~~ **Done**: cyrius 6.7.19 to 6.7.21 carry 1.5.0 and 6.7.22 to 6.8.0
-  carry 1.5.1, `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
+- ~~**cyrius — re-fold ganita.**~~ **Done**: cyrius 6.7.19 to 6.7.21 carry 1.5.0, 6.7.22 to 6.8.0
+  carry 1.5.1 and 6.8.1 to 6.8.3 carry 1.5.2, `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
   that needs one its toolchain does not carry yet vendors `dist/ganita.cyr` and leaves `ganita` out
   of `[deps].stdlib` (README, *Consuming*).
 
@@ -314,7 +319,13 @@ Deliberately not in ganita, so that nobody adds them by accident:
 
 ---
 
-## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0)
+## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0; at 1.5.3: → 6.8.3)
+
+**1.5.3 moved it to `cyrius = "6.8.3"`** by the same sequence, before any other change: the pin, then
+`cyrius lib sync --full --relock` (126 files, byte-identical to the 6.8.3 snapshot, which equals the
+tag and the published tarball: 87 changed against 6.8.0, 1 new) and `cyrius deps --verify`. 1.5.2's own
+source was green on it as it stood, with the same fuzz digest, and no example or archived repro drew a
+warning. `_f64_rem_pio2` is still a plain `fn` in 6.8.3's `lib/math.cyr` (G-5).
 
 **1.5.2 moved it to `cyrius = "6.8.0"`** by the same sequence, before any other change: the pin, then
 `cyrius lib sync --full --relock` (125 files, byte-identical to the 6.8.0 snapshot, whose

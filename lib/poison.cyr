@@ -157,22 +157,18 @@ fn _poison_count_bad(p, n, b): i64 {
 }
 
 # The list lock. Free until threads exist (`_threads_active`, the same gate alloc.cyr's lock
-# uses — single-threaded code cannot flip it mid-section, so gating inside is safe). The spin
-# is arch-gated; the `return 0` stays outside the #ifdefs (cx has neither arch).
+# uses — single-threaded code cannot flip it mid-section, so gating inside is safe). The spin and
+# the store stand outside any arch ladder and the fence under `#ifndef CYRIUS_ARCH_X86` (alloc.cyr's
+# THE LOCK), so no architecture gets an empty lock. CHANGELOG [6.8.1]
 fn _poison_lock_acquire(): i64 {
     if (_threads_active == 0) { return 0; }
-    #ifdef CYRIUS_ARCH_X86
     while (atomic_cas(&_poison_lock, 0, 1) == 0) { }
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    while (atomic_cas(&_poison_lock, 0, 1) == 0) { }
-    #endif
     return 0;
 }
 
 fn _poison_lock_release(): i64 {
     if (_threads_active == 0) { return 0; }
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     atomic_fence();
     #endif
     atomic_store(&_poison_lock, 0);

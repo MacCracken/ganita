@@ -2,10 +2,15 @@
 # Usage: include "lib/trait.cyr"
 # Includes its own definers (6.6.9): alloc.cyr, fnptr.cyr, fmt.cyr, str.cyr.
 #
-# A vtable is a heap-allocated array of function pointers, one per method slot. A value that
-# implements a trait is paired with its type's vtable, and trait_call0 / trait_call1 dispatch
-# through the slot at RUN time. This is a library pattern: manual, and nothing checks that a
-# vtable has the slots a caller uses.
+# A vtable is an array of function pointers, one per method slot. A value that implements a trait
+# is paired with its type's vtable, and trait_call0 / trait_call1 dispatch through the slot at RUN
+# time. This is a library pattern: manual, and nothing checks that a vtable has the slots a caller
+# uses.
+#
+# The objects, and the vtables display_vtable / default_vtable / eq_vtable / from_vtable make, are
+# alloc() memory: alloc_reset(), or the reset of the scope they were made in, takes them back, and a
+# program that keeps one in a global makes it again. The two vtables this file keeps itself, those of
+# int_as_display and str_as_display, are static. CHANGELOG [6.8.3]
 #
 # A "trait object" here is: { vtable_ptr: i64, data_ptr: i64 } = 16 bytes
 #
@@ -76,7 +81,8 @@ fn display_vtable(print_fn, to_string_fn): i64 {
     return vt;
 }
 
-# Print a trait object using its Display implementation
+# Print a trait object using its Display implementation, and answer what that does: for an int and a Str 0, or a
+# negative errno when a write failed. CHANGELOG [6.8.3]
 fn display(obj): i64 {
     return trait_call0(obj, DISPLAY_PRINT);
 }
@@ -141,8 +147,7 @@ fn from_vtable(from_fn): i64 {
 # ================================================================
 
 fn _int_print(n): i64 {
-    fmt_int(n);
-    return 0;
+    return fmt_int(n);
 }
 
 fn _int_to_string(n): i64 {
@@ -152,14 +157,17 @@ fn _int_to_string(n): i64 {
     return str_from(buf);
 }
 
-var _int_display_vt = 0;
+# The vtable every int object shares. It was made on the heap by the first call and kept in a global, so after
+# alloc_reset() display() called whatever the program had stored there. Static now, and its two words are written on
+# every call, always the same ones: no flag to get stale, and nothing for two threads to race on (fl_allocator()'s
+# rule, lib/freelist.cyr). CHANGELOG [6.8.3]
+var _int_display_vt: i64[2];
 
-# Wrap an integer as a Display trait object
+# Wrap an integer as a Display trait object: 16 bytes of alloc() memory, or 0 when it is refused.
 fn int_as_display(n): i64 {
-    if (_int_display_vt == 0) {
-        _int_display_vt = display_vtable(&_int_print, &_int_to_string);
-    }
-    return trait_obj_new(_int_display_vt, n);
+    store64(&_int_display_vt, &_int_print);
+    store64(&_int_display_vt + 8, &_int_to_string);
+    return trait_obj_new(&_int_display_vt, n);
 }
 
 # ================================================================
@@ -167,20 +175,19 @@ fn int_as_display(n): i64 {
 # ================================================================
 
 fn _str_print(s): i64 {
-    str_print(s);
-    return 0;
+    return str_print(s);
 }
 
 fn _str_to_string(s): i64 {
     return s;
 }
 
-var _str_display_vt = 0;
+# The vtable every Str object shares: static, and written on every call, as _int_display_vt is.
+var _str_display_vt: i64[2];
 
-# Wrap a Str as a Display trait object
+# Wrap a Str as a Display trait object: 16 bytes of alloc() memory, or 0 when it is refused.
 fn str_as_display(s): i64 {
-    if (_str_display_vt == 0) {
-        _str_display_vt = display_vtable(&_str_print, &_str_to_string);
-    }
-    return trait_obj_new(_str_display_vt, s);
+    store64(&_str_display_vt, &_str_print);
+    store64(&_str_display_vt + 8, &_str_to_string);
+    return trait_obj_new(&_str_display_vt, s);
 }

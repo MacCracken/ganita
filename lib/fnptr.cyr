@@ -41,12 +41,16 @@
 #     - Args 7+: 16 bytes per arg (preserves SP alignment), pushed in
 #       pidx order via `str xN, [sp, #-16]!`.
 #
-#   cx bytecode (CYRIUS_TARGET_CX — the only symbol a cx build predefines):
-#     - No asm: each fncallN is `callptr(fp, …)`, the bytecode's own indirect
-#       call (`callind`). A DIRECT `fncallN(..)` is lowered by the compiler and
-#       never runs these bodies; an ADDRESS-TAKEN `&fncallN` called through
-#       another indirect call does — it returned 0 for every callee on cx until
-#       6.7.6, when this arm was added. CHANGELOG [6.7.6]
+#   cx bytecode, riscv64, and any architecture without an arm above (neither CYRIUS_ARCH_X86
+#   nor CYRIUS_ARCH_AARCH64: a cx build predefines CYRIUS_TARGET_CX alone):
+#     - No asm: each fncallN is `callptr(fp, …)`, the compiler's own indirect call
+#       (cx's `callind`), so it follows whatever convention the backend has. Through
+#       6.8.0 only cx took it, and a third architecture's bodies were empty: 0 for
+#       every callee, none called. CHANGELOG [6.8.1]
+#     - A DIRECT `fncallN(..)` is lowered by the compiler and never runs these
+#       bodies; an ADDRESS-TAKEN `&fncallN` called through another indirect call
+#       does — it returned 0 for every callee on cx until 6.7.6, when this arm was
+#       added. CHANGELOG [6.7.6]
 #     - The arm is `return callptr(..);`, never `result = callptr(..)`: a body
 #       whose every return is one value is "provably one value" (GFLG 1024), and
 #       `var t, v = fncallN(..)` is then refused — on cx alone, as every other
@@ -175,8 +179,10 @@ fn fncall0(fp): i64 {
         0x48; 0x89; 0x45; 0xF0;    # mov [rbp-16], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp);
+    #endif
     #endif
     return result;
 }
@@ -248,8 +254,10 @@ fn fncall1(fp, a): i64 {
         0x48; 0x89; 0x45; 0xE8;    # mov [rbp-24], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a);
+    #endif
     #endif
     return result;
 }
@@ -327,8 +335,10 @@ fn fncall2(fp, a, b): i64 {
         0x48; 0x89; 0x45; 0xE0;    # mov [rbp-32], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b);
+    #endif
     #endif
     return result;
 }
@@ -412,8 +422,10 @@ fn fncall3(fp, a, b, c): i64 {
         0x48; 0x89; 0x45; 0xD8;    # mov [rbp-40], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b, c);
+    #endif
     #endif
     return result;
 }
@@ -503,8 +515,10 @@ fn fncall4(fp, a, b, c, d): i64 {
         0x48; 0x89; 0x45; 0xD0;    # mov [rbp-48], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b, c, d);
+    #endif
     #endif
     return result;
 }
@@ -603,8 +617,10 @@ fn fncall5(fp, a, b, c, d, e): i64 {
         0x48; 0x89; 0x45; 0xC8;         # mov [rbp-56], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b, c, d, e);
+    #endif
     #endif
     return result;
 }
@@ -710,8 +726,10 @@ fn fncall6(fp, a, b, c, d, e, f): i64 {
         0x48; 0x89; 0x45; 0xC0;         # mov [rbp-64], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b, c, d, e, f);
+    #endif
     #endif
     return result;
 }
@@ -855,8 +873,10 @@ fn fncall7(fp, a, b, c, d, e, f, g): i64 {
         0x48; 0x89; 0x45; 0xB8;         # mov [rbp-72], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b, c, d, e, f, g);
+    #endif
     #endif
     return result;
 }
@@ -1001,8 +1021,10 @@ fn fncall8(fp, a, b, c, d, e, f, g, h): i64 {
         0x48; 0x89; 0x45; 0xB0;         # mov [rbp-80], rax (result)
     }
     #endif
-    #ifdef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
     return callptr(fp, a, b, c, d, e, f, g, h);
+    #endif
     #endif
     return result;
 }

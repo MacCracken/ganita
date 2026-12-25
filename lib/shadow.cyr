@@ -17,14 +17,15 @@
 #   sprec  — 24 bytes:
 #              +0   name         (cstr ptr into strbuf)
 #              +8   hash         (cstr ptr; the `$6$salt$hash` crypt(3) encoding)
-#              +16  last_change  (i64, days since epoch; -1 = unset)
+#              +16  last_change  (i64, days since epoch; -1 = unset, or no day from 0 to 2147483647)
 #   strbuf — scratch for name + hash. 512 bytes is ample for every
 #            real record (hash ≤ 86 chars for SHA-512-crypt).
 #
 # Return values:
 #     1  — found
 #     0  — not found
-#    -1  — /etc/shadow not readable (usually EACCES — need root; always on Windows, 6.7.20)
+#    -1  — /etc/shadow not readable (usually EACCES — need root; always on Windows, 6.7.20), or over
+#          SHADOW_BUF_MAX bytes
 #    -2  — strbuf too small
 #
 # v5.5.27 — first of the PAM arc: (1) this reader, (2) lib/pam.cyr
@@ -35,51 +36,53 @@ include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/syscalls.cyr"
 include "lib/fnptr.cyr"
-include "lib/io.cyr"      # file_read_all (6.6.9 — it was called, never included)
+include "lib/io.cyr"      # _io_keep_file and its slot
 
-var SHADOW_BUF_MAX = 0x20000;
+# The largest /etc/shadow that is read: a longer one is "not readable" (-1), never the first part of it
+# (lib/pwd.cyr). CHANGELOG [6.8.3]
+var SHADOW_BUF_MAX = 0x1000000;
 
-var _shadow_buf = 0;
-var _shadow_buf_len = 0;
+# The file's text: { block, its size, the text's length, resets }, lib/io.cyr's `_io_keep_file`'s slot. Kept for
+# the life of the process: `_io_keep`, never alloc() (lib/pwd.cyr, 6.8.1)
+var _shadow_slot: i64[4];
 
-# Force a re-read of /etc/shadow on the next lookup. Use after
-# password changes (e.g. passwd(1) updates). NSS cache-invalidation
-# trio — see grp_invalidate_cache for full rationale + revisit window.
-fn shadow_invalidate_cache(): i64 {
-    _shadow_buf_len = 0;
-    return 0;
-}
+# Drop the text: every password hash the module holds becomes 0, and the next lookup reads the file again. Call it
+# after a password change (passwd(1)), and when the program needs no more hashes: until then the whole file stays in
+# its memory. The record a lookup copied into the caller's `strbuf` is the caller's to clear.
+# ⚠ Not while another thread looks something up here: the text it is reading becomes 0 (lib/pwd.cyr).
+# ⛔ 6.8.3 — it set the length to 0 and left every hash readable in the buffer. CHANGELOG [6.8.3]
+fn shadow_invalidate_cache(): i64 { return _io_keep_drop(&_shadow_slot); }
 
-# The buffered /etc/shadow, or 0 when it cannot be read.
+# The buffered /etc/shadow, all of it, or 0 when it cannot be read or is over SHADOW_BUF_MAX bytes.
 # ⛔ CYRIUS-2026-0056: never on Windows, where "/etc/shadow" is DRIVE-RELATIVE (C:\etc\shadow) and any
 # local user may create C:\etc — a planted hash would be what this program verified against. A PE
 # build has no database: shadow_getspnam answers -1, as an unreadable /etc/shadow does on Linux
 # (lib/pwd.cyr's `_pwd_load`). CHANGELOG [6.7.20]
 fn _shadow_load(): i64 {
-    if (_shadow_buf_len > 0) { return _shadow_buf; }
+    if (_io_kept_len(&_shadow_slot) > 0) { return load64(&_shadow_slot); }
     #ifdef CYRIUS_TARGET_WIN
     return 0;
     #else
-    if (_shadow_buf == 0) { _shadow_buf = alloc(SHADOW_BUF_MAX); }
-    if (_shadow_buf == 0) { return 0; }
-    var n = file_read_all("/etc/shadow", _shadow_buf, SHADOW_BUF_MAX);
-    if (n <= 0) { return 0; }
-    _shadow_buf_len = n;
-    return _shadow_buf;
+    if (_io_keep_file("/etc/shadow", &_shadow_slot, SHADOW_BUF_MAX) <= 0) { return 0; }
+    return load64(&_shadow_slot);
     #endif
 }
 
-fn _shadow_atoi_span(p, end): i64 {
+# The day in the field [p, end): decimal digits that run to its end, 0 .. 2147483647. -1, "unset", for any other
+# field, the empty one included.
+# ⛔ 6.8.3 — it read a digit run and stopped at the first other byte, so "-1" and "x" were 0, which shadow(5) says is
+# "must change the password at the next login", and a longer number was cut to its low 32 bits. CHANGELOG [6.8.3]
+fn _shadow_day_field(p, end): i64 {
+    if (p >= end) { return 0 - 1; }
     var v = 0;
-    var i = 0;
-    while (p + i < end) {
-        var c = load8(p + i);
-        if (c < 48) { break; }
-        if (c > 57) { break; }
+    while (p < end) {
+        var c = load8(p);
+        if (c < 48 || c > 57) { return 0 - 1; }
         v = v * 10 + (c - 48);
-        i = i + 1;
+        if (v > 2147483647) { return 0 - 1; }
+        p += 1;
     }
-    return (v << 32) | i;
+    return v;
 }
 
 fn _shadow_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
@@ -92,7 +95,11 @@ fn _shadow_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
     return dst;
 }
 
-fn _shadow_parse_line(line_start, line_end, sprec, strbuf, strbufsz): i64 {
+# Parse one /etc/shadow line. 1 when it is the user `name`'s record, with its fields in sprec and strbuf; 0 on another
+# user's or a malformed line, with neither touched; -2 when strbuf is too small for the record.
+# ⛔ 6.8.3 — it copied each record into strbuf and then compared the name there: a lookup that found nothing left the
+# last user's hash in the caller's buffer, and a long record before the one asked for was -2. CHANGELOG [6.8.3]
+fn _shadow_parse_line(line_start, line_end, name, sprec, strbuf, strbufsz): i64 {
     var soff_store[8];
     store64(&soff_store, 0);
 
@@ -104,6 +111,7 @@ fn _shadow_parse_line(line_start, line_end, sprec, strbuf, strbufsz): i64 {
     while (p < line_end && load8(p) != 58) { p = p + 1; }
     var f_name_end = p;
     if (p >= line_end) { return 0; }
+    if (_io_span_is(f_name_start, f_name_end - f_name_start, name) == 0) { return 0; }
     p = p + 1;
 
     var f_hash_start = p;
@@ -121,35 +129,16 @@ fn _shadow_parse_line(line_start, line_end, sprec, strbuf, strbufsz): i64 {
     var hash_p = _shadow_stash(f_hash_start, f_hash_end - f_hash_start, strbuf, &soff_store, strbufsz);
     if (hash_p < 0) { return 0 - 2; }
 
-    var lc = 0 - 1;
-    if (f_lc_end > f_lc_start) {
-        var lc_pack = _shadow_atoi_span(f_lc_start, f_lc_end);
-        lc = lc_pack >> 32;
-    }
-
     store64(sprec,      name_p);
     store64(sprec + 8,  hash_p);
-    store64(sprec + 16, lc);
+    store64(sprec + 16, _shadow_day_field(f_lc_start, f_lc_end));
     return 1;
 }
 
-fn _shadow_match_name(sprec, ctx): i64 {
-    var name = load64(sprec);
-    var i = 0;
-    while (1 == 1) {
-        var a = load8(name + i);
-        var b = load8(ctx + i);
-        if (a != b) { return 0; }
-        if (a == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
-
-fn _shadow_find(matcher, ctx, sprec, strbuf, strbufsz): i64 {
+fn _shadow_find(name, sprec, strbuf, strbufsz): i64 {
     var buf = _shadow_load();
     if (buf == 0) { return 0 - 1; }
-    var end = buf + _shadow_buf_len;
+    var end = buf + load64(&_shadow_slot + 16);
     var p = buf;
     while (p < end) {
         var line_end = p;
@@ -159,13 +148,8 @@ fn _shadow_find(matcher, ctx, sprec, strbuf, strbufsz): i64 {
         }
         if (line_end > p) {
             if (load8(p) != 35) {
-                var rc = _shadow_parse_line(p, line_end, sprec, strbuf, strbufsz);
-                if (rc < 0) { return rc; }
-                if (rc == 1) {
-                    if (fncall2(matcher, sprec, ctx) == 1) {
-                        return 1;
-                    }
-                }
+                var rc = _shadow_parse_line(p, line_end, name, sprec, strbuf, strbufsz);
+                if (rc != 0) { return rc; }
             }
         }
         p = line_end + 1;
@@ -173,11 +157,12 @@ fn _shadow_find(matcher, ctx, sprec, strbuf, strbufsz): i64 {
     return 0;
 }
 
-# Look up a shadow record by username. Requires read access to
+# Look up a shadow record by username. Only the record found is copied:
+# on 0 and -1 sprec and strbuf are as they were. Requires read access to
 # /etc/shadow (typically root only). For non-root authentication,
 # use lib/pam.cyr's pam_unix_authenticate.
 fn shadow_getspnam(name, sprec, strbuf, strbufsz): i64 {
-    return _shadow_find(&_shadow_match_name, name, sprec, strbuf, strbufsz);
+    return _shadow_find(name, sprec, strbuf, strbufsz);
 }
 
 # Return the username cstring from a parsed sprec.

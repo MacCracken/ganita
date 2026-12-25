@@ -43,16 +43,23 @@ fn strlen(s: cstring): i64 {
 # flag in byte 7 shifts out and the mask is all ones). A word is read only while every byte before it
 # compared equal and none was a NUL, so no read passes either string's end by more than its own
 # word. x86, cx and PE load unaligned words while a + i and b + i are both 8 or more bytes from the end
-# of their 4 KiB pages, else a byte step — no load crosses into a page the strings do not reach.
-# aarch64 loads only aligned words (the MMU-off rule): when a and b are equal mod 8, the aligned words
-# holding them, the bytes before a and b forced to 0xFF in both first words (equal, and no NUL); when
-# they are not, one byte loop. CHANGELOG [6.7.21]
+# of their 4 KiB pages, else a byte step — no load crosses into a page the strings do not reach. Every
+# architecture but x86 and cx loads only aligned words (aarch64's MMU-off rule): when a and b are equal
+# mod 8, the aligned words holding them, the bytes before a and b forced to 0xFF in both first words
+# (equal, and no NUL); when they are not, one byte loop. CHANGELOG [6.7.21]
+#
+# ⛔ ALIGNED LOADS ARE THE RULE, unaligned ones the exception x86 and cx are named for. Here, in memeq,
+# memcpy and memmove the aligned arm is every other architecture's, so one this file does not name never
+# loads an unaligned word (it did through 6.8.0, where only aarch64 was named). The unaligned arm of
+# streq and memeq is guarded against aarch64 and riscv64 by name: past the aligned arm's `return` it is dead
+# code for a new architecture, until its name joins that guard. CHANGELOG [6.8.1]
 fn streq(a: cstring, b: cstring): i64 {
     var lo = 0x0101010101010101;
     var hi = 0x8080808080808080;
     var va = 0;
     var vb = 0;
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_TARGET_CX
     if (((a ^ b) & 7) == 0) {
         var k = a & 7;
         var m0 = (1 << (k << 3)) - 1;
@@ -79,7 +86,10 @@ fn streq(a: cstring, b: cstring): i64 {
         c = load8(a + t);
     }
     return 0;
-    #else
+    #endif
+    #endif
+    #ifndef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_RISCV64
     var i = 0;
     while (1) {
         if (((a + i) & 4095) <= 4088 && ((b + i) & 4095) <= 4088) {
@@ -101,6 +111,7 @@ fn streq(a: cstring, b: cstring): i64 {
     }
     return 0;
     #endif
+    #endif
 }
 
 # Compare first n bytes. Returns 1 if equal, 0 if not; n <= 0 compares nothing (1).
@@ -116,16 +127,17 @@ fn streq(a: cstring, b: cstring): i64 {
 # their 4 KiB pages (page sizes are multiples of 4 KiB), a byte at a time across a page end, then ONE
 # word at n - 8 overlapping the last; n 4..7: two overlapping 4-byte loads when both ranges lie inside
 # one page; else bytes.
-# aarch64 loads only aligned words, so it runs with the MMU off (memcpy's rule, CHANGELOG [6.7.19]):
-# when a and b are equal mod 8, the aligned word holding a (its bytes before a shifted out), aligned
-# words, and the last aligned word masked to the bytes below n; otherwise, from 16 bytes up, bytes to
-# an 8-aligned a, then each 8 bytes of b merged by shifts from the two aligned words they straddle
-# (_mem_fwd_mis's shape) — the upper word read only after the chunk's bytes in the lower one compared
-# equal when it starts a 4 KiB page — then bytes (under 16: bytes). CHANGELOG [6.7.21]
+# Every architecture but x86 and cx loads only aligned words, so it runs with aarch64's MMU off (memcpy's
+# rule, CHANGELOG [6.7.19]): when a and b are equal mod 8, the aligned word holding a (its bytes before a
+# shifted out), aligned words, and the last aligned word masked to the bytes below n; otherwise, from 16
+# bytes up, bytes to an 8-aligned a, then each 8 bytes of b merged by shifts from the two aligned words
+# they straddle (_mem_fwd_mis's shape) — the upper word read only after the chunk's bytes in the lower one
+# compared equal when it starts a 4 KiB page — then bytes (under 16: bytes). CHANGELOG [6.7.21]
 fn memeq(a, b, n): i64 {
     if (n <= 0) { return 1; }
     if (load8(a) != load8(b)) { return 0; }
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_TARGET_CX
     var i = 0;
     if (((a ^ b) & 7) == 0) {
         var k = a & 7;
@@ -185,7 +197,10 @@ fn memeq(a, b, n): i64 {
         i = i + 1;
     }
     return 1;
-    #else
+    #endif
+    #endif
+    #ifndef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_RISCV64
     if (n < 8) {
         if (n >= 4) {
             if (((a & 4095) + n) <= 4096 && ((b & 4095) + n) <= 4096) {
@@ -233,13 +248,14 @@ fn memeq(a, b, n): i64 {
     }
     return 1;
     #endif
+    #endif
 }
 
-# The forward copy memcpy and memmove take on aarch64 when src and dst differ mod 8 (it is right
-# for any n, and for co-aligned ones too): bytes to an 8-aligned dst, then each 8-byte chunk merged
-# from the two aligned source words it straddles ((lo >> 8k) | (hi << (64 - 8k)), k = the source's
-# offset in its word), then a byte tail. Every access is aligned, so it runs with the MMU off;
-# each word read holds a byte of src[0..n), so it stays on the source's pages. A store reaches no
+# The forward copy memcpy and memmove take on every architecture but x86 and cx when src and dst differ
+# mod 8 (it is right for any n, and for co-aligned ones too): bytes to an 8-aligned dst, then each 8-byte
+# chunk merged from the two aligned source words it straddles ((lo >> 8k) | (hi << (64 - 8k)), k = the
+# source's offset in its word), then a byte tail. Every access is aligned, so it runs with aarch64's MMU
+# off; each word read holds a byte of src[0..n), so it stays on the source's pages. A store reaches no
 # source byte the pass still reads, so it is memmove's forward pass, and it gives memcpy the
 # forward byte loop's bytes for every dst <= src or dst >= src + 8. CHANGELOG [6.7.19]
 fn _mem_fwd_mis(dst, src, n): i64 {
@@ -277,9 +293,9 @@ fn _mem_fwd_mis(dst, src, n): i64 {
     return dst;
 }
 
-# memmove's backward pass on aarch64 when src and dst differ mod 8 (dst inside (src, src + n)):
-# _mem_fwd_mis's mirror, from the end — bytes down to an 8-aligned dst + i, merged 8-byte chunks,
-# a byte head. Each store lands above every source byte still to be read. CHANGELOG [6.7.19]
+# memmove's backward pass on every architecture but x86 and cx when src and dst differ mod 8 (dst inside
+# (src, src + n)): _mem_fwd_mis's mirror, from the end — bytes down to an 8-aligned dst + i, merged 8-byte
+# chunks, a byte head. Each store lands above every source byte still to be read. CHANGELOG [6.7.19]
 fn _mem_bwd_mis(dst, src, n): i64 {
     var i = n;
     while (i > 0 && ((dst + i) & 7) != 0) {
@@ -320,9 +336,9 @@ fn _mem_bwd_mis(dst, src, n): i64 {
 # Forward: a 1-, a 2- and a 4-byte step, each only if needed, to an 8-aligned dst, then 8-byte
 # chunks, then a 4-, a 2- and a 1-byte step for what is left; under 8 bytes only the byte loop
 # runs, so a tiny copy pays one compare for the chunks. Every store is aligned to its width, and
-# every load too when src and dst are equal mod 8. When they differ mod 8, aarch64 copies through
-# _mem_fwd_mis (aligned loads only): with the MMU off or on a Device mapping an unaligned access
-# faults there. x86 and cx never fault on alignment and keep the unaligned chunks (faster).
+# every load too when src and dst are equal mod 8. When they differ mod 8, every architecture but x86
+# and cx copies through _mem_fwd_mis (aligned loads only): with aarch64's MMU off, or on a Device
+# mapping, an unaligned access faults. x86 and cx never do and keep the unaligned chunks (faster).
 # Pure cyrius, no asm: a per-target asm block (the old x86 `rep movsb`) was emitted unchanged by
 # the aarch64 backend and misaligned every instruction after it. A forward chunked copy leaves
 # the same bytes as a forward byte loop for every input, overlaps included, except when dst lies
@@ -333,9 +349,11 @@ fn memcpy(dst, src, n): i64 {
     if (n >= 8) {
         var gap = dst - src;
         if (gap <= 0 || gap >= 8) {
-            #ifdef CYRIUS_ARCH_AARCH64
+            #ifndef CYRIUS_ARCH_X86
+            #ifndef CYRIUS_TARGET_CX
             # src and dst differ mod 8: the chunks below would load src unaligned (a fault there).
             if ((gap & 7) != 0) { return _mem_fwd_mis(dst, src, n); }
+            #endif
             #endif
             if ((dst & 7) != 0) {
                 if ((dst & 1) != 0) {
@@ -382,17 +400,19 @@ fn memcpy(dst, src, n): i64 {
 # 2- and a 1-byte step for what is left. Each piece is loaded whole before it is stored, and
 # every store lands on bytes the pass has already read (above the next load going down, below it
 # going up), so any distance is safe. Accesses are aligned as memcpy's, by the same rule: when src
-# and dst differ mod 8, aarch64 copies through _mem_bwd_mis / _mem_fwd_mis (aligned loads only).
-# Pure cyrius, as memcpy. CHANGELOG [6.7.19]
+# and dst differ mod 8, every architecture but x86 and cx copies through _mem_bwd_mis / _mem_fwd_mis
+# (aligned loads only). Pure cyrius, as memcpy. CHANGELOG [6.7.19]
 fn memmove(dst, src, n): i64 {
     if (n <= 0) { return dst; }
     if (dst > src) {
         if (dst < src + n) {
             var i = n;
             if (n >= 8) {
-                #ifdef CYRIUS_ARCH_AARCH64
+                #ifndef CYRIUS_ARCH_X86
+                #ifndef CYRIUS_TARGET_CX
                 # src and dst differ mod 8: the chunks would load src unaligned (memcpy's rule).
                 if (((dst - src) & 7) != 0) { return _mem_bwd_mis(dst, src, n); }
+                #endif
                 #endif
                 if (((dst + n) & 7) != 0) {
                     if (((dst + n) & 1) != 0) {
@@ -432,9 +452,11 @@ fn memmove(dst, src, n): i64 {
     }
     var j = 0;
     if (n >= 8) {
-        #ifdef CYRIUS_ARCH_AARCH64
+        #ifndef CYRIUS_ARCH_X86
+        #ifndef CYRIUS_TARGET_CX
         # src and dst differ mod 8: the chunks would load src unaligned (memcpy's rule).
         if (((dst - src) & 7) != 0) { return _mem_fwd_mis(dst, src, n); }
+        #endif
         #endif
         if ((dst & 7) != 0) {
             if ((dst & 1) != 0) {
@@ -597,52 +619,105 @@ fn strchr(s: cstring, c): i64 {
     return 0 - 1;
 }
 
-# print_num / println_int: the digits of `n` end at byte 22 of a local buffer whose byte 23 is a
-# newline; one write sends them, with the newline when `nl` is 1. CHANGELOG [6.7.22]
-fn _print_dec(n, nl): i64 {
-    var pbuf[24];
-    var pi: i64 = 22;
-    var neg: i64 = 0;
-    store8(&pbuf + 23, 10);
-    # i64::MIN — see lib/fmt.cyr:fmt_int. `0 - n` is a no-op there, so the old
-    # `n > 0` loop emitted zero digits and this printed a bare "-". CHANGELOG [6.5.8]
-    if (n < 0) { neg = 1; }
-    if (n == 0) { store8(&pbuf + pi, 48); pi = pi - 1; }
-    while (n != 0) {
-        var d = n % 10;
-        if (d < 0) { d = 0 - d; }
-        store8(&pbuf + pi, 48 + d);
-        pi = pi - 1;
-        n = n / 10;
+# write(2)'s number for the raw calls below: this file includes no syscall peer. Apple silicon's is the number the
+# kernel is asked with, for a literal 1 is libSystem's write there and its failure is a bare -1, no errno.
+#ifdef CYRIUS_TARGET_MACOS
+#ifdef CYRIUS_ARCH_AARCH64
+const _OUT_WRITE = 64;
+#else
+const _OUT_WRITE = 1;
+#endif
+#else
+const _OUT_WRITE = 1;
+#endif
+
+# Write the `n` bytes at `p` to `fd`, all of them. Returns 0 when every byte is out, else a negative errno: -28 on a
+# full disk, -32 on a pipe nobody reads (SIGPIPE ends the program first unless it ignores it), -9 on a closed fd,
+# -11 (macOS -35) when a non-blocking one takes no more, -5 for a call that wrote nothing and gave no reason. The
+# agnos kernel gives no reason: a write that fails is -1 there. Some of the bytes may have gone out before it. No
+# bytes are no call and 0; a negative `n` is -22. The contract of lib/io.cyr's print. Internal, not `private`:
+# lib/fmt.cyr and lib/str.cyr call it.
+#
+# ⛔ WHY. A write may take fewer bytes than it is given (a file at its limit, a signal the program handles). The
+# print helpers of this file, lib/fmt.cyr and lib/str.cyr made one call and answered 0 whatever came back, so
+# output that was lost, or cut short, read as written. A call that such a signal ended before it wrote (-4, EINTR)
+# is made again. One call asks for at most 1 GiB: macOS refuses 2 GiB, and Windows takes 32 bits of a count (as
+# lib/io.cyr's _io_rw_chunk). CHANGELOG [6.8.3]
+fn _out_all(fd, p, n): i64 {
+    if (n < 0) { return 0 - 22; }
+    while (n > 0) {
+        var w = n;
+        if (w > 0x40000000) { w = 0x40000000; }
+        w = syscall(_OUT_WRITE, fd, p, w);
+        if (w > 0) { p += w; n -= w; }
+        elif (w == 0) { return 0 - 5; }
+        elif (w != 0 - 4) { return w; }
     }
-    if (neg == 1) { store8(&pbuf + pi, 45); pi = pi - 1; }
-    syscall(1, 1, &pbuf + pi + 1, 22 - pi + nl);
     return 0;
 }
 
-# Print a decimal number to stdout
+# _out_all's answer for a write whose first call the caller made itself, and that answered `w`, not `n`. The helpers
+# that print a decimal number or a short line do that: the usual case costs them a compare, not a call.
+# CHANGELOG [6.8.3]
+fn _out_rest(fd, p, n, w): i64 {
+    if (w > 0) { return _out_all(fd, p + w, n - w); }
+    if (w == 0 - 4) { return _out_all(fd, p, n); }
+    if (w == 0) { return 0 - 5; }
+    return w;
+}
+
+# print_num / println_int: the digits of `n` end at byte 22 of a local buffer whose byte 23 is a
+# newline; one write sends them, with the newline when `nl` is 1. 0, or a negative errno. CHANGELOG [6.7.22]
+fn _print_dec(n, nl): i64 {
+    var pbuf[24];
+    var p = &pbuf + 23;
+    store8(p, 10);
+    # m is -|n|, never |n|: i64::MIN has no positive form (lib/fmt.cyr's fmt_int). CHANGELOG [6.5.8]
+    var m = n;
+    if (m > 0) { m = 0 - m; }
+    if (m == 0) { p = p - 1; store8(p, 48); }
+    while (m != 0) {
+        p = p - 1;
+        store8(p, 48 - m % 10);
+        m = m / 10;
+    }
+    if (n < 0) { p = p - 1; store8(p, 45); }
+    var len = &pbuf + 23 - p + nl;
+    var w = syscall(_OUT_WRITE, 1, p, len);
+    if (w == len) { return 0; }
+    return _out_rest(1, p, len, w);
+}
+
+# Print a decimal number to stdout. Returns 0, or a negative errno (_out_all)
 fn print_num(n: i64): i64 {
     return _print_dec(n, 0);
 }
 
-# The `n` bytes at `s` and a newline on stdout (internal, not `private`: println and lib/str.cyr's
-# str_println call it). A line that fits the 256-byte buffer with its newline is ONE write: as two,
+# _print_line's line of more than 255 bytes: the text, then the newline. A negative `n` is no text: an empty line,
+# and -22. CHANGELOG [6.8.3]
+fn _print_long_line(s, n): i64 {
+    if (n < 0) { _out_all(1, "\n", 1); return 0 - 22; }
+    var e = _out_all(1, s, n);
+    if (e != 0) { return e; }
+    return _out_all(1, "\n", 1);
+}
+
+# The `n` bytes at `s` and a newline on stdout: 0, or a negative errno (internal, not `private`: println and
+# lib/str.cyr's str_println call it). A line that fits the 256-byte buffer with its newline is ONE write: as two,
 # it cost a second syscall and another process writing to the same output could land between the
 # text and its newline. A longer line is the text, then the newline. CHANGELOG [6.7.22]
 fn _print_line(s, n): i64 {
-    if (n < 0 || n > 255) {
-        syscall(1, 1, s, n);
-        syscall(1, 1, "\n", 1);
-        return 0;
-    }
+    if ((n >> 8) != 0) { return _print_long_line(s, n); }    # over 255, or negative: `>>` shifts zeros in
     var line[256];
     memcpy(&line, s, n);
     store8(&line + n, 10);
-    syscall(1, 1, &line, n + 1);
+    # From here on `s` is what the write answered: a new local would be kept in a register, which costs more.
+    s = syscall(_OUT_WRITE, 1, &line, n + 1);
+    if (s <= n) { return _out_rest(1, &line, n + 1, s); }
     return 0;
 }
 
-# Print string + newline to stdout
+# Print string + newline to stdout. Returns 0 when all of it was written, else a negative errno (_out_all)
 fn println(s: cstring): i64 {
     return _print_line(s, strlen(s));
 }
@@ -652,7 +727,7 @@ fn println(s: cstring): i64 {
 # `: i64` local/global, or the result of an `: i64`-annotated
 # fn call like `strlen(...)`). Body is `print_num` + newline, in
 # one write — gives the dispatch a concrete symbol to land on.
-# Mirrors the v5.10.3 `println_str` pattern.
+# Mirrors the v5.10.3 `println_str` pattern. Returns println's answer.
 fn println_int(n: i64): i64 {
     return _print_dec(n, 1);
 }

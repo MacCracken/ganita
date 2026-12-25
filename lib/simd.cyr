@@ -31,12 +31,13 @@
 include "lib/cpuid.cyr"
 
 # --- Constructors and lane readers: inlined, and by their shape (6.7.23) ---
-# A `_make` is a vector declared, each lane stored once in order, and returned; a `_splat` the same with one value.
-# On x86 the compiler builds any body of that shape in registers (docs/guides/cyrius-guide.md, the SIMD section), so
-# a splat is written out: its value is worked out once and broadcast. `f32v8_make` has more parameters than `#inline`
-# takes, and `f32v8_splat` more tokens; both are called. A splat is inlined on x86 alone: elsewhere it is its stores,
-# and on two arm64 machines (a Raspberry Pi, an Apple M) a column of splats ran faster called than inlined.
-# CHANGELOG [6.7.23]
+# A `_make` is a vector declared, each lane stored once in order, and returned; a `_splat` the same with one value
+# (i16v8's and i8v16's are a loop over their lanes, and are called).
+# On x86, aarch64 and riscv64 the compiler builds any body of that shape in registers (docs/guides/cyrius-guide.md, the
+# SIMD section), so a splat is written out: its value is worked out once and broadcast, one `dup` on aarch64, where a
+# call costs eleven instructions more. `f32v8_make` has more parameters than `#inline` takes, and `f32v8_splat` more
+# tokens; both are called. A splat is inlined on those three alone: on cx it is its stores, each one more to copy.
+# CHANGELOG [6.7.23] [6.8.2]
 
 # --- f64v2 constructor ---
 
@@ -51,6 +52,12 @@ fn f64v2_make(lo_bits, hi_bits): f64v2 {
 
 # Broadcast one f64 bit-pattern across both lanes: {x, x}.
 #ifdef CYRIUS_ARCH_X86
+#inline
+#endif
+#ifdef CYRIUS_ARCH_RISCV64
+#inline
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
 #inline
 #endif
 fn f64v2_splat(x_bits): f64v2 {
@@ -152,6 +159,12 @@ fn f64v4_make(b0, b1, b2, b3): f64v4 {
 #ifdef CYRIUS_ARCH_X86
 #inline
 #endif
+#ifdef CYRIUS_ARCH_RISCV64
+#inline
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
+#inline
+#endif
 fn f64v4_splat(x_bits): f64v4 {
     var v: f64v4;
     store64(&v + 0, x_bits);
@@ -178,9 +191,9 @@ fn f64v4_lane3_ptr(p): i64 { return load64(p + 24); }
 
 # --- f64v4 arithmetic: the 128-bit kernel, no per-call dispatch (v6.5.60 / v6.5.62) ---
 # All four ops (add/sub/mul/div), in BOTH the pointer and value forms below, call the 128-bit
-# `f64v_*` kernel (two iterations for four lanes; in a value form, on x86, two packed operations with no
-# loop since 6.7.23) unconditionally. v6.5.24 had them pick the
-# 256-bit `f64v256_*` kernel (one ymm iteration) when the host advertised AVX2 — 15.9 -> ~7.9 ns
+# `f64v_*` kernel (two iterations for four lanes; in a value form no loop: two packed operations on x86
+# since 6.7.23 and on aarch64 since 6.8.2, one for each lane on riscv64) unconditionally. v6.5.24 had them
+# pick the 256-bit `f64v256_*` kernel (one ymm iteration) when the host advertised AVX2 — 15.9 -> ~7.9 ns
 # in isolation — but a value-form f64v4 crossed the AVX<->SSE boundary on every call (v6.5.60),
 # and at a fixed 4 lanes the per-call dispatch CALL cost more than the kernel saved (v6.5.62, an
 # 8-slot SOA biquad: 188-192 us with it, 141-148 us without). The ymm win is real in a batch loop:
@@ -280,6 +293,12 @@ fn f32v4_make(a, b, c, d): f32v4 {
 
 # Broadcast one f32 bit-pattern across all four lanes.
 #ifdef CYRIUS_ARCH_X86
+#inline
+#endif
+#ifdef CYRIUS_ARCH_RISCV64
+#inline
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
 #inline
 #endif
 fn f32v4_splat(x_bits): f32v4 {
@@ -516,6 +535,12 @@ fn i32v4_make(a, b, c, d): i32v4 {
 #ifdef CYRIUS_ARCH_X86
 #inline
 #endif
+#ifdef CYRIUS_ARCH_RISCV64
+#inline
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
+#inline
+#endif
 fn i32v4_splat(x): i32v4 {
     var v: i32v4;
     store32(&v + 0, x);
@@ -564,6 +589,12 @@ fn i8v16_sub_ptr(a_ptr, b_ptr): i8v16 { var r: i8v16; iv_sub(&r, a_ptr, b_ptr, 1
 fn i64v2_make(a, b): i64v2 { var v: i64v2; store64(&v + 0, a); store64(&v + 8, b); return v; }
 # Broadcast one i64 across both lanes.
 #ifdef CYRIUS_ARCH_X86
+#inline
+#endif
+#ifdef CYRIUS_ARCH_RISCV64
+#inline
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
 #inline
 #endif
 fn i64v2_splat(x): i64v2 {

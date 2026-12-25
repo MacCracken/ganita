@@ -19,7 +19,8 @@
 #                       full. On cx a wait that only another thread could end spins for
 #                       ever, as it always has (6.6.16).
 #     THREADS_CONCURRENT and CHAN_BLOCKING, equal on every backend:
-#                     Linux 1 · macOS 1 (arm64 and x86) · Windows 1 · agnos 0 · cx 0
+#                     Linux 1 · macOS 1 (arm64 and x86) · Windows 1 · cx 0 · agnos: the KERNEL'S
+#                     answer, read when the program starts: 1 from agnos 1.58.0, 0 before (6.8.1)
 #                     (x86 macOS was 0 until 6.6.19 started real bsdthread threads there)
 #   chan_try_send / chan_try_recv / chan_close / chan_free keep one contract on every target. A pool of
 #   workers that loop on chan_recv needs CHAN_BLOCKING == 1. CHANGELOG [6.6.16]
@@ -38,7 +39,7 @@
 # warnings — and if the two impls ever drifted, link order silently picked the
 # winner. Delegating here makes sync the single owner: sync's own #ifdef routing
 # selects the backend (Linux futex / Windows WaitOnAddress (6.7.21; an SRWLOCK before) /
-# macOS __ulock lock / agnos and cx one-thread cell) and include-once dedup collapses the
+# macOS __ulock lock / agnos futex#119 / cx one-thread cell) and include-once dedup collapses the
 # both-included case to one definition.
 # The channel code below (and in thread_win/thread_agnos) uses these symbols;
 # sync.cyr includes its own definers (6.6.9); so does this file — the syscall peer, alloc and
@@ -63,13 +64,9 @@ include "lib/freelist.cyr"
 include "lib/thread_win.cyr"
 #endif
 
-# v6.2.3: AGNOS has no clone/futex in its frozen syscall surface (the
-# cooperative-iron single-core model — true threads wait on the 1.46.x
-# kstacks), so route to a single-threaded SERIAL fallback, exactly as the
-# Windows path routes to thread_win.cyr. thread_agnos.cyr runs thread bodies
-# inline, and lib/sync.cyr's agnos arm gives it a mutex that never waits, its
-# cell recording the hold (CHANGELOG [6.7.21]) — correct (if unparallelized)
-# for the spawn-workers-then-join throughput model sigil's crypto batch uses.
+# AGNOS has its own thread calls since agnos 1.58.0 (#117 - #120) and none before, and one binary meets
+# both kernels: lib/thread_agnos.cyr starts real threads on the first and runs bodies inline on the
+# second (6.8.1; inline everywhere since v6.2.3). The channel is this file's own there, below.
 #ifdef CYRIUS_TARGET_AGNOS
 include "lib/thread_agnos.cyr"
 #endif
@@ -97,6 +94,7 @@ include "lib/thread_agnos.cyr"
 include "lib/thread_macos.cyr"
 #endif
 
+# The agnos guard ends with gettid(): the channel below serves agnos too.
 #ifndef CYRIUS_TARGET_WIN
 #ifndef CYRIUS_TARGET_AGNOS
 #ifndef CYRIUS_TARGET_MACOS
@@ -141,7 +139,7 @@ var CHAN_BLOCKING = 0;
 var THREAD_STACK_SIZE = 2097152;
 
 # Per-thread TLS block size (serves thread_local_get/set slots via
-# %fs on x86_64 or TPIDR_EL0 on aarch64; installed by kernel via
+# %fs on x86_64, TPIDR_EL0 on aarch64 or tp on riscv64; installed by kernel via
 # CLONE_SETTLS before the child trampoline runs).
 var THREAD_TLS_SIZE = 4096;
 
@@ -161,6 +159,9 @@ var THREAD_GUARD_SIZE = 4096;
 # the thread guard-page hardening item: over-maps one extra page and mprotects it PROT_NONE at the low
 # (overflow) end; a stack overflow then SIGSEGVs instead of corrupting the
 # adjacent allocator region. Usable stack = [base+GUARD, base+GUARD+size).
+# A stack without its guard is a failure too: the whole region is unmapped again and mprotect's -errno
+# returned. That happens at vm.max_map_count, for the split needs one mapping more than the mmap did. The
+# answer was dropped, and the thread ran above a page that took its overrun's writes. CHANGELOG [6.8.3]
 fn mmap_stack(size): i64 {
     # cx: -1, the caller's `< 0` path. cxvm cannot map guest memory, and a raw mmap here handed
     # back a HOST address no guest load or store can reach — 6.7.12's D13 arm (lib/mmap.cyr
@@ -177,9 +178,12 @@ fn mmap_stack(size): i64 {
     var base = syscall(SYS_MMAP, 0, size + THREAD_GUARD_SIZE, prot, flags, 0 - 1, 0);
     if (base < 0) { return base; }
     # mprotect the bottom page to PROT_NONE (portable wrapper: syscall 10,
-    # ESYSXLAT-renumbered on aarch64; no-op on agnos, which never reaches
-    # this path — it uses the serial fallback).
-    cyr_mprotect(base, THREAD_GUARD_SIZE, PROT_NONE);
+    # ESYSXLAT-renumbered on aarch64).
+    var rc = cyr_mprotect(base, THREAD_GUARD_SIZE, PROT_NONE);
+    if (rc < 0) {
+        syscall(SYS_MUNMAP, base, size + THREAD_GUARD_SIZE);
+        return rc;
+    }
     return base + THREAD_GUARD_SIZE;
 }
 
@@ -241,7 +245,7 @@ fn _thread_spawn(flags, child_stack, t, tls): i64 {
         # --- parent path: rax already holds child_tid (or -errno) ---
         0x48; 0x89; 0x45; 0xD8;        # mov [rbp-40], rax  ; ret = rax
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # --- pre-syscall: marshal params from cyrius locals ---
@@ -286,6 +290,41 @@ fn _thread_spawn(flags, child_stack, t, tls): i64 {
         # --- parent path: x0 already holds child_tid (or -errno) ---
         0xA0; 0x83; 0x1D; 0xF8;        # stur x0, [x29, #-40]   ; ret = x0
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # aarch64's shape: clone takes the same order (flags, newsp, parent_tidptr, tls, child_tidptr) and the
+        # same number; the kernel puts tls in tp. [s0-40]=ret. t1 holds the target: a jump through t0 (or ra)
+        # is a return to the branch predictor. CHANGELOG [6.8.1]
+        param_load(a0, 0);             # flags
+        param_load(a1, 1);             # child_stack
+        param_load(a2, 2);             # t (parent_tidptr)
+        param_load(a3, 3);             # tls
+        param_load(a4, 2);             # t (child_tidptr)
+        0x93; 0x08; 0xC0; 0x0D;        # li a7, 220            ; SYS_CLONE
+        0x73; 0x00; 0x00; 0x00;        # ecall                 ; a0 = child_tid (parent) | 0 (child) | -errno
+        0x63; 0x10; 0x05; 0x02;        # bnez a0, 1f           ; -> parent path
+
+        # --- child path: sp = child_stack (kernel-set), no s0 use ---
+        0x03; 0x33; 0x01; 0x00;        # ld t1, 0(sp)          ; fp
+        0x03; 0x35; 0x81; 0x00;        # ld a0, 8(sp)          ; arg
+        0x13; 0x01; 0x01; 0x01;        # addi sp, sp, 16
+        0xE7; 0x00; 0x03; 0x00;        # jalr t1               ; fn(arg); a0 = result (discarded)
+        0x13; 0x05; 0x00; 0x00;        # li a0, 0              ; status = 0
+        0x93; 0x08; 0xD0; 0x05;        # li a7, 93             ; SYS_EXIT
+        0x73; 0x00; 0x00; 0x00;        # ecall                 ; never returns
+
+        # --- parent path: a0 already holds child_tid (or -errno) ---
+        0x23; 0x3C; 0xA4; 0xFC;        # 1: sd a0, -40(s0)     ; ret = a0
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    # cx: thread_create answers 0 before this. Another architecture: no thread would start, and the
+    # caller would read a thread id of 0. CHANGELOG [6.8.1]
+    #assert 0 == 1, "_thread_spawn has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return ret;
 }
@@ -307,8 +346,8 @@ fn _thread_spawn(flags, child_stack, t, tls): i64 {
 # THE UNMAP-AND-EXIT TAIL. `munmap` frees the very stack the child is running on, so
 # nothing may touch memory between it and `exit` — the callee-saved registers hold both
 # arguments and the two syscalls are adjacent. This is the same `__unmapself` shape musl
-# and glibc use. r12/r13 are SysV callee-saved and x19/x20 are AAPCS64 callee-saved, so
-# both survive the `call`/`blr` into the thread body.
+# and glibc use. r12/r13 are SysV callee-saved, x19/x20 AAPCS64 and s1/s2 lp64d callee-saved,
+# so both survive the `call`/`blr`/`jalr` into the thread body.
 #
 # child_stack layout, written by thread_create_detached (low → high):
 #   [stack_lo][maplen][fp][arg]   — 4 words = 32 B, which also keeps the aarch64
@@ -348,7 +387,7 @@ fn _thread_spawn_detached(flags, child_stack, t, tls): i64 {
         # --- parent path ---
         0x48; 0x89; 0x45; 0xD8;        # mov [rbp-40], rax  ; ret = rax
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         param_load(x0, 0);             # flags
@@ -376,6 +415,43 @@ fn _thread_spawn_detached(flags, child_stack, t, tls): i64 {
         # --- parent path ---
         0xA0; 0x83; 0x1D; 0xF8;        # stur x0, [x29, #-40]   ; ret = x0
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        param_load(a0, 0);             # flags
+        param_load(a1, 1);             # child_stack
+        param_load(a2, 2);             # t (parent_tidptr)
+        param_load(a3, 3);             # tls
+        param_load(a4, 2);             # t (child_tidptr)
+        0x93; 0x08; 0xC0; 0x0D;        # li a7, 220            ; SYS_CLONE
+        0x73; 0x00; 0x00; 0x00;        # ecall
+        0x63; 0x1C; 0x05; 0x02;        # bnez a0, 1f           ; -> parent path
+
+        # --- child path ---
+        0x83; 0x34; 0x01; 0x00;        # ld s1, 0(sp)          ; stack_lo
+        0x03; 0x39; 0x81; 0x00;        # ld s2, 8(sp)          ; maplen
+        0x03; 0x33; 0x01; 0x01;        # ld t1, 16(sp)         ; fp
+        0x03; 0x35; 0x81; 0x01;        # ld a0, 24(sp)         ; arg
+        0x13; 0x01; 0x01; 0x02;        # addi sp, sp, 32
+        0xE7; 0x00; 0x03; 0x00;        # jalr t1               ; fn(arg); s1/s2 preserved
+        0x13; 0x85; 0x04; 0x00;        # mv a0, s1             ; addr
+        0x93; 0x05; 0x09; 0x00;        # mv a1, s2             ; length
+        0x93; 0x08; 0x70; 0x0D;        # li a7, 215            ; SYS_MUNMAP — frees THIS stack
+        0x73; 0x00; 0x00; 0x00;        # ecall                 ; no stack access permitted past here
+        0x13; 0x05; 0x00; 0x00;        # li a0, 0              ; status = 0
+        0x93; 0x08; 0xD0; 0x05;        # li a7, 93             ; SYS_EXIT
+        0x73; 0x00; 0x00; 0x00;        # ecall                 ; never returns
+
+        # --- parent path ---
+        0x23; 0x3C; 0xA4; 0xFC;        # 1: sd a0, -40(s0)     ; ret = a0
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    # As in _thread_spawn.
+    #assert 0 == 1, "_thread_spawn_detached has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return ret;
 }
@@ -396,7 +472,7 @@ fn thread_create(fp, arg): i64 {
     _threads_active = 1;   # v6.3.17 PF-02: arm the shared-heap lock BEFORE the clone below
     # ONE MAPPING: the stack, then the handle at the stack's top, then the per-thread TLS block
     # above it (fresh anonymous pages read zero, so its slots start zeroed). The kernel installs
-    # `tls` into the child's %fs (x86_64) or TPIDR_EL0 (aarch64) before the child trampoline runs,
+    # `tls` into the child's %fs (x86_64), TPIDR_EL0 (aarch64) or tp (riscv64) before the child trampoline runs,
     # so worker threads get working `thread_local_get/set` slots with no explicit init call.
     # Neither comes from alloc(): the thread uses its slot block until it exits, and the kernel's
     # CLONE_CHILD_CLEARTID store lands in the handle when it does. alloc_reset() handed both to the
@@ -594,7 +670,12 @@ fn gettid(): i64 {
     #endif
     return syscall(SYS_GETTID);
 }
+#endif
+#endif
+#endif
 
+#ifndef CYRIUS_TARGET_WIN
+#ifndef CYRIUS_TARGET_MACOS
 # Mutex: MUTEX_SIZE + mutex_new/lock/unlock now come from lib/sync.cyr (included
 # at the top of this file — see the v6.3.44 note there). The Linux futex mutex
 # that used to live here is byte-for-byte the same as sync.cyr's Linux backend;
@@ -636,6 +717,10 @@ fn gettid(): i64 {
 #   The seq words wrap at 32 bits because FUTEX_WAIT compares 32 bits.
 #   With nobody registered there is no syscall, so an uncontended send or receive never
 #   enters the kernel. (Until 6.6.15 every send and every receive made a FUTEX_WAKE.)
+# agnos (6.8.1): the same ring and protocol over futex#119, on a kernel that has it. On an older one
+# threads run inline, so nothing may wait: chan_send and chan_recv answer at once there
+# (lib/thread_agnos.cyr's _chan_send_serial / _chan_recv_serial), no waiter ever registers, and the rest
+# is this code.
 # cx: no futex (the _CX_NO_FUTEX note at the top of this file). The park and the wake compile no
 # futex call there, so a wait that only another thread could end spins, as it always has, and
 # tests/gates/toolchain/stdlib_modules_self_sufficient.sh axis 7 pins that (CHAN_BLOCKING = 0).
@@ -671,16 +756,26 @@ fn _chan_signal(wb, seqoff, cntoff): i64 {
 
 # Park on `word` while it still holds `seq`; returns at once if it does not.
 fn _chan_park(word, seq): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    sys_futex(word, FUTEX_WAIT, seq, 0 - 1);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     #ifndef CYRIUS_TARGET_CX
     syscall(SYS_FUTEX, word, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, seq, 0, 0, 0);
+    #endif
     #endif
     return 0;
 }
 
 # Wake up to `n` threads parked on `word`.
 fn _chan_wake(word, n): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    sys_futex(word, FUTEX_WAKE, n, 0);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     #ifndef CYRIUS_TARGET_CX
     syscall(SYS_FUTEX, word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, n, 0, 0, 0);
+    #endif
     #endif
     return 0;
 }
@@ -757,6 +852,9 @@ fn chan_free(ch): i64 {
 # closed. `closed` is tested first and again after every wait, so a sender parked on a full
 # ring returns -1 when the channel is closed under it.
 fn chan_send(ch, val): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_agnos_threads() == 0) { return _chan_send_serial(ch, val); }
+    #endif
     var mtx = load64(ch + 40);
     var wb = _chan_wb(ch);
     var waited = 0;
@@ -821,6 +919,9 @@ fn chan_try_send(ch, val): i64 {
 # Receive a value. Blocks while the ring is empty and open. Returns the oldest value, or 0 once
 # the channel is closed AND empty: a closed channel still drains what was queued before close.
 fn chan_recv(ch): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_agnos_threads() == 0) { return _chan_recv_serial(ch); }
+    #endif
     var mtx = load64(ch + 40);
     var wb = _chan_wb(ch);
     var waited = 0;
@@ -882,6 +983,5 @@ fn chan_try_recv(ch): i64 {
     return v;
 }
 
-#endif
 #endif
 #endif

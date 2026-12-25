@@ -12,6 +12,10 @@
 # nothing routes and alloc_push refuses (-1): the scope is one process-wide word, and a second
 # thread allocating into a scope another thread resets is a use-after-free (6.7.19's D7).
 # Sixteen scopes may nest; each saves the scope it covers and that scope's byte count.
+# ⚠ TWO FOLDS READ THIS STATE: sankoch walks _alloc_scope_n and the entries of _alloc_scope_saved
+# (`_sankoch_scope_to`), yantra sets _alloc_scope aside. A change of the layout compiles there and
+# routes wrongly: tests/tcyr/crossos/sankoch_outlives_an_alloc_scope.tcyr goes RED on it.
+# CHANGELOG [6.8.1]
 # ⛔ lib/alloc.cyr is COMPILER SOURCE: keep this file to declarations cybs compiles (no const;
 # the array typed `: i64[N]`, which is N*8 bytes under cybs and cycc alike). CHANGELOG [6.7.19]
 include "lib/atomic.cyr"

@@ -1,6 +1,6 @@
 # flags.cyr — getopt-long-shaped CLI flag parser
 # Usage: include "lib/flags.cyr"
-# Includes its own definers: alloc.cyr, string.cyr, syscalls.cyr (sys_write/STDERR_FD).
+# Includes its own definers: alloc.cyr, string.cyr, syscalls.cyr (STDERR_FD).
 #
 # A parser for PROGRAMS built on `lib/args.cyr`'s bare argc/argv
 # surface, so each one need not hand-roll a `streq("--foo", argv(i))`
@@ -58,7 +58,7 @@
 
 include "lib/alloc.cyr"
 include "lib/string.cyr"
-include "lib/syscalls.cyr"  # sys_write / STDERR_FD for flags_print_help (v6.6.5)
+include "lib/syscalls.cyr"  # STDERR_FD for flags_print_help (v6.6.5)
 
 enum FlagType {
     FLAG_BOOL = 0;
@@ -174,7 +174,9 @@ fn flags_add_bool(h, short_ch, long_name, default_val, help): i64 {
 
 # Register an int flag. Same arg shape as flags_add_bool;
 # `default_val` is the i64 used until parse sets it. Parse
-# accepts decimal with optional leading minus.
+# accepts decimal with optional leading minus, from
+# -9223372036854775808 to 9223372036854775807; anything else,
+# a number past either end included, is FLAG_ERR_BAD_INT.
 fn flags_add_int(h, short_ch, long_name, default_val, help): i64 {
     return _flags_add(h, short_ch, long_name, FLAG_INT, default_val, help);
 }
@@ -304,7 +306,12 @@ fn _flags_find_short(h, ch): i64 {
 var _flags_pint_ok = 0;
 
 # Parse signed decimal int from cstr `s`. Sets `_flags_pint_ok` to
-# 1 on success, 0 on failure. Rejects trailing garbage.
+# 1 on success, 0 on failure. Rejects trailing garbage, and a number
+# that does not fit an i64.
+# ⛔ 6.8.3 — it had no range: 18446744073709551617 was accepted as 1 and
+# 9223372036854775808 as the smallest i64. The value is built as a
+# NEGATIVE number, whose side has the one more: -9223372036854775808 is
+# a number that fits, and 9223372036854775808 is not. CHANGELOG [6.8.3]
 fn _flags_parse_int(s): i64 {
     _flags_pint_ok = 0;
     if (s == 0) { return 0; }
@@ -317,14 +324,17 @@ fn _flags_parse_int(s): i64 {
         var c = load8(s + i);
         if (c < 48) { return 0; }
         if (c > 57) { return 0; }
-        n = n * 10 + (c - 48);
+        # the smallest i64 is -922337203685477580|8, the largest one less in its last digit
+        if (n < 0 - 922337203685477580) { return 0; }
+        if (n == 0 - 922337203685477580 && c - 48 > 7 + neg) { return 0; }
+        n = n * 10 - (c - 48);
         seen = 1;
         i = i + 1;
     }
     if (seen == 0) { return 0; }
     _flags_pint_ok = 1;
-    if (neg == 1) { return 0 - n; }
-    return n;
+    if (neg == 1) { return n; }
+    return 0 - n;
 }
 
 # v6.6.5 — a LIST flag's value slot holds a 24-B block: {ptr, cap, count}.
@@ -515,58 +525,53 @@ fn flags_parse(h, argc, argv): i64 {
     return 0;
 }
 
+# The next piece of the help on stderr, unless one before it failed (`e`).
+fn _flags_put(e, p, n): i64 {
+    if (e != 0) { return e; }
+    return _out_all(STDERR_FD, p, n);
+}
+
 # Print usage to stderr, iterating registered flags.
-# v6.6.5 — `sys_write(STDERR_FD, …)` rather than a raw `syscall(1, 2, …)`, for
-# CONSISTENCY with the rest of the stdlib: the number is not spelled twice and the
-# arch dispatch lives in one place (lib/syscalls.cyr).
-# ⚠ The first cut of this comment claimed the raw form "printed nothing on three of
-# the five targets — 1 is io_destroy on aarch64 and unrouted on PE". THAT WAS FALSE
-# and is recorded here rather than deleted, because it is the kind of plausible
-# rationale that gets copied. The compiler REWRITES the source syscall number per
-# target (ESYSXLAT): `src/backend/aarch64/emit.cyr:1162` carries `write: 1→64`,
-# `:757` carries the Darwin `1→4`, `src/backend/x86/emit.cyr:976` the Mach-O
-# `1→0x2000004`, and `.github/workflows/ci.yml:1429` is an ON-HARDWARE Windows gate
-# whose whole body is `syscall(1, 1, "hi\n", 3)`. Measured at 6.6.5: a
-# `syscall(1, 2, …)` probe prints on x86-64 Linux, under qemu-aarch64 and under wine
-# on PE. Taken at face value the old claim condemned ~170 other in-tree sites.
-# CHANGELOG [6.6.5].
+# Each piece goes through _out_all (6.8.3), so a write that a signal cut is finished and one that failed is the answer.
 # Format (one line per flag):
 #   -x, --long   help text     (type)
 # Callers typically print their own "Usage: prog ..." first, then
 # call flags_print_help for the auto-enumerated flag list.
+# 0, or a negative errno when a write failed (_out_all, lib/string.cyr); nothing is written after it. CHANGELOG [6.8.3]
 fn flags_print_help(h): i64 {
     var count = load64(h + 16);
+    var e = 0;
     var i = 0;
-    while (i < count) {
+    while (i < count && e == 0) {
         var ep = _flags_entry(h, i);
         var short_ch = load64(ep);
         var long_name = load64(ep + 8);
         var type = load64(ep + 16);
         var help = load64(ep + 40);
-        sys_write(STDERR_FD, "  ", 2);
+        e = _flags_put(e, "  ", 2);
         if (short_ch != 0) {
             var sbuf[8];
             store8(&sbuf, short_ch);
             store8(&sbuf + 1, 0);
-            sys_write(STDERR_FD, "-", 1);
-            sys_write(STDERR_FD, &sbuf, 1);
-            if (long_name != 0) { sys_write(STDERR_FD, ", ", 2); }
+            e = _flags_put(e, "-", 1);
+            e = _flags_put(e, &sbuf, 1);
+            if (long_name != 0) { e = _flags_put(e, ", ", 2); }
         } else {
-            sys_write(STDERR_FD, "    ", 4);
+            e = _flags_put(e, "    ", 4);
         }
         if (long_name != 0) {
-            sys_write(STDERR_FD, "--", 2);
-            sys_write(STDERR_FD, long_name, strlen(long_name));
+            e = _flags_put(e, "--", 2);
+            e = _flags_put(e, long_name, strlen(long_name));
         }
-        if (type == FLAG_INT)     { sys_write(STDERR_FD, " <int>", 6); }
-        elif (type == FLAG_STR)   { sys_write(STDERR_FD, " <str>", 6); }
-        elif (type == FLAG_LIST)  { sys_write(STDERR_FD, " <str> (repeatable)", 19); }
+        if (type == FLAG_INT)     { e = _flags_put(e, " <int>", 6); }
+        elif (type == FLAG_STR)   { e = _flags_put(e, " <str>", 6); }
+        elif (type == FLAG_LIST)  { e = _flags_put(e, " <str> (repeatable)", 19); }
         if (help != 0) {
-            sys_write(STDERR_FD, "\t", 1);
-            sys_write(STDERR_FD, help, strlen(help));
+            e = _flags_put(e, "\t", 1);
+            e = _flags_put(e, help, strlen(help));
         }
-        sys_write(STDERR_FD, "\n", 1);
+        e = _flags_put(e, "\n", 1);
         i = i + 1;
     }
-    return 0;
+    return e;
 }

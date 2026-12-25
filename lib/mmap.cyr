@@ -11,7 +11,7 @@
 # - Zero-copy file access
 # - Shared memory with drivers/GPU
 
-# cyr_mmap(addr, length, prot, flags, fd, offset) → mapped address or -1
+# cyr_mmap(addr, length, prot, flags, fd, offset) → the mapped address, or a negative errno (cx and agnos: -1)
 # prot: PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4
 # flags: MAP_PRIVATE=2, MAP_SHARED=1, MAP_ANONYMOUS=32, MAP_FIXED=16
 # Prefixed cyr_ to avoid symbol clashes when linking .o files with libc.
@@ -25,6 +25,9 @@
 # handed back a HOST address no guest load or store can reach (cxvm traps the first one), so
 # mmap_anon returned a non-zero pointer its caller's null check passed. Now -1, so mmap_anon
 # answers 0 — the same refusal lib/thread.cyr's cx arm makes for its stacks. CHANGELOG [6.7.12]
+# Windows maps memory alone: syscall 9 is VirtualAlloc there, which takes no file. A call without
+# MAP_ANONYMOUS answers -38 (-ENOSYS). Through 6.8.2 it dropped the fd and handed back fresh zeros, which a
+# caller read as the file's bytes. mmap_file_ro / mmap_file_rw below read the file there. CHANGELOG [6.8.3]
 fn cyr_mmap(addr, length, prot, flags, fd, offset): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 1;
@@ -34,6 +37,9 @@ fn cyr_mmap(addr, length, prot, flags, fd, offset): i64 {
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     #ifndef CYRIUS_TARGET_CX
+    #ifdef CYRIUS_TARGET_WIN
+    if ((flags & MAP_ANONYMOUS) == 0) { return 0 - 38; }
+    #endif
     return syscall(9, addr, length, prot, flags, fd, offset);
     #endif
     #endif
@@ -54,9 +60,11 @@ fn cyr_munmap(addr, length): i64 {
 # VirtualProtect). The raw call returned the same -38 but drew the compiler's unrouted-syscall
 # warning on every PE build that included this file (lib/freelist.cyr and lib/thread.cyr pull it
 # in), called or not. CHANGELOG [6.7.9]
+# agnos: -38 too, for it has no page protection. It answered 0 through 6.8.2, and a caller took a page
+# that every write still reached for a guarded one. CHANGELOG [6.8.3]
 fn cyr_mprotect(addr, length, prot): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return 0;
+    return 0 - 38;
     #endif
     #ifdef CYRIUS_TARGET_WIN
     return 0 - 38;
@@ -112,19 +120,58 @@ enum MmapFlags {
     #endif
 }
 
-# Convenience: map a file read-only
-# Returns mapped address or 0 on failure
+#ifdef CYRIUS_TARGET_WIN
+# mmap_file_ro's and mmap_file_rw's mapping on Windows, which has no route to a file mapping: `length` bytes of
+# memory with the file read into them from offset 0, or 0 when the memory, a seek or a read is refused. The fd's
+# position is put back. A pipe or a console has no position, so it is refused before anything is read from it.
+fn _mmap_file_read(fd, length): i64 {
+    var at = syscall(8, fd, 0, 1);              # where the fd stands (SEEK_CUR)
+    if (at < 0) { return 0; }
+    var p = mmap_anon(length);
+    if (p == 0) { return 0; }
+    var n = syscall(8, fd, 0, 0);               # to the file's start: 0, or what refused it
+    var got = 0;
+    while (n >= 0 && got < length) {
+        var want = length - got;
+        if (want > 0x40000000) { want = 0x40000000; }       # ReadFile's count is 32 bits
+        n = syscall(0, fd, p + got, want);
+        if (n == 0) { break; }                  # the file's end: the rest stays zeros
+        if (n > 0) { got = got + n; }
+    }
+    if (syscall(8, fd, at, 0) != at) { n = 0 - 1; }
+    if (n < 0) { cyr_munmap(p, length); return 0; }
+    return p;
+}
+#endif
+
+# The first `length` bytes of the file `fd`, in a private mapping; unmap it with cyr_munmap. The address, or 0: a bad
+# fd or one that cannot be read, a pipe, a length of 0 or less, no memory. The fd can be closed afterwards.
+# For reading: on Linux and macOS a write to it ends the program. Past the file's end the rest of its last page is
+# zeros, and a page beyond that ends the program when it is read.
+# Windows: a copy of the file read whole at the call (a big file costs its size in memory, and a later write to the
+# file is not in it), not write-protected, and zeros past the file's end. The fd's position moves during the call and is
+# put back, so two threads do not map one fd at a time. cx and agnos map no file: 0. CHANGELOG [6.8.3]
 fn mmap_file_ro(fd, length): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return _mmap_file_read(fd, length);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     var addr = cyr_mmap(0, length, PROT_READ, MAP_PRIVATE, fd, 0);
     if (addr < 0) { return 0; }
     return addr;
+    #endif
 }
 
-# Convenience: map a file read-write (private copy)
+# mmap_file_ro's, for reading and writing: what is written stays in the mapping and never reaches the file.
 fn mmap_file_rw(fd, length): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return _mmap_file_read(fd, length);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     var addr = cyr_mmap(0, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     if (addr < 0) { return 0; }
     return addr;
+    #endif
 }
 
 # Convenience: anonymous mapping (like malloc but page-aligned)

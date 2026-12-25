@@ -93,6 +93,11 @@ fn _w_cmdbuf(nchars): i64 {
 # GetSystemDirectoryW; it is resolved through GetModuleHandleA / GetProcAddress (0xF013 /
 # 0xF014) and called with callptr, as cbt/ calls SetEnvironmentVariableA. CHANGELOG [6.6.20]
 var _win_sysdir_s = 0;
+# The string itself: up to 259 characters and the NUL. ⛔ 6.8.1 — static, never alloc(): it is kept for
+# the life of the process, so after alloc_reset() (or the reset of the scope the first call ran in) every
+# later command line began with whatever the program had stored there: exec_cmd failed, or started the
+# program that text named. CHANGELOG [6.8.1]
+var _win_sysdir_b: i64[33];
 
 # The system directory (`C:\WINDOWS\system32`) as a narrow string, cached. 0 when it cannot be
 # read or is not a drive-rooted printable-ASCII path — the callers refuse; none falls back to
@@ -106,8 +111,7 @@ fn _win_sysdir(): i64 {
     var wb[528];                                                # 264 WCHARs: MAX_PATH + slack
     var n = callptr(gsd, &wb, 260) & 0xFFFFFFFF;               # UINT: WCHARs, NUL excluded
     if (n < 3 || n >= 260) { return 0; }                        # failed, or did not fit
-    var s = alloc(n + 1);
-    if (s == 0) { return 0; }
+    var s = &_win_sysdir_b;
     var i = 0;
     while (i < n) {
         var c = load16(&wb + i * 2);
@@ -433,7 +437,7 @@ fn _win_wait_handle(h): i64 {
         _win_end_tree(h, 1);                      # 6.6.10: its job — the whole tree
         wr = syscall(61441, h, 4294967295) & 4294967295;
         killed = 1;
-        _proc_deadline_kills = _proc_deadline_kills + 1;
+        atomic_fetch_add(&_proc_deadline_kills, 1);
     }
     if (killed == 1) { return 0 - 2; }
     if (wr != 0) { return 0 - 1; }                # WAIT_FAILED (or anything but signalled)
@@ -518,7 +522,7 @@ fn _win_watch_end(t, wd): i64 {
         syscall(3, t);
     }
     if (load64(wd + 16) == 1) {
-        _proc_deadline_kills = _proc_deadline_kills + 1;
+        atomic_fetch_add(&_proc_deadline_kills, 1);
         return 1;
     }
     return 0;
@@ -1014,7 +1018,7 @@ fn _win_feed_wait(h, inp, err): i64 {
         if (quiet >= ms) {
             _win_end_tree(h, 1);
             syscall(61441, h, 4294967295);
-            _proc_deadline_kills = _proc_deadline_kills + 1;
+            atomic_fetch_add(&_proc_deadline_kills, 1);
             return 0 - 2;
         }
     }

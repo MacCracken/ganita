@@ -23,19 +23,23 @@
 # Return values:
 #     1  — found; grrec + strbuf populated
 #     0  — not found
-#    -1  — /etc/group not readable (always on Windows: no database there, 6.7.20)
+#    -1  — /etc/group not readable (always on Windows: no database there, 6.7.20), or over GRP_BUF_MAX bytes
 #    -2  — strbuf too small
 
 include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/syscalls.cyr"
 include "lib/fnptr.cyr"
-include "lib/io.cyr"      # file_read_all (6.6.9 — it was called, never included)
+include "lib/io.cyr"      # _io_keep_file and its slot
+include "lib/mmap.cyr"    # grp_setgroups's packed list
 
-var GRP_BUF_MAX = 0x20000;
+# The largest /etc/group that is read: a longer one is "not readable" (-1), never the first part of it, which
+# left out the groups past the cut (lib/pwd.cyr). CHANGELOG [6.8.3]
+var GRP_BUF_MAX = 0x1000000;
 
-var _grp_buf = 0;
-var _grp_buf_len = 0;
+# The file's text: { block, its size, the text's length, resets }, lib/io.cyr's `_io_keep_file`'s slot. Kept for
+# the life of the process: `_io_keep`, never alloc() (lib/pwd.cyr, 6.8.1)
+var _grp_slot: i64[4];
 
 # Force a re-read of /etc/group on the next lookup. Use after
 # editing the file (e.g. `groupadd` from cyrius tooling).
@@ -44,26 +48,20 @@ var _grp_buf_len = 0;
 # consumer is agnos / kavach user-management primitives. Trio
 # stays as a coherent surface; revisit at v6.0.0 dead-code sweep
 # if no claimant. See docs/audit/2026-05-11-zero-call-stdlib.md.
-fn grp_invalidate_cache(): i64 {
-    _grp_buf_len = 0;
-    return 0;
-}
+# ⚠ Not while another thread looks something up here: the text it is reading becomes 0 (lib/pwd.cyr). CHANGELOG [6.8.3]
+fn grp_invalidate_cache(): i64 { return _io_keep_drop(&_grp_slot); }
 
-# The buffered /etc/group, or 0 when it cannot be read.
+# The buffered /etc/group, all of it, or 0 when it cannot be read or is over GRP_BUF_MAX bytes.
 # ⛔ CYRIUS-2026-0056: never on Windows, where "/etc/group" is DRIVE-RELATIVE (C:\etc\group) and any
 # local user may create C:\etc: a PE build has no database, so every lookup answers -1, as a missing
 # /etc/group does on Linux (lib/pwd.cyr's `_pwd_load`). CHANGELOG [6.7.20]
 fn _grp_load(): i64 {
-    if (_grp_buf_len > 0) { return _grp_buf; }
+    if (_io_kept_len(&_grp_slot) > 0) { return load64(&_grp_slot); }
     #ifdef CYRIUS_TARGET_WIN
     return 0;
     #else
-    if (_grp_buf == 0) { _grp_buf = alloc(GRP_BUF_MAX); }
-    if (_grp_buf == 0) { return 0; }
-    var n = file_read_all("/etc/group", _grp_buf, GRP_BUF_MAX);
-    if (n <= 0) { return 0; }
-    _grp_buf_len = n;
-    return _grp_buf;
+    if (_io_keep_file("/etc/group", &_grp_slot, GRP_BUF_MAX) <= 0) { return 0; }
+    return load64(&_grp_slot);
     #endif
 }
 
@@ -72,6 +70,7 @@ fn _grp_load(): i64 {
 # number end to end, and the line is skipped. ⛔ 6.7.12 — the same defect as lib/pwd.cyr's
 # `_pwd_id_field`: a digit run read unchecked made Darwin's `nobody:*:-2:` gid 0, ahead of
 # `wheel`, so `grp_getgrgid(0)` answered nobody on both Macs. CHANGELOG [6.7.12]
+# Its range is `_pwd_id_field`'s: a gid of 2^64 was 0. CHANGELOG [6.8.3]
 fn _grp_id_field(p, end, out): i64 {
     var i = 0;
     var neg = 0;
@@ -85,11 +84,15 @@ fn _grp_id_field(p, end, out): i64 {
         if (c < 48) { return 0; }
         if (c > 57) { return 0; }
         v = v * 10 + (c - 48);
+        if (v > 4294967295) { return 0; }
         nd = nd + 1;
         i = i + 1;
     }
     if (nd == 0) { return 0; }
-    if (neg == 1) { v = 0 - v; }
+    if (neg == 1) {
+        if (v > 2147483648) { return 0; }
+        v = 0 - v;
+    }
     store64(out, v);
     return 1;
 }
@@ -104,10 +107,12 @@ fn _grp_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
     return dst;
 }
 
-# Parse one /etc/group line. Only fills the first three fields
-# (name / passwd / gid) — the members-list field is walked
-# separately by grp_getgrouplist via _grp_line_has_member.
-fn _grp_parse_header(line_start, line_end, grrec, strbuf, strbufsz): i64 {
+# Parse one /etc/group line. 1 when it is the record `matcher` takes, with
+# its first three fields (name / passwd / gid) in grrec; 0 on another record
+# or a malformed line, with grrec and strbuf untouched; -2 when strbuf is too
+# small for the record. The members-list field is walked separately by
+# grp_getgrouplist via _grp_line_has_member.
+fn _grp_parse_header(line_start, line_end, matcher, ctx, grrec, strbuf, strbufsz): i64 {
     var soff_store[8];
     store64(&soff_store, 0);
 
@@ -135,6 +140,7 @@ fn _grp_parse_header(line_start, line_end, grrec, strbuf, strbufsz): i64 {
 
     var gid = 0;
     if (_grp_id_field(f2_s, f2_e, &gid) == 0) { return 0; }   # not one number: malformed (6.7.12)
+    if (fncall4(matcher, f0_s, f0_e - f0_s, gid, ctx) != 1) { return 0; }   # another's is not copied (lib/pwd.cyr)
 
     var name_p = _grp_stash(f0_s, f0_e - f0_s, strbuf, &soff_store, strbufsz);
     if (name_p < 0) { return 0 - 2; }
@@ -150,7 +156,7 @@ fn _grp_parse_header(line_start, line_end, grrec, strbuf, strbufsz): i64 {
 fn _grp_find(matcher, ctx, grrec, strbuf, strbufsz): i64 {
     var buf = _grp_load();
     if (buf == 0) { return 0 - 1; }
-    var end = buf + _grp_buf_len;
+    var end = buf + load64(&_grp_slot + 16);
     var p = buf;
     while (p < end) {
         var line_end = p;
@@ -160,13 +166,8 @@ fn _grp_find(matcher, ctx, grrec, strbuf, strbufsz): i64 {
         }
         if (line_end > p) {
             if (load8(p) != 35) {
-                var rc = _grp_parse_header(p, line_end, grrec, strbuf, strbufsz);
-                if (rc < 0) { return rc; }
-                if (rc == 1) {
-                    if (fncall2(matcher, grrec, ctx) == 1) {
-                        return 1;
-                    }
-                }
+                var rc = _grp_parse_header(p, line_end, matcher, ctx, grrec, strbuf, strbufsz);
+                if (rc != 0) { return rc; }
             }
         }
         p = line_end + 1;
@@ -174,23 +175,12 @@ fn _grp_find(matcher, ctx, grrec, strbuf, strbufsz): i64 {
     return 0;
 }
 
-fn _grp_match_gid(grrec, ctx): i64 {
-    if (load64(grrec) == ctx) { return 1; }
+fn _grp_match_gid(name, n, gid, ctx): i64 {
+    if (gid == ctx) { return 1; }
     return 0;
 }
 
-fn _grp_match_name(grrec, ctx): i64 {
-    var name = load64(grrec + 8);
-    var i = 0;
-    while (1 == 1) {
-        var a = load8(name + i);
-        var b = load8(ctx + i);
-        if (a != b) { return 0; }
-        if (a == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
+fn _grp_match_name(name, n, gid, ctx): i64 { return _io_span_is(name, n, ctx); }
 
 # Look up a group record by numeric gid.
 fn grp_getgrgid(gid, grrec, strbuf, strbufsz): i64 {
@@ -256,18 +246,9 @@ fn _grp_line_has_member(line_start, line_end, user): i64 {
             if (load8(p) == 44) { at_end = 1; }  # ','
         }
         if (at_end == 1) {
-            # Compare [member_start, p) against user
-            var len = p - member_start;
-            var i = 0;
-            var hit = 1;
-            while (i < len) {
-                if (load8(member_start + i) != load8(user + i)) { hit = 0; }
-                i = i + 1;
-            }
-            # user must be exactly this length (null term at i)
-            if (hit == 1) {
-                if (load8(user + len) == 0) { return 1; }
-            }
+            # The compare stops at the first byte that differs: it ran on to the member's length, past the
+            # end of a shorter `user`. CHANGELOG [6.8.3]
+            if (_io_span_is(member_start, p - member_start, user) == 1) { return 1; }
             member_start = p + 1;
         }
         p = p + 1;
@@ -279,15 +260,15 @@ fn _grp_line_has_member(line_start, line_end, user): i64 {
 # with every gid that lists `user` as a member, OR that matches
 # `primary_gid`. Returns the number of gids written (always ≥ 1
 # if primary_gid is included), or a negative error.
+# ⚠ The slots are 64 bits wide and the kernel's group list is 32-bit ids: set this list with
+# grp_setgroups (below), never with sys_setgroups.
 #
 # Matches glibc's getgrouplist semantics: the primary group is
 # always included, followed by supplementary groups from /etc/group.
 #
 # Errors:
-#    -1  — /etc/group not readable (always on Windows, 6.7.20)
-#    -2  — gid_buf too small (returns -(n+2) where n is the count
-#          that would have been written; caller can realloc and
-#          retry)
+#    -1  — /etc/group not readable (always on Windows, 6.7.20), or over GRP_BUF_MAX bytes
+#    -2  — gid_buf too small. How many slots it would take is not said: retry with a larger buffer
 fn grp_getgrouplist(user, primary_gid, gid_buf, max): i64 {
     var buf = _grp_load();
     if (buf == 0) { return 0 - 1; }
@@ -296,7 +277,7 @@ fn grp_getgrouplist(user, primary_gid, gid_buf, max): i64 {
     store64(gid_buf, primary_gid);
     var count = 1;
 
-    var end = buf + _grp_buf_len;
+    var end = buf + load64(&_grp_slot + 16);
     var p = buf;
     while (p < end) {
         var line_end = p;
@@ -342,6 +323,52 @@ fn grp_getgrouplist(user, primary_gid, gid_buf, max): i64 {
     return count;
 }
 
+# Set the calling thread's supplementary groups (macOS: the process's; on Linux drop before the first
+# thread starts, lib/syscalls_linux_common.cyr) to the `n` ids of `gids`, an i64 array as grp_getgrouplist
+# fills it. The kernel reads 32-bit ids, so that array handed to sys_setgroups as it is sets OTHER groups:
+# {1000, 27} became {0, 1000}, and a program that meant to drop group 0 kept it. `gids` is not changed,
+# and n = 0 asks for an empty list. The caller needs CAP_SETGID (root on macOS).
+#
+# Returns 0, or a negative error:
+#    -1  — not permitted
+#   -12  — no memory for the packed list
+#   -22  — n is negative or over 65536 (Linux's limit; macOS refuses more than 16), or an id is outside
+#          0 .. 4294967295, as the -2 of Darwin's `nobody` line is, or the kernel knows no such group here:
+#          an id its user namespace does not map, and 4294967295 on Linux
+#   -38  — the target has no such call (Windows, agnos, cx)
+# CHANGELOG [6.8.2]
+fn grp_setgroups(gids, n): i64 {
+    if (n < 0 || n > 65536) { return 0 - 22; }
+    for (var i = 0; i < n; i += 1) {
+        var g = load64(gids + i * 8);
+        if (g < 0 || g > 4294967295) { return 0 - 22; }
+    }
+    #ifdef CYRIUS_TARGET_WIN
+    return 0 - 38;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0 - 38;
+    #endif
+    #ifdef CYRIUS_TARGET_CX
+    return 0 - 38;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_CX
+    if (n == 0) { return sys_setgroups(0, 0); }
+    # a mapping of its own, given back below: an alloc() here would stay with the program
+    if (n * 4 > ALLOC_MAX) { return 0 - 12; }
+    var list = mmap_anon(n * 4);
+    if (list == 0) { return 0 - 12; }
+    for (var i = 0; i < n; i += 1) { store32(list + i * 4, load64(gids + i * 8)); }
+    var rc = sys_setgroups(n, list);
+    cyr_munmap(list, n * 4);
+    return rc;
+    #endif
+    #endif
+    #endif
+}
+
 # Return the numeric gid from a parsed grrec.
 fn grp_gid(grrec): i64 { return load64(grrec); }
 # Return the group name cstring (points into strbuf).
@@ -349,16 +376,12 @@ fn grp_name(grrec): i64 { return load64(grrec + 8); }
 # Return the group passwd field (rarely used; usually "x").
 fn grp_passwd(grrec) : i64 { return load64(grrec + 16); }
 
-# v5.8.31 — Result variant of grp_getgrouplist.
-# Returns Ok(count) on success; Err on failure. The legacy
-# fn's overflow-as-negative `-(n+2)` encoding collapses to
-# Err(GrpBufTooSmall) here — callers needing the would-have-
-# been count fall back to the int-returning fn.
+# v5.8.31 — Result variant of grp_getgrouplist: Ok(count), or Err. A buffer too small is
+# Err(GrpBufTooSmall), which does not say how many slots it would take either.
 fn grp_getgrouplist_r(user, primary_gid, gid_buf, max) : Result {
     var rc = grp_getgrouplist(user, primary_gid, gid_buf, max);
     if (rc >= 0)      { return Ok(rc); }
     if (rc == 0 - 1)  { return Err(GrpLoadFailed); }
     if (rc == 0 - 2)  { return Err(GrpBufTooSmall); }
-    if (rc <= 0 - 3)  { return Err(GrpBufTooSmall); }
     return Err(GrpOther);
 }

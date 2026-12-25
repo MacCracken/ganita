@@ -127,16 +127,12 @@ fn err_code_of(t, v): i64 {
     return v;
 }
 
-# Print a Result value as "Ok(n)" or "Err(n)". Takes both halves.
+# Print a Result value as "Ok(n)" or "Err(n)". Takes both halves. 0, or a negative errno when a write failed
+# (_out_all, lib/string.cyr). CHANGELOG [6.8.3]
 fn result_print(t, v): i64 {
-    if (t == Ok) {
-        syscall(1, 1, "Ok(", 3);
-        fmt_int(v);
-        syscall(1, 1, ")", 1);
-    } else {
-        syscall(1, 1, "Err(", 4);
-        fmt_int(v);
-        syscall(1, 1, ")", 1);
-    }
-    return 0;
+    var e = 0;
+    if (t == Ok) { e = _out_all(1, "Ok(", 3); } else { e = _out_all(1, "Err(", 4); }
+    if (e == 0) { e = fmt_int(v); }
+    if (e == 0) { e = _out_all(1, ")", 1); }
+    return e;
 }

@@ -17,10 +17,14 @@
 # user code written to the `sys_write(fd, buf, len)` surface
 # compiles on both Linux ELF and Windows PE without source changes.
 #
-# Syscalls WITHOUT a Win32 equivalent (fork, clone, futex, epoll,
-# signalfd, etc.) are deliberately omitted — attempting to use
-# them on Windows produces an undefined-syscall warning at compile
-# time (escalatable to a hard error via `cycc_win --strict`).
+# A syscall WITHOUT a Win32 equivalent has no route: its raw NUMBER is
+# warned about at compile time and answers -38 (-ENOSYS). Its WRAPPER
+# exists all the same and declines with -38, so source that builds on
+# Linux and macOS builds here and its `if (r < 0)` fires (since 6.8.1
+# for every sys_* wrapper those two have). sys_readlink is the one
+# exception, for the reason given above sys_rename.
+# tests/gates/platform/peer_wrapper_census.sh compares the peers, so a
+# wrapper added to another one and not here is red. CHANGELOG [6.8.1]
 
 # ================================================================
 # Syscall numbers — cyrius cross-platform convention
@@ -202,6 +206,16 @@ enum OFlags {
 # address: a crash here and a number on Linux. target_peer_return_types_agree.sh holds every
 # lib/ peer to it. CHANGELOG [6.7.19]
 
+# The count ReadFile and WriteFile are asked for. They take 32 bits, and the reroute hands them the low half, so a
+# count of 2^32 was 0 (a read: the file's end; a write: nothing written, no error) and 2^32 + 4 was 4. More than they
+# take is 1 GiB of it, a short read or write; a negative count is -22, as lib/'s own readers and writers say it.
+# CHANGELOG [6.8.3]
+fn _win_io_count(count): i64 {
+    if ((count >> 32) == 0) { return count; }
+    if (count < 0) { return 0 - 22; }
+    return 0x40000000;
+}
+
 # Write `count` bytes from `buf` to descriptor `fd`. Rerouted to
 # kernel32!WriteFile via the PE IAT at emit time (v5.4.7 reroute).
 # For fd 1/2 the PE backend inserts a GetStdHandle(-11/-12) call
@@ -211,7 +225,9 @@ enum OFlags {
 # pipe, -28 a full disk, -13 no write access; -1 for a code with no
 # POSIX peer). Until 6.7.14 a failed write answered 0. CHANGELOG [6.7.14]
 fn sys_write(fd, buf, count): i64 {
-    return syscall(SYS_WRITE, fd, buf, count);
+    var n = _win_io_count(count);
+    if (n < 0) { return n; }
+    return syscall(SYS_WRITE, fd, buf, n);
 }
 
 # Read up to `count` bytes from `fd` into `buf`. Rerouted to
@@ -222,7 +238,9 @@ fn sys_write(fd, buf, count): i64 {
 # access, ...; -1 for a code with no POSIX peer). Until 6.7.14 a failed
 # read answered 0, end of file. CHANGELOG [6.7.14]
 fn sys_read(fd, buf, count): i64 {
-    return syscall(SYS_READ, fd, buf, count);
+    var n = _win_io_count(count);
+    if (n < 0) { return n; }
+    return syscall(SYS_READ, fd, buf, n);
 }
 
 # Open a file and return a descriptor. Rerouted to
@@ -597,8 +615,8 @@ fn sys_fchdir(fd): i64 { return 0 - 38; }
 # sys_symlink makes a link by path. Declines with -ENOSYS (-38). CHANGELOG [6.7.22]
 fn sys_symlinkat(target, dirfd, linkpath): i64 { return 0 - 38; }
 
-# readlinkat — declines with -ENOSYS (-38), writing nothing: lib/io.cyr's xreadlink has the same
-# answer here (no route reads a reparse point). CHANGELOG [6.7.22]
+# readlinkat — declines with -ENOSYS (-38), writing nothing: no route reads a reparse point (lib/io.cyr's
+# xreadlink fails here too, with -1). CHANGELOG [6.7.22]
 fn sys_readlinkat(dirfd, path, buf, bufsize): i64 { return 0 - 38; }
 
 # getcwd — NOT WIRED on Windows, for sys_chdir's reason (no GetCurrentDirectoryW reroute).
@@ -625,8 +643,11 @@ var AT_REMOVEDIR = 512;          # 0x200
 
 # VirtualAlloc-backed allocation. The PE reroute intercepts
 # syscall(SYS_MMAP, ...) and emits a VirtualAlloc call with
-# MEM_COMMIT | MEM_RESERVE + PAGE_READWRITE.
+# MEM_COMMIT | MEM_RESERVE + PAGE_READWRITE. It takes no file, so a call without MAP_ANONYMOUS (32) is
+# -38 (-ENOSYS): the fd was dropped, and the answer was fresh zeros that read as the file's bytes.
+# lib/mmap.cyr's mmap_file_ro and mmap_file_rw read a file into memory here. CHANGELOG [6.8.3]
 fn sys_mmap(addr, length, prot, flags, fd, offset): i64 {
+    if ((flags & 32) == 0) { return 0 - 38; }
     return syscall(SYS_MMAP, addr, length, prot, flags, fd, offset);
 }
 
@@ -903,6 +924,10 @@ fn sys_socketpair(domain, type, protocol, fds): i64 { return 0 - 38; }
 # Send a message over a socket. Declines on Windows: ws2_32's WSASendMsg is a different
 # contract (OVERLAPPED + a WSAMSG layout), not a renumber of this one.
 fn sys_sendmsg(fd, msghdr, flags): i64 { return 0 - 38; }
+# Receive a message (a msghdr) over a socket, sys_sendmsg's twin. Declines for its reason: ws2_32's
+# WSARecvMsg is an extension function with a WSAMSG and an OVERLAPPED. The msghdr is not touched.
+# CHANGELOG [6.8.1]
+fn sys_recvmsg(fd, msghdr, flags): i64 { return 0 - 38; }
 # Send a datagram to an address. Declines, as the raw socket wrappers do (see the block on
 # sys_socket): lib/net.cyr's sock_sendto / sock_sendto6 send one over ws2_32's sendto (6.7.21).
 fn sys_sendto(fd, buf, len, flags, dstaddr, dstaddrlen): i64 { return 0 - 38; }
@@ -1225,6 +1250,9 @@ fn sys_connect(fd, sockaddr, addrlen): i64 { return 0 - 38; }
 fn sys_setsockopt(fd, level, optname, val, vallen): i64 { return 0 - 38; }
 # Receive a datagram with its source address. Declines (see the block header).
 fn sys_recvfrom(fd, buf, len, flags, srcaddr, srcaddrlen): i64 { return 0 - 38; }
+# Accept a connection, with flags for the new fd. Declines (see the block header); lib/net.cyr's
+# sock_accept is the call that works here. CHANGELOG [6.8.1]
+fn sys_accept4(fd, srcaddr, srcaddrlen, flags): i64 { return 0 - 38; }
 # stat relative to a directory fd. Declines: Windows has no at-family calls and no
 # struct stat; GetFileAttributesExW is a different record.
 fn sys_fstatat(dirfd, path, buf, flags): i64 { return 0 - 38; }
@@ -1271,6 +1299,147 @@ fn sys_fsync(fd): i64 { return syscall(74, fd); }
 # Flush file data only. Windows has no data-only flush, so the route is the same
 # FlushFileBuffers as sys_fsync — stronger than asked, never weaker. CHANGELOG [6.6.7]
 fn sys_fdatasync(fd): i64 { return syscall(75, fd); }
+
+# ================================================================
+# The rest of the sys_* wrappers every Linux and macOS build has (6.8.1)
+# ================================================================
+# This peer is STANDALONE, so a wrapper the other peers grew was undefined here until somebody met
+# it: a program that merely reached sys_recvmsg, sys_fstat or sys_getuid was refused with "reachable
+# undefined function(s)" (issues/archived/2026-12-22-windows-peer-lacks-sys-recvmsg.md). Each one below has
+# its twins' arity and return type.
+#   - One is REAL: sys_clock_gettime, over the two clocks the PE backend already routes.
+#   - Every other one declines with -38 (-ENOSYS) and touches no argument. Never 0: a caller must
+#     not read a uid of 0 as root, or a mask, a file mode or a sandbox that was never set as set.
+#   - The at-family declines whole, AT_FDCWD included, as sys_symlinkat, sys_readlinkat, sys_fstatat
+#     and sys_fchownat do: a descriptor here names no directory to resolve a path against. The calls
+#     by path (sys_open, sys_mkdir, sys_unlink, sys_rmdir, sys_rename) are real.
+# The other peers' helpers with no `sys_` prefix (is_err, err_code, sigset_*, epoll_event_*,
+# timerspec_new, timerfd_drain) and the constants these calls take (SIG_BLOCK, EPOLLIN ...) are not
+# here: those are names a Windows program may already have for something of its own.
+# CHANGELOG [6.8.1]
+
+# clock_gettime(clk, ts) — the time on clock `clk` into the struct timespec at `ts` ({ i64 tv_sec;
+# i64 tv_nsec }, 16 bytes). Returns 0, or -errno. `clk` is LINUX's id, as on every target: 0 and 5
+# (REALTIME, REALTIME_COARSE) are the wall clock, GetSystemTimeAsFileTime (0xF01B, 100 ns units
+# since 1601); 1, 4, 6 and 7 (MONOTONIC, its RAW and COARSE forms, BOOTTIME) are sys_qpc_ns. Any
+# other id is -EINVAL (-22), the CPU-time clocks 2 and 3 included, as on macOS; a null `ts` is
+# -EFAULT (-14). An id is 32 bits wide, as Linux's clockid_t. CHANGELOG [6.8.1]
+fn sys_clock_gettime(clk, ts): i64 {
+    clk = clk & 0xFFFFFFFF;
+    if (clk == 0 || clk == 5) {
+        if (ts == 0) { return 0 - 14; }
+        var ft[16];
+        syscall(0xF01B, &ft);                          # GetSystemTimeAsFileTime
+        var u = load64(&ft) - 116444736000000000;      # the 1601 epoch to 1970's
+        store64(ts, u / 10000000);
+        store64(ts + 8, (u % 10000000) * 100);
+        return 0;
+    }
+    if (clk == 1 || clk == 4 || clk == 6 || clk == 7) {
+        if (ts == 0) { return 0 - 14; }
+        var ns = sys_qpc_ns();
+        store64(ts, ns / 1000000000);
+        store64(ts + 8, ns % 1000000000);
+        return 0;
+    }
+    return 0 - 22;
+}
+
+# stat by path. Declines: there is no struct stat here (see the Stat contract above).
+fn sys_stat(path, buf): i64 { return 0 - 38; }
+# stat a link itself. Declines, same reason as sys_stat.
+fn sys_lstat(path, buf): i64 { return 0 - 38; }
+# stat by descriptor. Declines, same reason as sys_stat; sys_lseek(fd, 0, 2) sizes a file.
+fn sys_fstat(fd, buf): i64 { return 0 - 38; }
+# Make a hard link. Declines: the backend has no CreateHardLinkW route (lib/io.cyr's xlink fails too).
+fn sys_link(oldpath, newpath): i64 { return 0 - 38; }
+# Change a file's mode by descriptor. Declines: Windows has no POSIX mode bits.
+fn sys_fchmod(fd, mode): i64 { return 0 - 38; }
+# Flush every filesystem. Declines: Windows flushes one handle at a time (sys_fsync is real).
+fn sys_sync(): i64 { return 0 - 38; }
+# Read raw directory entries. Declines: a directory is listed by lib/fs.cyr's dir_list here.
+fn sys_getdents64(fd, buf, count): i64 { return 0 - 38; }
+
+# Open relative to a directory descriptor. Declines, as the whole at-family does (above).
+fn sys_openat(dirfd, path, flags, mode): i64 { return 0 - 38; }
+# Make a directory relative to a directory descriptor. Declines, same reason as sys_openat.
+fn sys_mkdirat(dirfd, path, mode): i64 { return 0 - 38; }
+# Unlink relative to a directory descriptor. Declines, same reason as sys_openat.
+fn sys_unlinkat(dirfd, path, flags): i64 { return 0 - 38; }
+# Hard-link between two directory descriptors. Declines, same reason as sys_openat.
+fn sys_linkat(olddirfd, oldpath, newdirfd, newpath, flags): i64 { return 0 - 38; }
+# Rename between two directory descriptors. Declines, same reason as sys_openat.
+fn sys_renameat(olddirfd, oldpath, newdirfd, newpath): i64 { return 0 - 38; }
+# Change a mode relative to a directory descriptor. Declines, same reason as sys_openat.
+fn sys_fchmodat(dirfd, path, mode, flags): i64 { return 0 - 38; }
+# Set file times relative to a directory descriptor. Declines, same reason as sys_openat.
+fn sys_utimensat(dirfd, path, times, flags): i64 { return 0 - 38; }
+# Execute a program by directory descriptor and path. Declines, as sys_execve does.
+fn sys_execveat(dirfd, pathname, argv_ptr, envp_ptr, flags): i64 { return 0 - 38; }
+
+# The real user id. Declines: a Windows account is a SID on an access token, not a number.
+fn sys_getuid(): i64 { return 0 - 38; }
+# The effective user id. Declines, same reason as sys_getuid.
+fn sys_geteuid(): i64 { return 0 - 38; }
+# The real group id. Declines, same reason as sys_getuid.
+fn sys_getgid(): i64 { return 0 - 38; }
+# The effective group id. Declines, same reason as sys_getuid.
+fn sys_getegid(): i64 { return 0 - 38; }
+# Set the user id. Declines, same reason as sys_getuid.
+fn sys_setuid(uid): i64 { return 0 - 38; }
+# Set the group id. Declines, same reason as sys_getuid.
+fn sys_setgid(gid): i64 { return 0 - 38; }
+# Set the supplementary groups. Declines, same reason as sys_getuid.
+fn sys_setgroups(size, list): i64 { return 0 - 38; }
+# Set the real, effective and saved user ids. Declines, same reason as sys_getuid.
+fn sys_setresuid(ruid, euid, suid): i64 { return 0 - 38; }
+# Set the real, effective and saved group ids. Declines, same reason as sys_getuid.
+fn sys_setresgid(rgid, egid, sgid): i64 { return 0 - 38; }
+
+# Start a new session. Declines: Windows has no POSIX sessions or process groups.
+fn sys_setsid(): i64 { return 0 - 38; }
+# A descriptor for a process. Declines: a process HANDLE is another object model.
+fn sys_pidfd_open(pid, flags): i64 { return 0 - 38; }
+# Per-process controls. Declines: Windows has no prctl.
+fn sys_prctl(option, arg2, arg3, arg4, arg5): i64 { return 0 - 38; }
+# Install a syscall filter. Declines: Windows has no seccomp.
+fn sys_seccomp(op, flags, args_ptr): i64 { return 0 - 38; }
+# Make a Landlock ruleset. Declines: Windows has no Landlock.
+fn sys_landlock_create_ruleset(attr_ptr, size, flags): i64 { return 0 - 38; }
+# Add a Landlock rule. Declines, same reason as sys_landlock_create_ruleset.
+fn sys_landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags): i64 { return 0 - 38; }
+# Apply a Landlock ruleset. Declines, same reason as sys_landlock_create_ruleset.
+fn sys_landlock_restrict_self(ruleset_fd, flags): i64 { return 0 - 38; }
+# Restart, halt or power off the machine. Declines: ExitWindowsEx needs a privilege on the token.
+fn sys_reboot(cmd): i64 { return 0 - 38; }
+
+# Change the calling thread's signal mask. Declines: Windows has no POSIX signals.
+fn sys_sigprocmask(how, set, oldset): i64 { return 0 - 38; }
+# Read signals from a descriptor. Declines, same reason as sys_sigprocmask.
+fn sys_signalfd(fd, mask, flags): i64 { return 0 - 38; }
+# Wait for a signal. Declines AT ONCE, same reason as sys_sigprocmask: a loop on it must test the
+# answer, or it spins.
+fn sys_pause(): i64 { return 0 - 38; }
+
+# Make an epoll instance. Declines: Windows has no epoll (lib/async_win.cyr's reactor is IOCP;
+# fd_wait_ready above waits for one socket).
+fn sys_epoll_create(): i64 { return 0 - 38; }
+# Add, change or remove a watch. Declines, same reason as sys_epoll_create.
+fn sys_epoll_ctl(epfd, op, fd, event): i64 { return 0 - 38; }
+# Wait for events. Declines at once, same reason as sys_epoll_create.
+fn sys_epoll_wait(epfd, events, maxevents, timeout): i64 { return 0 - 38; }
+
+# Make a timer descriptor. Declines: a waitable timer is a HANDLE that no read drains.
+fn sys_timerfd_create(clockid, flags): i64 { return 0 - 38; }
+# Arm a timer descriptor. Declines, same reason as sys_timerfd_create.
+fn sys_timerfd_settime(fd, flags, new_value, old_value): i64 { return 0 - 38; }
+
+# Make an inotify instance. Declines: ReadDirectoryChangesW is another object model.
+fn sys_inotify_init(): i64 { return 0 - 38; }
+# Watch a path for events. Declines, same reason as sys_inotify_init.
+fn sys_inotify_add_watch(fd, path, mask): i64 { return 0 - 38; }
+# Remove a watch. Declines, same reason as sys_inotify_init.
+fn sys_inotify_rm_watch(fd, wd): i64 { return 0 - 38; }
 
 # v6.4.66 — getpeername / getsockname now route to ws2_32 (was a fail-closed -ENOSYS
 # stub v6.4.64→.65). The PE syscall router maps 0xF036 → ws2_32!getpeername and

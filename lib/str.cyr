@@ -80,13 +80,14 @@ fn str_data(s: Str): i64 {
     return load64(s);
 }
 
-# Print a Str to stdout
+# Print a Str to stdout. Returns 0 when all of it was written, else a negative errno (lib/string.cyr's _out_all
+# names them; it was 0 whatever happened, CHANGELOG [6.8.3])
 fn str_print(s: Str): i64 {
-    syscall(1, 1, load64(s), load64(s + 8));
-    return 0;
+    return _out_all(1, load64(s), load64(s + 8));
 }
 
-# Print Str + newline (lib/string.cyr's _print_line: one write up to 255 bytes, CHANGELOG [6.7.22])
+# Print Str + newline, with str_print's answer (lib/string.cyr's _print_line: one write up to 255 bytes,
+# CHANGELOG [6.7.22])
 fn str_println(s: Str): i64 {
     return _print_line(load64(s), load64(s + 8));
 }
@@ -207,8 +208,8 @@ fn _sb_hex_digit(v): i64 {
 }
 
 # 6.7.10 — a C string (NUL-terminated) as a JSON value: `null` for a NULL pointer, else its bytes
-# as a quoted string through str_builder_add_json_str's escaper — sigil's hand-rolled
-# `agnosys_json_emit_cstr_or_null` shape byte for byte, without its Str header allocation.
+# as a quoted string through str_builder_add_json_str's escaper — the shape sigil's hand-rolled
+# `agnosys_json_emit_cstr_or_null` had (gone since 3.15.1), without its Str header allocation.
 # `#derive(Serialize)` writes a `: cstring` field through it. The Str is a 16-byte stack cell
 # passed by ADDRESS (`&t`): a `Str` local passed by name reaches an `s: Str` parameter as its
 # data word (issues/archived/2026-10-12-inline-str-local-passed-to-str-param-wrong-value.md). CHANGELOG [6.7.10]
@@ -380,7 +381,8 @@ fn str_sub_a(a, s: Str, start, len): Str {
     return str_new_a(a, load64(s) + start, len);
 }
 
-# Substring (allocates new Str header, shares data with parent).
+# Substring (allocates new Str header, shares data with parent). Nothing is checked: a `start` or a `len` outside
+# `s` names memory outside it, and the Str is made. str_substr(s, start, end) keeps both ends inside `s`.
 # v5.8.43 wrapper — delegates to str_sub_a with default_alloc().
 fn str_sub(s: Str, start, len): Str {
     return str_new(load64(s) + start, len);
@@ -446,7 +448,8 @@ fn str_from_int(n): Str {
     return str_from_int_a(default_alloc(), n);
 }
 
-# Parse integer from Str (returns 0 on invalid)
+# The decimal digits of a Str as an integer, a first `-` negating it. It never fails: every other byte is skipped
+# ("1a2" is 12, "" and "x" are 0) and a number past 64 bits wraps. str_to_int_ok says whether the text is a number.
 fn str_to_int(s: Str): i64 {
     var slen = str_len(s);
     var sd = str_data(s);
@@ -467,6 +470,35 @@ fn str_to_int(s: Str): i64 {
     }
     if (neg == 1) { result = 0 - result; }
     return result;
+}
+
+# str_to_int for a text that may be no number: 1 with the value in *out (8 bytes) when ALL of `s` is a decimal
+# integer that fits an i64, else 0 with *out unchanged. That is an optional `-` and at least one digit, with nothing
+# before, between or after them: no blank, no `+`. -9223372036854775808 is read. CHANGELOG [6.8.3]
+fn str_to_int_ok(s: Str, out): i64 {
+    var n = str_len(s);
+    var p = str_data(s);
+    var i = 0;
+    if (n > 0) { if (load8(p) == 45) { i = 1; } }
+    if (i >= n) { return 0; }
+    var neg = i;
+    var lo = 1 << 63;                           # i64::MIN
+    var m = 0;                                  # -|the number|: only the negative form holds every i64
+    while (i < n) {
+        var d = load8(p + i) - 48;
+        if (d < 0 || d > 9) { return 0; }
+        if (m < -922337203685477580) { return 0; }          # m * 10 would pass i64::MIN
+        m = m * 10;
+        if (m < lo + d) { return 0; }                       # and so would m - d
+        m = m - d;
+        i = i + 1;
+    }
+    if (neg == 0) {
+        if (m == lo) { return 0; }              # 2^63
+        m = 0 - m;
+    }
+    store64(out, m);
+    return 1;
 }
 
 # v5.8.43 — Allocator-as-first-arg variant of str_trim. Routes the
@@ -1006,7 +1038,9 @@ fn str_split_cstr(s, sep_cstr): i64 {
     return str_split(s, sep_byte);
 }
 
-# str_to_hex — parse hex string to integer
+# str_to_hex — the hex digits of a Str (either case) as an integer. It never fails: any other byte counts as the
+# digit 0 ("1g" is 0x10, "0x1f" is 0x1f) and only the last 16 digits are kept. str_to_hex_ok says whether the text
+# is a number.
 fn str_to_hex(s): i64 {
     var data = str_data(s);
     var len = str_len(s);
@@ -1021,6 +1055,28 @@ fn str_to_hex(s): i64 {
         hi = hi + 1;
     }
     return val;
+}
+
+# str_to_hex for a text that may be no number: 1 with the value in *out (8 bytes) when ALL of `s` is 1 to 16 hex
+# digits of either case, else 0 with *out unchanged. No `0x`, no sign, no blank. CHANGELOG [6.8.3]
+fn str_to_hex_ok(s: Str, out): i64 {
+    var n = str_len(s);
+    var p = str_data(s);
+    if (n < 1 || n > 16) { return 0; }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        var d = 0 - 1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        elif (c >= 97 && c <= 102) { d = c - 87; }
+        elif (c >= 65 && c <= 70) { d = c - 55; }
+        if (d < 0) { return 0; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    store64(out, v);
+    return 1;
 }
 
 # ================================================================

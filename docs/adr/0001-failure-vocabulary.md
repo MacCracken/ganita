@@ -1,6 +1,6 @@
 # ADR 0001 — One failure vocabulary across the matrix and linalg surface
 
-**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0, 1.4.1 and 1.5.0, see the end)
+**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0, 1.4.1, 1.5.0 and 1.5.3, see the end)
 **Date**: 2026-09-07
 **Version**: 1.2.3
 
@@ -131,7 +131,8 @@ record what its codes now cover.
 `eigen_sym`: `-2`; `lu`, `inv_into`, `cholesky`: `0`); a `LINALG_EPS` outside its valid range
 ([ADR 0004](0004-non-finite-input.md)); an infinite `rank` tolerance (`-2`); a `submatrix` window
 whose extent wraps i64 (null); and the null arguments that were still dereferenced.
-`ganita_mat_print` now returns `0`, or `-2` for a null `m` with nothing printed; `frobenius`,
+`ganita_mat_print` now returns `0`, or `-2` for a null `m` with nothing printed (and from 1.5.3 a
+failed write's errno: the last amendment); `frobenius`,
 `max_norm` and `dot` (n > 0) return NaN; `from` returns null; `set_row` and `set_col` return `-2`
 for a null `data`. The raw accessors `rows`, `cols`, `get` and `set` stay unchecked by design
 (SECURITY.md).
@@ -230,3 +231,20 @@ memory, and for `mul`. The vocabulary stands, and they follow it:
 - **The `_scratch_bytes` functions return `0` for a shape no call can have** (a dimension <= 0,
   an element count past `GANITA_MAT_MAX_ELEMS`, `least_squares`' m < n, a `want_uv` other than
   0 or 1), as `inv_scratch_bytes` does: a size, never a status, and `0` is never a valid one.
+
+## Amendment — 1.5.3 (2026-12-25)
+
+**`ganita_mat_print` answers the failed write's errno.** It is the one function here that asks the
+operating system for something, and through 1.5.2 it dropped the answer: a matrix printed to a full
+disk or a closed stdout returned `0`, success. It now returns the negative errno of the first
+`write(2)` that failed (`-28` on a full disk, `-9` on a closed stdout, `-11`, on macOS `-35`, when a
+non-blocking one takes no more; `-1` for any failure on agnos, whose kernel gives no reason), and
+writes nothing after it.
+
+- **`< 0` stays the failure test**, and `0` stays success: all of the text went out.
+- **`-2` stays the null matrix**, a contract violation as everywhere. `write(2)` has no such error of
+  its own (it is `ENOENT`, a name that is not found).
+- **Every other negative of this function is the system's code, not this vocabulary's**: its `-1` is
+  not an allocation failure, for it takes no memory, and its `-3` is not non-convergence.
+- The errno, not one code for "not written", because cyrius's own print helpers answer it since
+  6.8.3, so one test serves both, and because the caller can act on the difference.

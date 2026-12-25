@@ -163,7 +163,8 @@ fn tls_native_derive_secret(sec, secret_len, label, label_len,
 }
 
 # Internal: HKDF-Extract dispatched by hash algorithm. Used by the
-# keysched phase transitions. Returns 0 on success.
+# keysched phase transitions. Returns 0 on success; nonzero on a negative
+# length, with prk_out not written: every caller looks (6.8.3).
 fn _tn_hkdf_extract(salt, salt_len, ikm, ikm_len, hash_algo, prk_out): i64 {
     if (hash_algo == TLS_HASH_SHA256) {
         return hkdf_extract(salt, salt_len, ikm, ikm_len, prk_out);
@@ -224,7 +225,10 @@ fn tls_native_keysched_new_in(a, hash_algo): i64 {
     while (i < hash_len) { store8(zero_psk + i, 0); i = i + 1; }
     var early = _tn_ks_alloc(st, hash_len);
     if (early == 0) { return _tn_ks_new_refused(a, st, zero_psk); }
-    _tn_hkdf_extract(0, 0, zero_psk, hash_len, hash_algo, early);
+    if (_tn_hkdf_extract(0, 0, zero_psk, hash_len, hash_algo, early) != 0) {
+        if (a != 0) { free_via(a, early); }
+        return _tn_ks_new_refused(a, st, zero_psk);
+    }
     store64(st + 24, early);
     store64(st + 16, TLS_KSP_EARLY);
     return st;
@@ -249,34 +253,68 @@ fn tls_native_keysched_new(hash_algo): i64 {
 # before tls_native_keysched_derive_handshake. PSK is hash_len bytes,
 # supplied by the caller: the native stack makes no PSK handshake of its
 # own (resumption / 0-RTT are libssl-only — lib/tls_native.cyr's header).
+# A negative psk_len is TLS_ERR_INVALID_PARAM and the Early Secret stays as it was; it answered TLS_OK with the
+# Early Secret of no PSK. CHANGELOG [6.8.3]
 fn tls_native_keysched_set_psk(ks, psk, psk_len): i64 {
     if (ks == 0) { return TLS_ERR_INVALID_PARAM; }
+    if (psk_len < 0) { return TLS_ERR_INVALID_PARAM; }
     var hash_algo = load64(ks);
     var hash_len = load64(ks + 8);
     var phase = load64(ks + 16);
     if (phase != TLS_KSP_EARLY) { return TLS_ERR_PROTOCOL; }
     var early = load64(ks + 24);
     if (early == 0) { return TLS_ERR_INTERNAL; }
-    _tn_hkdf_extract(0, 0, psk, psk_len, hash_algo, early);
+    if (_tn_hkdf_extract(0, 0, psk, psk_len, hash_algo, early) != 0) { return TLS_ERR_INTERNAL; }
     return TLS_OK;
+}
+
+# Derive-Secret(sec, label, transcript) into a block of the schedule's allocator, whose address goes to `slot`:
+# TLS_OK, TLS_ERR_OOM, or the derivation's error with nothing stored.
+fn _tn_ks_tap(ks, sec, label, label_len, transcript, slot): i64 {
+    var hash_len = load64(ks + 8);
+    var out = _tn_ks_alloc(ks, hash_len);
+    if (out == 0) { return TLS_ERR_OOM; }
+    var rc = tls_native_derive_secret(sec, hash_len, label, label_len, transcript, out);
+    if (rc != TLS_OK) { return rc; }
+    store64(slot, out);
+    return TLS_OK;
+}
+
+# A phase that failed with `rc` zeroises the secrets it had made (`n` addresses at `made`, 0 = not made) and
+# returns `rc`: none of them reached the schedule, so nobody else can. CHANGELOG [6.8.3]
+fn _tn_ks_unmade(made, n, hash_len, rc): i64 {
+    var i = 0;
+    while (i < n) {
+        var p = load64(made + i * 8);
+        if (p != 0) { memset(p, 0, hash_len); }
+        i = i + 1;
+    }
+    return rc;
 }
 
 # Advance to the Handshake Secret. `dhe` is the (EC)DHE shared sec
 # (e.g. 32 bytes from X25519); `transcript` is the running transcript
-# state containing ClientHello + ServerHello. Derives:
+# state containing ClientHello + ServerHello, on the schedule's own hash. Derives:
 #   - handshake_secret
 #   - client_handshake_traffic_secret  ("c hs traffic")
 #   - server_handshake_traffic_secret  ("s hs traffic")
+# All three or none: after an error the schedule is as it was, in the Early phase with no handshake secret to
+# read, and the call may be made again. A negative dhe_len, or a transcript on the other hash, is
+# TLS_ERR_INVALID_PARAM. (A negative dhe_len derived all three from memory nothing had written, with TLS_OK; a
+# SHA-384 transcript wrote 48 bytes into a SHA-256 schedule's 32; a refused block left the secrets made before it
+# readable.) CHANGELOG [6.8.3]
 fn tls_native_keysched_derive_handshake(ks, dhe, dhe_len, transcript): i64 {
     # The "derived" bridge secret is a `secret var`, zeroised on every return (it was a
     # _tn_ks_alloc abandoned un-wiped). CHANGELOG [6.7.18]
     secret var derived_b[_TLS_MAX_DIGEST_LEN];
     if (ks == 0) { return TLS_ERR_INVALID_PARAM; }
     if (transcript == 0) { return TLS_ERR_INVALID_PARAM; }
+    if (dhe_len < 0) { return TLS_ERR_INVALID_PARAM; }
     var hash_algo = load64(ks);
     var hash_len = load64(ks + 8);
     var phase = load64(ks + 16);
     if (phase != TLS_KSP_EARLY) { return TLS_ERR_PROTOCOL; }
+    if (load64(transcript) != hash_algo) { return TLS_ERR_INVALID_PARAM; }
     var early = load64(ks + 24);
 
     # Derive-Secret(early, "derived", "") — the empty-transcript
@@ -288,31 +326,29 @@ fn tls_native_keysched_derive_handshake(ks, dhe, dhe_len, transcript): i64 {
     if (drc != TLS_OK) { return drc; }
 
     # Handshake Secret = HKDF-Extract(derived, DHE).
+    var made: i64[3];
+    memset(&made, 0, 24);
     var hs = _tn_ks_alloc(ks, hash_len);
     if (hs == 0) { return TLS_ERR_OOM; }
-    _tn_hkdf_extract(derived, hash_len, dhe, dhe_len, hash_algo, hs);
+    made[0] = hs;
+    var rc = TLS_OK;
+    if (_tn_hkdf_extract(derived, hash_len, dhe, dhe_len, hash_algo, hs) != 0) { rc = TLS_ERR_INTERNAL; }
+
+    # The traffic secrets: Derive-Secret(hs, label, CH through SH).
+    if (rc == TLS_OK) { rc = _tn_ks_tap(ks, hs, "c hs traffic", 12, transcript, &made + 8); }
+    if (rc == TLS_OK) { rc = _tn_ks_tap(ks, hs, "s hs traffic", 12, transcript, &made + 16); }
+    if (rc != TLS_OK) { return _tn_ks_unmade(&made, 3, hash_len, rc); }
+
     store64(ks + 32, hs);
-
-    # client_handshake_traffic_secret = Derive-Secret(hs, "c hs traffic", CH through SH)
-    var chs = _tn_ks_alloc(ks, hash_len);
-    if (chs == 0) { return TLS_ERR_OOM; }
-    var rc1 = tls_native_derive_secret(hs, hash_len, "c hs traffic", 12, transcript, chs);
-    if (rc1 != TLS_OK) { return rc1; }
-    store64(ks + 48, chs);
-
-    # server_handshake_traffic_secret = Derive-Secret(hs, "s hs traffic", CH through SH)
-    var shs = _tn_ks_alloc(ks, hash_len);
-    if (shs == 0) { return TLS_ERR_OOM; }
-    var rc2 = tls_native_derive_secret(hs, hash_len, "s hs traffic", 12, transcript, shs);
-    if (rc2 != TLS_OK) { return rc2; }
-    store64(ks + 56, shs);
-
+    store64(ks + 48, made[1]);
+    store64(ks + 56, made[2]);
     store64(ks + 16, TLS_KSP_HANDSHAKE);
     return TLS_OK;
 }
 
 # Advance to the Master Secret. `transcript` must contain everything
-# through server Finished (for app/exporter). resumption_master is
+# through server Finished (for app/exporter), on the schedule's own hash
+# (else TLS_ERR_INVALID_PARAM). resumption_master is
 # derived over the same `transcript`, as it stands at the call — RFC
 # 8446 § 7.1 takes it through client Finished, so it is not a resumption
 # secret a peer would agree on; the native stack resumes nothing
@@ -323,6 +359,7 @@ fn tls_native_keysched_derive_handshake(ks, dhe, dhe_len, transcript): i64 {
 #   - server_application_traffic_secret  ("s ap traffic")
 #   - exporter_master_secret             ("exp master")
 #   - resumption_master_secret           ("res master")
+# All five or none, as the Handshake phase. CHANGELOG [6.8.3]
 fn tls_native_keysched_derive_master(ks, transcript): i64 {
     # The "derived" bridge secret is a `secret var`, zeroised on every return (it was a
     # _tn_ks_alloc abandoned un-wiped). CHANGELOG [6.7.18]
@@ -333,6 +370,7 @@ fn tls_native_keysched_derive_master(ks, transcript): i64 {
     var hash_len = load64(ks + 8);
     var phase = load64(ks + 16);
     if (phase != TLS_KSP_HANDSHAKE) { return TLS_ERR_PROTOCOL; }
+    if (load64(transcript) != hash_algo) { return TLS_ERR_INVALID_PARAM; }
     var hs = load64(ks + 32);
 
     # Derive-Secret(hs, "derived", "") bridge.
@@ -347,32 +385,26 @@ fn tls_native_keysched_derive_master(ks, transcript): i64 {
     if (zero == 0) { return TLS_ERR_OOM; }
     var zi = 0;
     while (zi < hash_len) { store8(zero + zi, 0); zi = zi + 1; }
+    var made: i64[5];
+    memset(&made, 0, 40);
     var ms = _tn_ks_alloc(ks, hash_len);
     if (ms == 0) { return TLS_ERR_OOM; }
-    _tn_hkdf_extract(derived, hash_len, zero, hash_len, hash_algo, ms);
-    store64(ks + 40, ms);
+    made[0] = ms;
+    var rc = TLS_OK;
+    if (_tn_hkdf_extract(derived, hash_len, zero, hash_len, hash_algo, ms) != 0) { rc = TLS_ERR_INTERNAL; }
 
     # Four Derive-Secret() taps off the master sec.
-    var cas = _tn_ks_alloc(ks, hash_len);
-    if (cas == 0) { return TLS_ERR_OOM; }
-    tls_native_derive_secret(ms, hash_len, "c ap traffic", 12, transcript, cas);
-    store64(ks + 64, cas);
+    if (rc == TLS_OK) { rc = _tn_ks_tap(ks, ms, "c ap traffic", 12, transcript, &made + 8); }
+    if (rc == TLS_OK) { rc = _tn_ks_tap(ks, ms, "s ap traffic", 12, transcript, &made + 16); }
+    if (rc == TLS_OK) { rc = _tn_ks_tap(ks, ms, "exp master", 10, transcript, &made + 24); }
+    if (rc == TLS_OK) { rc = _tn_ks_tap(ks, ms, "res master", 10, transcript, &made + 32); }
+    if (rc != TLS_OK) { return _tn_ks_unmade(&made, 5, hash_len, rc); }
 
-    var sas = _tn_ks_alloc(ks, hash_len);
-    if (sas == 0) { return TLS_ERR_OOM; }
-    tls_native_derive_secret(ms, hash_len, "s ap traffic", 12, transcript, sas);
-    store64(ks + 72, sas);
-
-    var em = _tn_ks_alloc(ks, hash_len);
-    if (em == 0) { return TLS_ERR_OOM; }
-    tls_native_derive_secret(ms, hash_len, "exp master", 10, transcript, em);
-    store64(ks + 80, em);
-
-    var rm = _tn_ks_alloc(ks, hash_len);
-    if (rm == 0) { return TLS_ERR_OOM; }
-    tls_native_derive_secret(ms, hash_len, "res master", 10, transcript, rm);
-    store64(ks + 88, rm);
-
+    store64(ks + 40, ms);
+    store64(ks + 64, made[1]);
+    store64(ks + 72, made[2]);
+    store64(ks + 80, made[3]);
+    store64(ks + 88, made[4]);
     store64(ks + 16, TLS_KSP_MASTER);
     return TLS_OK;
 }
@@ -615,26 +647,29 @@ fn tls_native_aead_to_wire_12(aead_id, auth): i64 {
 # Both branches use sigil's AEAD primitives directly. The key,
 # iv (12 bytes), aad + len, and pt/ct + len are caller-supplied;
 # tag_out / tag input is exactly 16 bytes.
-# Return TLS_OK / TLS_ERR_CIPHER_NOT_SUPPORTED / TLS_ERR_DECRYPT.
+# Return TLS_OK / TLS_ERR_CIPHER_NOT_SUPPORTED / TLS_ERR_DECRYPT (decrypt) /
+# TLS_ERR_INVALID_PARAM, TLS_ERR_INTERNAL (encrypt).
 
-# Encrypt: writes ciphertext + 16-byte tag.
+# Encrypt: writes ciphertext + 16-byte tag. A negative length is TLS_ERR_INVALID_PARAM, and a length over the
+# cipher's own limit TLS_ERR_INTERNAL, both with nothing written. (Every refusal of the cipher was TLS_OK: the
+# caller sent, or kept, a ciphertext and a tag that nobody had made.) CHANGELOG [6.8.3]
 fn tls_native_aead_encrypt(cipher, key, iv12, aad, aad_len,
   pt, pt_len, ct_out, tag_out): i64 {
+    if (aad_len < 0 || pt_len < 0) { return TLS_ERR_INVALID_PARAM; }
+    var rc = 0;
     if (cipher == TLS_AES_256_GCM_SHA384) {
-        aes_gcm_encrypt(key, iv12, aad, aad_len, pt, pt_len, ct_out, tag_out);
-        return TLS_OK;
-    }
-    if (cipher == TLS_AES_128_GCM_SHA256) {
+        rc = aes_gcm_encrypt(key, iv12, aad, aad_len, pt, pt_len, ct_out, tag_out);
+    } elif (cipher == TLS_AES_128_GCM_SHA256) {
         # AES-128 = nr=10; aes_gcm_encrypt hardcodes nr=14 (AES-256) and would
         # run a 14-round schedule over a 16-byte key. See CHANGELOG [6.0.83].
-        aes_128_gcm_encrypt(key, iv12, aad, aad_len, pt, pt_len, ct_out, tag_out);
-        return TLS_OK;
+        rc = aes_128_gcm_encrypt(key, iv12, aad, aad_len, pt, pt_len, ct_out, tag_out);
+    } elif (cipher == TLS_CHACHA20_POLY1305_SHA256) {
+        rc = chacha20poly1305_encrypt(key, iv12, aad, aad_len, pt, pt_len, ct_out, tag_out);
+    } else {
+        return TLS_ERR_CIPHER_NOT_SUPPORTED;
     }
-    if (cipher == TLS_CHACHA20_POLY1305_SHA256) {
-        chacha20poly1305_encrypt(key, iv12, aad, aad_len, pt, pt_len, ct_out, tag_out);
-        return TLS_OK;
-    }
-    return TLS_ERR_CIPHER_NOT_SUPPORTED;
+    if (rc != 0) { return TLS_ERR_INTERNAL; }
+    return TLS_OK;
 }
 
 # Decrypt + verify: returns TLS_OK on tag-match, TLS_ERR_DECRYPT on

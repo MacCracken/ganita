@@ -23,14 +23,15 @@
 #     and the pair that stood here took the uncontended lock / unlock from 8 to 44 ns
 #     on a Ryzen 7 5800H and from 16 to 68 ns on a Ryzen AI 9 HX PRO 370.
 #   - aarch64 (Linux, macOS): atomic_cas is ldaxr / stlxr, and every acquire and
-#     release here adds an explicit atomic_fence (`dmb ish`) under
-#     #ifdef CYRIUS_ARCH_AARCH64.
+#     release here adds an explicit atomic_fence (`dmb ish`).
+#   - The fences stand under `#ifndef CYRIUS_ARCH_X86`, not under aarch64's name: x86_64's
+#     TSO is what makes them needless, so every other architecture has them. CHANGELOG [6.8.1]
 #   sync_mutex_three_state.sh axis 8 holds both halves. CHANGELOG [6.8.0]
 #   A mutex is one 8-byte cell (MUTEX_SIZE). mutex_new() returns a non-zero
 #   pointer (heap cell); callers may null-check it. A zeroed cell is a free lock.
 #
-# BACKENDS (one active per build — selected like alloc.cyr, no #else in cyrius):
-#   Linux x86_64 / aarch64 : SYS_FUTEX 3-state lock (below, v6.5.9), BLOCKS on
+# BACKENDS (one active per build — selected like alloc.cyr):
+#   Linux (every arch)     : SYS_FUTEX 3-state lock (below, v6.5.9), BLOCKS on
 #                            contention; the uncontended path makes no syscall.
 #   macOS                  : the same 3-state lock parked on Darwin `__ulock` —
 #                            lib/sync_macos.cyr (v6.5.44; it was an atomic_cas
@@ -38,10 +39,11 @@
 #   Windows                : the same 3-state lock parked on WaitOnAddress —
 #                            lib/sync_windows.cyr (6.7.21; an SRWLOCK before, which
 #                            cannot wait with a deadline).
-#   agnos                  : single-core, threads run serially (below): the cell
-#                            records the hold and nothing ever waits.
-#   cx (cxvm bytecode)     : the same as agnos (cxvm is one thread and
-#                            thread_create fails there; below, 6.6.11).
+#   agnos                  : the same 3-state lock parked on futex#119 on a kernel that has
+#                            threads (agnos 1.58.0; below, 6.8.1). On an older one threads run
+#                            serially: the cell records the hold and nothing ever waits.
+#   cx (cxvm bytecode)     : one thread, and thread_create fails there: the cell records the
+#                            hold and nothing ever waits (below, 6.6.11).
 # The "no syscall when uncontended" property is asserted on every crossos host by
 # tests/tcyr/crossos/sync_mutex_contended.tcyr, relative to a syscall timed in the
 # same run (CHANGELOG [6.6.6]).
@@ -127,9 +129,9 @@ include "lib/sync_macos.cyr"
 # the cell. Two independent loads is the shape that made `thread_join` deadlock at v6.5.8;
 # a constant cannot go stale between the test and the syscall.
 #
-# SYS_FUTEX + FUTEX_* are the per-arch constants from
-# lib/syscalls_{x86_64,aarch64}_linux.cyr (x86 202 / aarch64 98); compile-time literals,
-# so this lowers correctly on both arches.
+# SYS_FUTEX + FUTEX_* are the constants of each architecture's syscall peer, the
+# lib/syscalls_<arch>_linux.cyr that lib/syscalls.cyr includes: compile-time literals, so the
+# lock below is one text for every architecture that has a peer.
 fn mutex_new(): i64 {
     alloc_init();
     var m = alloc(MUTEX_SIZE);
@@ -142,7 +144,7 @@ fn mutex_new(): i64 {
 fn mutex_lock(m): i64 {
     # Fast path — free → held-without-waiters.
     if (atomic_cas(m, 0, 1) == 1) {
-        #ifdef CYRIUS_ARCH_AARCH64
+        #ifndef CYRIUS_ARCH_X86
         atomic_fence();   # acquire barrier
         #endif
         return 0;
@@ -154,7 +156,7 @@ fn mutex_lock(m): i64 {
 # Non-blocking acquire: 1 when it took the lock, 0 when it is held. One CAS, never a syscall.
 fn mutex_trylock(m): i64 {
     if (atomic_cas(m, 0, 1) == 1) {
-        #ifdef CYRIUS_ARCH_AARCH64
+        #ifndef CYRIUS_ARCH_X86
         atomic_fence();   # acquire barrier
         #endif
         return 1;
@@ -166,7 +168,7 @@ fn mutex_trylock(m): i64 {
 # first. Uncontended it is mutex_trylock's one CAS.
 fn mutex_timedlock(m, deadline_ns): i64 {
     if (atomic_cas(m, 0, 1) == 1) {
-        #ifdef CYRIUS_ARCH_AARCH64
+        #ifndef CYRIUS_ARCH_X86
         atomic_fence();   # acquire barrier
         #endif
         return 1;
@@ -180,15 +182,21 @@ fn mutex_timedlock(m, deadline_ns): i64 {
 # and we simply retry — the value-recheck inside the kernel is what makes this lost-wakeup-free.
 # FUTEX_WAIT's timeout is RELATIVE, so it is recomputed from the deadline on every pass; on Linux
 # clock_now_ns is CLOCK_MONOTONIC, the clock FUTEX_WAIT measures. The deadline is compared, never
-# subtracted first, so a deadline far in the past (INT64_MIN) cannot wrap into a long wait.
+# subtracted first, so a deadline far in the past (INT64_MIN) cannot wrap into a long wait. A clock
+# that cannot be read answers 0 (6.8.3) and no deadline passes on it: there the end of the kernel's own
+# timed wait is the deadline, and a wait that ended before it (a signal, a wake that lost the race) goes on
+# for half its time, so that signals which keep coming cannot hold it for ever.
 fn _mutex_wait(m, timed, deadline): i64 {
     var ts[16];
     var tp = 0;                 # 0 = no timeout
     var parked = 0;
+    var ran_out = 0;            # 1: the last FUTEX_WAIT ran its whole time
+    var now = 0;                # this pass's clock (timed 1); 0 where it cannot be read
     while (atomic_cas(m, 0, 2) == 0) {
         var expired = 0;
         if (timed == 1) {
-            var now = clock_now_ns();
+            now = clock_now_ns();
+            if (now == 0 && ran_out == 1) { expired = 1; }
             if (deadline <= now) {
                 if (parked == 0) { return 0; }    # took no wake: a plain trylock's answer
                 expired = 1;
@@ -200,7 +208,9 @@ fn _mutex_wait(m, timed, deadline): i64 {
             }
         }
         if (expired == 0) {
-            syscall(SYS_FUTEX, m, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 2, tp, 0, 0);
+            var fr = syscall(SYS_FUTEX, m, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 2, tp, 0, 0);
+            if (fr == 0 - 110) { ran_out = 1; }   # -ETIMEDOUT
+            elif (timed == 1 && now == 0 && fr != 0 - 11) { deadline = deadline / 2; }   # -EAGAIN did not wait
             parked = 1;
         }
         # If the cell is held-without-waiters, upgrade it to 2 before parking again —
@@ -209,7 +219,7 @@ fn _mutex_wait(m, timed, deadline): i64 {
         atomic_cas(m, 1, 2);
         if (expired == 1 && atomic_load(m) == 2) { return 0; }
     }
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     atomic_fence();   # acquire barrier
     #endif
     return 1;
@@ -217,7 +227,7 @@ fn _mutex_wait(m, timed, deadline): i64 {
 
 # Release. Syscalls ONLY when the cell says a waiter may be parked.
 fn mutex_unlock(m): i64 {
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     atomic_fence();   # release barrier
     #endif
     # A successful 1→0 proves the pre-value was 1: held, and nobody announced themselves.
@@ -232,20 +242,17 @@ fn mutex_unlock(m): i64 {
 #endif
 
 #ifdef CYRIUS_TARGET_AGNOS
-# AGNOS ring-3: single-core "cooperative-iron" — its frozen syscall surface has
-# no futex/__ulock, and threads run SERIALLY (lib/thread_agnos.cyr). With no
-# second thread there is never a contender, so nothing ever waits — the same
-# contract thread_agnos.cyr's threads use. The 8-byte cell is still allocated so
-# callers that null-check the returned pointer behave (e.g. patra's _patra_mtx /
-# _pc_mtx / _pt_alloc_mtx). A real blocking lock awaits agnos gaining preemptive
-# multithreading. Without this branch mutex_* are undefined on agnos (cycc lowers
-# an undefined call to a ud2/SIGILL), so patra_init()'s unconditional mutex_new()
-# would trap at runtime.
-# The cell RECORDS the hold (lock 1, unlock 0), so mutex_trylock / mutex_timedlock answer as on
-# every other target: 0 for a held lock, at once rather than at the deadline. A held cell is held
-# by the caller's own thread (the caller, or a frame above it) or by the thread whose INLINE
-# thread_create is running the caller (lib/thread_agnos.cyr), and neither can release it before
-# the caller returns. CHANGELOG [6.7.21]
+# AGNOS ring-3: TWO KERNELS, asked for with _agnos_threads() (lib/syscalls_x86_64_agnos.cyr) and only by
+# a caller that found the lock held.
+#   From agnos 1.58.0 threads are real, and this is the Linux arm's three-state lock over futex#119
+#   (the cell: 0 free, 1 held, 2 held and a waiter may be parked). The 2 discipline, the constant 2 the
+#   wait passes and the give-up rule of a timed waiter are the Linux arm's; read them there. The two
+#   calls differ: sys_futex takes its timeout in whole ms, < 0 for none, and has no private flag.
+#   Before it threads run SERIALLY (lib/thread_agnos.cyr), so a held cell is held by the caller's own
+#   thread (the caller, or a frame above it) or by the thread whose INLINE thread_create runs the
+#   caller, and neither can release it before the caller returns. So nothing waits: mutex_lock takes
+#   the held cell, and mutex_trylock / mutex_timedlock answer 0 at once.
+# Either way the uncontended lock and unlock are one CAS and make no system call. CHANGELOG [6.7.21] [6.8.1]
 fn mutex_new(): i64 {
     alloc_init();
     var m = alloc(MUTEX_SIZE);
@@ -254,32 +261,70 @@ fn mutex_new(): i64 {
     return m;
 }
 
-# Acquire — never waits on the single-threaded agnos path (no contender exists).
-fn mutex_lock(m): i64 { store64(m, 1); return 0; }
+# Blocking acquire. Uncontended: one CAS, no syscall.
+fn mutex_lock(m): i64 {
+    if (atomic_cas(m, 0, 1) == 0) { _mutex_wait(m, 0, 0); }
+    return 0;
+}
 
-# Non-blocking acquire: 1 when the cell was free (now held), 0 when it is held.
-fn mutex_trylock(m): i64 {
-    if (load64(m) != 0) { return 0; }
-    store64(m, 1);
+# Non-blocking acquire: 1 when it took the lock, 0 when it is held. One CAS, never a syscall.
+fn mutex_trylock(m): i64 { return atomic_cas(m, 0, 1); }
+
+# Acquire by `deadline_ns` (absolute, clock_now_ns): 1 when taken, 0 when the deadline passed first.
+fn mutex_timedlock(m, deadline_ns): i64 {
+    if (atomic_cas(m, 0, 1) == 1) { return 1; }
+    return _mutex_wait(m, 1, deadline_ns);
+}
+
+# The contended acquire: 1 once the lock is taken, 0 when `deadline` passed first (timed 1). The
+# deadline is compared, never subtracted first, and the ms round UP: a wait of 0 ms only checks.
+fn _mutex_wait(m, timed, deadline): i64 {
+    if (_agnos_threads() == 0) {                  # serial threads: the holder cannot run until we return
+        if (timed == 1) { return 0; }
+        atomic_store(m, 1);
+        return 1;
+    }
+    var ms = 0 - 1;             # no limit
+    var parked = 0;
+    while (atomic_cas(m, 0, 2) == 0) {
+        var expired = 0;
+        if (timed == 1) {
+            var now = clock_now_ns();
+            if (deadline <= now) {
+                if (parked == 0) { return 0; }    # took no wake: a plain trylock's answer
+                expired = 1;
+            } else {
+                ms = (deadline - now) / 1000000 + 1;
+            }
+        }
+        if (expired == 0) {
+            sys_futex(m, FUTEX_WAIT, 2, ms);
+            parked = 1;
+        }
+        atomic_cas(m, 1, 2);
+        if (expired == 1 && atomic_load(m) == 2) { return 0; }
+    }
     return 1;
 }
 
-# Acquire by a deadline: a held cell's holder — the caller's own thread, or the thread whose inline
-# thread_create runs the caller — cannot release it before the caller returns, so nothing frees it
-# by the deadline: trylock's answer.
-fn mutex_timedlock(m, deadline_ns): i64 { return mutex_trylock(m); }
-
-# Release — pairs with mutex_lock; clears the cell.
-fn mutex_unlock(m): i64 { store64(m, 0); return 0; }
+# Release. A syscall only when the cell says a waiter may be parked: a CAS that takes 1 to 0 proves none.
+fn mutex_unlock(m): i64 {
+    if (atomic_cas(m, 1, 0) == 0) {
+        atomic_store(m, 0);
+        sys_futex(m, FUTEX_WAKE, 1, 0);
+    }
+    return 0;
+}
 #endif
 
 #ifdef CYRIUS_TARGET_CX
 # cx bytecode: cxvm runs ONE guest thread and lib/thread.cyr's thread_create fails there, so a
-# contender never exists — the agnos contract, and the same reasoning as thread_local.cyr's cx
+# contender never exists — the same reasoning as thread_local.cyr's cx
 # arms. Before 6.6.11 no arm matched cx (it predefines CYRIUS_TARGET_CX only, not LINUX), so
 # mutex_* were undefined and lib/thread.cyr — and every module that locks — refused to compile
 # for cx. The cell is still allocated so a caller's null check behaves. CHANGELOG [6.6.11]
-# The cell records the hold, as on agnos above. CHANGELOG [6.7.21]
+# The cell records the hold (lock 1, unlock 0), so trylock and timedlock answer 0 for a held one, at once.
+# CHANGELOG [6.7.21]
 fn mutex_new(): i64 {
     alloc_init();
     var m = alloc(MUTEX_SIZE);

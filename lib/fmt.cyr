@@ -18,28 +18,31 @@
 include "lib/string.cyr"
 include "lib/vec.cyr"
 
+# ⛔ 6.8.3 — THE ANSWER OF EVERY fn HERE THAT PRINTS: 0 when all of its text was written, else a negative errno
+# (lib/string.cyr's _out_all names them); fmt_printf the length, or the errno. Each made one write (a wide field a
+# few) and answered 0 whatever came back, so a full disk or a closed pipe lost output, a write that took a part of
+# the text lost the rest, and the program was told it was all written. CHANGELOG [6.8.3]
+
 # Print decimal number to stdout
 fn fmt_int(n: i64): i64 {
     var buf[24];
-    var bi = 23;
-    var neg: i64 = 0;
-    # `n = 0 - n` is a NO-OP at i64::MIN (two's-complement abs overflows back to
-    # itself), so the old code left n negative, skipped both the `n == 0` guard and a
-    # `n > 0` loop, and emitted the sign byte and NOTHING ELSE. Keep the sign FLAG but
-    # never negate n; extract digits from the negative value and negate each digit.
-    # `!= 0` is the load-bearing half — exactly the fix fmt_hex below already carries
-    # for the same reason (CHANGELOG [6.4.69]); the decimal siblings were never brought
-    # along. `/` and `%` truncate toward zero on x86, aarch64 AND cx (verified).
-    if (n < 0) { neg = 1; }
-    if (n == 0) { store8(&buf + bi, 48); bi = bi - 1; }
-    while (n != 0) {
-        var d = n % 10;
-        if (d < 0) { d = 0 - d; }
-        store8(&buf + bi, 48 + d); bi = bi - 1; n = n / 10;
+    var p = &buf + 24;
+    # m is -|n|, never |n|: `0 - n` is a NO-OP at i64::MIN (two's-complement abs overflows back to itself), and
+    # code that negated n there printed the sign byte and NOTHING ELSE. Every i64 has a negative form. `/` and `%`
+    # truncate toward zero on x86, aarch64 AND cx (verified), so `m % 10` is 0 .. -9. CHANGELOG [6.4.69]
+    var m = n;
+    if (m > 0) { m = 0 - m; }
+    if (m == 0) { p = p - 1; store8(p, 48); }
+    while (m != 0) {
+        p = p - 1;
+        store8(p, 48 - m % 10);
+        m = m / 10;
     }
-    if (neg == 1) { store8(&buf + bi, 45); bi = bi - 1; }
-    syscall(1, 1, &buf + bi + 1, 23 - bi);
-    return 0;
+    if (n < 0) { p = p - 1; store8(p, 45); }
+    var len = &buf + 24 - p;
+    var w = syscall(_OUT_WRITE, 1, p, len);
+    if (w == len) { return 0; }
+    return _out_rest(1, p, len, w);
 }
 
 # Print decimal number to a specific fd.
@@ -47,25 +50,20 @@ fn fmt_int(n: i64): i64 {
 # Otherwise identical to fmt_int which always writes to fd 1.
 fn fmt_int_fd(fd, n: i64): i64 {
     var buf[24];
-    var bi = 23;
-    var neg: i64 = 0;
-    # `n = 0 - n` is a NO-OP at i64::MIN (two's-complement abs overflows back to
-    # itself), so the old code left n negative, skipped both the `n == 0` guard and a
-    # `n > 0` loop, and emitted the sign byte and NOTHING ELSE. Keep the sign FLAG but
-    # never negate n; extract digits from the negative value and negate each digit.
-    # `!= 0` is the load-bearing half — exactly the fix fmt_hex below already carries
-    # for the same reason (CHANGELOG [6.4.69]); the decimal siblings were never brought
-    # along. `/` and `%` truncate toward zero on x86, aarch64 AND cx (verified).
-    if (n < 0) { neg = 1; }
-    if (n == 0) { store8(&buf + bi, 48); bi = bi - 1; }
-    while (n != 0) {
-        var d = n % 10;
-        if (d < 0) { d = 0 - d; }
-        store8(&buf + bi, 48 + d); bi = bi - 1; n = n / 10;
+    var p = &buf + 24;
+    var m = n;                              # -|n|: see fmt_int
+    if (m > 0) { m = 0 - m; }
+    if (m == 0) { p = p - 1; store8(p, 48); }
+    while (m != 0) {
+        p = p - 1;
+        store8(p, 48 - m % 10);
+        m = m / 10;
     }
-    if (neg == 1) { store8(&buf + bi, 45); bi = bi - 1; }
-    syscall(1, fd, &buf + bi + 1, 23 - bi);
-    return 0;
+    if (n < 0) { p = p - 1; store8(p, 45); }
+    var len = &buf + 24 - p;
+    var w = syscall(_OUT_WRITE, fd, p, len);
+    if (w == len) { return 0; }
+    return _out_rest(fd, p, len, w);
 }
 
 # Print decimal number to stderr. Shorthand for fmt_int_fd(2, n).
@@ -73,26 +71,7 @@ fn fmt_int_fd(fd, n: i64): i64 {
 # messages — mixing fmt_int (stdout) with stderr writes produces interleaved
 # output in logs.
 fn efmt_int(n: i64): i64 {
-    var buf[24];
-    var bi = 23;
-    var neg: i64 = 0;
-    # `n = 0 - n` is a NO-OP at i64::MIN (two's-complement abs overflows back to
-    # itself), so the old code left n negative, skipped both the `n == 0` guard and a
-    # `n > 0` loop, and emitted the sign byte and NOTHING ELSE. Keep the sign FLAG but
-    # never negate n; extract digits from the negative value and negate each digit.
-    # `!= 0` is the load-bearing half — exactly the fix fmt_hex below already carries
-    # for the same reason (CHANGELOG [6.4.69]); the decimal siblings were never brought
-    # along. `/` and `%` truncate toward zero on x86, aarch64 AND cx (verified).
-    if (n < 0) { neg = 1; }
-    if (n == 0) { store8(&buf + bi, 48); bi = bi - 1; }
-    while (n != 0) {
-        var d = n % 10;
-        if (d < 0) { d = 0 - d; }
-        store8(&buf + bi, 48 + d); bi = bi - 1; n = n / 10;
-    }
-    if (neg == 1) { store8(&buf + bi, 45); bi = bi - 1; }
-    syscall(1, 2, &buf + bi + 1, 23 - bi);
-    return 0;
+    return fmt_int_fd(2, n);
 }
 
 # Print hex number to stdout (no 0x prefix)
@@ -110,8 +89,7 @@ fn fmt_hex(n: i64): i64 {
         bi = bi - 1;
         n = n >> 4;
     }
-    syscall(1, 1, &buf + bi + 1, 15 - bi);
-    return 0;
+    return _out_all(1, &buf + bi + 1, 15 - bi);
 }
 
 # Print hex with 0x prefix — one write: fmt_hex_buf's <= 17 bytes after the "0x". CHANGELOG [6.7.22]
@@ -120,15 +98,13 @@ fn fmt_hex0x(n: i64): i64 {
     store8(&buf, 48);
     store8(&buf + 1, 120);
     var len = fmt_hex_buf(n, &buf + 2);
-    syscall(1, 1, &buf, len + 2);
-    return 0;
+    return _out_all(1, &buf, len + 2);
 }
 
 # Print a boolean as "true" or "false"
 fn fmt_bool(b): i64 {
-    if (b == 0) { syscall(1, 1, "false", 5); }
-    else { syscall(1, 1, "true", 4); }
-    return 0;
+    if (b == 0) { return _out_all(1, "false", 5); }
+    return _out_all(1, "true", 4);
 }
 
 # Print N spaces, 64 to a write (it was a write per space). CHANGELOG [6.7.22]
@@ -137,7 +113,8 @@ fn fmt_pad(n): i64 {
     while (n > 0) {
         var k = n;
         if (k > 64) { k = 64; }
-        syscall(1, 1, sp, k);
+        var e = _out_all(1, sp, k);
+        if (e != 0) { return e; }
         n = n - k;
     }
     return 0;
@@ -150,8 +127,7 @@ fn fmt_byte(b): i64 {
     var buf[2];
     if (hi < 10) { store8(&buf, 48 + hi); } else { store8(&buf, 87 + hi); }
     if (lo < 10) { store8(&buf + 1, 48 + lo); } else { store8(&buf + 1, 87 + lo); }
-    syscall(1, 1, &buf, 2);
-    return 0;
+    return _out_all(1, &buf, 2);
 }
 
 # The decimal digits of m <= 0, 1 to 19 (0 has one). It takes the value negated because every i64,
@@ -235,10 +211,59 @@ fn fmt_hex_buf(n, buf): i64 {
     return len;
 }
 
+# The text of `format` and `args` (fmt_sprintf's %d %x %s %%) through the `cap` bytes at `buf`. fd < 0: the first
+# `cap` bytes of it stay in buf and the rest is dropped. Else a full buffer goes to `fd` whenever more follows, and
+# what is left at the end: a text of any length, in `cap` bytes and no heap. Returns the length, or the negative
+# errno of a write (the text ends there). CHANGELOG [6.8.3]
+fn _fmt_pieces(fd, buf, cap, format, args): i64 {
+    var tmp[24];                            # a number: fmt_int_buf writes up to 21 bytes, fmt_hex_buf 17
+    var bi = 0;                             # bytes in buf
+    var sent = 0;                           # bytes that went to fd before them
+    var ai = 0;
+    var fi = 0;
+    var flen = strlen(format);
+    while (fi < flen) {
+        var c = load8(format + fi);
+        fi = fi + 1;
+        if (c != 37 && bi < cap) { store8(buf + bi, c); bi = bi + 1; continue; }
+        # What does not go straight into buf is the `n` bytes at `p`: what a specifier stands for, or a byte of the
+        # text that found the buffer full.
+        var p = format + fi - 1;
+        var n = 1;
+        if (c == 37) {
+            if (fi >= flen) { break; }
+            var spec = load8(format + fi);
+            fi = fi + 1;
+            if (spec == 100) { n = fmt_int_buf(vec_get(args, ai), &tmp); p = &tmp; ai = ai + 1; }
+            elif (spec == 120) { n = fmt_hex_buf(vec_get(args, ai), &tmp); p = &tmp; ai = ai + 1; }
+            elif (spec == 115) { p = vec_get(args, ai); n = strlen(p); ai = ai + 1; }
+            elif (spec != 37) { n = 0; }    # `%%` is the one `%` at p, any other specifier nothing
+        }
+        while (n > 0) {
+            var k = cap - bi;
+            if (k > n) { k = n; }
+            if (k > 0) { memcpy(buf + bi, p, k); bi = bi + k; p = p + k; n = n - k; }
+            if (n > 0) {
+                if (fd < 0) { break; }
+                var e = _out_all(fd, buf, bi);
+                if (e != 0) { return e; }
+                sent = sent + bi;
+                bi = 0;
+            }
+        }
+    }
+    if (fd >= 0) {
+        var last = _out_all(fd, buf, bi);
+        if (last != 0) { return last; }
+    }
+    return sent + bi;
+}
+
 # sprintf-like formatting into a buffer with bounds checking.
 # Format: %d = decimal, %x = hex, %s = string, %% = literal %
 # Args are passed as a vec of i64 values.
-# bufsz: maximum bytes to write (including NUL terminator).
+# bufsz: maximum bytes to write (including NUL terminator): a longer text is cut at bufsz - 1. At 0 or less nothing
+#   is written and the answer is 0: the NUL went to buf[0], one byte past an empty buffer. CHANGELOG [6.8.3]
 # Returns: bytes written to buf (not counting NUL).
 #
 # Usage:
@@ -247,65 +272,17 @@ fn fmt_hex_buf(n, buf): i64 {
 #   vec_push(args, "hello");
 #   var len = fmt_sprintf(buf, 64, "num=%d str=%s", args);
 fn fmt_sprintf(buf, bufsz, format, args): i64 {
-    var fi = 0;
-    var bi = 0;
-    var ai = 0;
-    var maxw = bufsz - 1;  # reserve 1 for NUL
-    if (maxw < 0) { maxw = 0; }
-    var flen = strlen(format);
-    while (fi < flen) {
-        var c = load8(format + fi);
-        if (c == 37) {
-            # % format specifier
-            fi = fi + 1;
-            if (fi >= flen) { break; }
-            var spec = load8(format + fi);
-            if (spec == 100) {
-                # %d — decimal integer
-                var dval = vec_get(args, ai);
-                ai = ai + 1;
-                var dtmp[24];
-                var dlen = fmt_int_buf(dval, &dtmp);
-                if (bi + dlen > maxw) { dlen = maxw - bi; }
-                if (dlen > 0) { memcpy(buf + bi, &dtmp, dlen); bi = bi + dlen; }
-            }
-            if (spec == 120) {
-                # %x — hex integer
-                var xval = vec_get(args, ai);
-                ai = ai + 1;
-                var xtmp[24];             # fmt_hex_buf writes up to 17 (16 digits + NUL)
-                var xlen = fmt_hex_buf(xval, &xtmp);
-                if (bi + xlen > maxw) { xlen = maxw - bi; }
-                if (xlen > 0) { memcpy(buf + bi, &xtmp, xlen); bi = bi + xlen; }
-            }
-            if (spec == 115) {
-                # %s — string
-                var sptr = vec_get(args, ai);
-                ai = ai + 1;
-                var slen = strlen(sptr);
-                if (bi + slen > maxw) { slen = maxw - bi; }
-                if (slen > 0) { memcpy(buf + bi, sptr, slen); bi = bi + slen; }
-            }
-            if (spec == 37) {
-                # %% — literal %
-                if (bi < maxw) { store8(buf + bi, 37); bi = bi + 1; }
-            }
-            fi = fi + 1;
-        } else {
-            if (bi < maxw) { store8(buf + bi, c); bi = bi + 1; }
-            fi = fi + 1;
-        }
-    }
-    store8(buf + bi, 0);
-    return bi;
+    if (bufsz <= 0) { return 0; }
+    var len = _fmt_pieces(0 - 1, buf, bufsz - 1, format, args);
+    store8(buf + len, 0);
+    return len;
 }
 
-# Convenience: format and print to stdout
+# Convenience: format and print to stdout, a text of any length (it was cut at 511 bytes). Returns the length, or a
+# negative errno. A text of up to 512 bytes is one write. CHANGELOG [6.8.3]
 fn fmt_printf(format, args): i64 {
     var buf[512];
-    var len = fmt_sprintf(&buf, 512, format, args);
-    syscall(1, 1, &buf, len);
-    return len;
+    return _fmt_pieces(1, &buf, 512, format, args);
 }
 
 # Digit k (0 = most significant) of the base-1e9 limb number at `lb` (nl limbs, little-end
@@ -556,8 +533,7 @@ fn fmt_float(val, decimals): i64 {
     var rest = decimals - d;
     if (((val >> 52) & 0x7FF) == 0x7FF) { rest = 0; }     # inf / nan: no fraction field
     if (rest <= 0) {
-        syscall(1, 1, &buf, len);
-        return 0;
+        return _out_all(1, &buf, len);
     }
     var ep = 0;
     while (ep < len) {
@@ -567,17 +543,16 @@ fn fmt_float(val, decimals): i64 {
     if (rest <= 256 - len) {
         memmove(&buf + ep + rest, &buf + ep, len - ep);
         memset(&buf + ep, 48, rest);
-        syscall(1, 1, &buf, len + rest);
-        return 0;
+        return _out_all(1, &buf, len + rest);
     }
-    syscall(1, 1, &buf, ep);
+    var e = _out_all(1, &buf, ep);
     var zeros = "0000000000000000000000000000000000000000000000000000000000000000";
-    while (rest > 0) {
+    while (rest > 0 && e == 0) {
         var n = rest;
         if (n > 64) { n = 64; }
-        syscall(1, 1, zeros, n);
+        e = _out_all(1, zeros, n);
         rest = rest - n;
     }
-    if (ep < len) { syscall(1, 1, &buf + ep, len - ep); }
-    return 0;
+    if (e != 0) { return e; }
+    return _out_all(1, &buf + ep, len - ep);
 }

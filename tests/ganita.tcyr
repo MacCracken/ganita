@@ -12,6 +12,7 @@ include "lib/vec.cyr"
 include "lib/str.cyr"
 include "lib/assert.cyr"
 include "lib/math.cyr"
+include "lib/mmap.cyr"
 
 include "src/matrix.cyr"
 include "src/linalg.cyr"
@@ -4347,6 +4348,170 @@ assert_eq(ganita_mat_set_row(A1_SRM, 0, 0), 0 - 2, "set_row(m, 0, null) -> -2");
 assert_eq(ganita_mat_set_col(A1_SRM, 1, 0), 0 - 2, "set_col(m, 1, null) -> -2");
 assert_eq(ganita_mat_eq(A1_SRM, ganita_mat_identity(2), 0), 1, "  ... with m untouched");
 assert_eq(ganita_mat_print(0), 0 - 2, "print(null) -> -2, nothing printed");
+
+test_group("matrix: print answers the first failed write's errno (1.5.3)");
+# Through 1.5.2 it dropped what write(2) answered: text that was lost, or cut short, was 0.
+assert_eq(ganita_mat_print(ganita_mat_identity(1)), 0, "print to a stdout that takes it -> 0");
+assert_eq(_ganita_mat_write("", 0), 0, "_ganita_mat_write of no bytes -> 0");
+#ifndef CYRIUS_TARGET_WIN
+#ifndef CYRIUS_TARGET_AGNOS
+# ganita_mat_print(m) with stdout closed (how 0), or `path` opened for reading (1) or writing (2): what it
+# answered, or 1, which it never does, when the suite's own stdout could not be put aside.
+fn t_print_to(m, how, path): i64 {
+    var keep = sys_fcntl(1, F_DUPFD, 3);
+    if (keep < 0) { return 1; }
+    sys_close(1);
+    if (how != 0) {
+        var fd = sys_open(path, how - 1, 0);
+        if (fd >= 0 && fd != 1) { sys_dup2(fd, 1); sys_close(fd); }
+    }
+    var r = ganita_mat_print(m);
+    sys_dup2(keep, 1);
+    sys_close(keep);
+    return r;
+}
+var T_PRI = ganita_mat_identity(2);
+assert_eq(t_print_to(T_PRI, 0, 0), 0 - 9, "print to a closed stdout -> -9 (EBADF), was 0");
+assert_eq(t_print_to(ganita_mat_new(1, 1), 0, 0), 0 - 9, "  ... and of one entry");
+assert_eq(t_print_to(T_PRI, 1, "/dev/null"), 0 - 9, "print to a stdout opened for reading -> -9, was 0");
+assert_eq(t_print_to(T_PRI, 2, "/dev/null"), 0, "print to /dev/null -> 0");
+#endif
+#endif
+#ifdef CYRIUS_TARGET_LINUX
+assert_eq(t_print_to(T_PRI, 2, "/dev/full"), 0 - 28, "print to a full disk -> -28 (ENOSPC), was 0");
+# Stdout as a pipe that takes a known number of bytes more. A pipe's last page takes a write that fits in
+# it, and a write of up to 4096 bytes goes in whole or not at all.
+var T_PIPE: i64[1];             # its two ends, 4 bytes each: reading, writing
+var T_PIPE_KEEP = 0;            # the suite's own stdout meanwhile
+var T_PIPE_N = 0;               # the bytes it holds when full
+var T_PIPE_BUF = alloc(4096);
+# Read n bytes from the pipe, or all it holds when that is less (it does not wait): how many came.
+fn t_pipe_take(n): i64 {
+    var got = 0;
+    while (got < n) {
+        var want = n - got;
+        if (want > 4096) { want = 4096; }
+        var r = sys_read(load32(&T_PIPE), T_PIPE_BUF, want);
+        if (r <= 0) { return got; }
+        got = got + r;
+    }
+    return got;
+}
+# Make stdout a pipe that is full but for `room` bytes (0 to 4095; -1: an empty one), and that waits for a
+# reader (wait 1) or answers -11 (0). Returns 1, or 0 when it cannot be made.
+fn t_pipe_on(room, wait): i64 {
+    if (sys_pipe(&T_PIPE) != 0) { return 0; }
+    var w = load32(&T_PIPE + 4);
+    var flags = fd_set_nonblocking(w);
+    fd_set_nonblocking(load32(&T_PIPE));
+    T_PIPE_N = 0;
+    while (sys_write(w, T_PIPE_BUF, 4096) == 4096) { T_PIPE_N = T_PIPE_N + 4096; }
+    t_pipe_take(T_PIPE_N);
+    if (room >= 0) {
+        var i = 4096;
+        while (i < T_PIPE_N) { sys_write(w, T_PIPE_BUF, 4096); i = i + 4096; }
+        sys_write(w, T_PIPE_BUF, 4096 - room);
+    }
+    if (wait == 1) { fd_restore_flags(w, flags); }
+    T_PIPE_KEEP = sys_fcntl(1, F_DUPFD, 3);
+    if (T_PIPE_KEEP < 0) { return 0; }
+    sys_dup2(w, 1);
+    sys_close(w);
+    return 1;
+}
+# Give the suite its stdout back. Returns the bytes the pipe held.
+fn t_pipe_off(): i64 {
+    sys_dup2(T_PIPE_KEEP, 1);
+    sys_close(T_PIPE_KEEP);
+    var got = t_pipe_take(T_PIPE_N + 1);
+    sys_close(load32(&T_PIPE));
+    return got;
+}
+# Room for 6 bytes: "[ " goes in and the entry "100/100 " does not. The entry after it, "inf ", would go in, and
+# so would the row's "]\n" and the next row's "[ ".
+var T_PIM = t_m2(t_d(1), 0x7FF0000000000000, t_d(1), t_d(1));
+var T_PION = t_pipe_on(6, 0);
+var T_PIR = ganita_mat_print(T_PIM);
+var T_PIG = t_pipe_off();
+assert_eq(T_PION, 1, "stdout is a pipe with room for 6 bytes");
+assert_eq(T_PIR, 0 - 11, "  ... print answers the entry's -11 (EAGAIN), was 0");
+assert_eq(T_PIG, T_PIPE_N - 4, "  ... and writes nothing after it: only \"[ \" went in (1.5.2 went on)");
+# Room for "[ " and "100/100 " and not for the last "]\n": the last write's failure is answered too.
+T_PION = t_pipe_on(10, 0);
+T_PIR = ganita_mat_print(ganita_mat_identity(1));
+T_PIG = t_pipe_off();
+assert_eq(T_PIR, 0 - 11, "print answers the last bracket's -11, was 0");
+assert_eq(T_PIG, T_PIPE_N, "  ... with the entry before it in the pipe");
+# A signal the program handles ends a waiting write(2): with -4 (EINTR) when nothing was written, and it is
+# made again; with a count when a part was, and the rest is written.
+var T_PIPE_EMPTIED = 0;         # the bytes the handler took
+# The handler: it empties the pipe, once, so that the next write goes in.
+fn t_pipe_on_signal(sig): i64 {
+    if (T_PIPE_EMPTIED == 0) { T_PIPE_EMPTIED = t_pipe_take(T_PIPE_N); }
+    return 0;
+}
+# SIGUSR1 (10) goes to t_pipe_on_signal, and the call it interrupts is not restarted. Returns 0, or an errno.
+fn t_pipe_catch(): i64 {
+    var act: i64[4];            # handler, flags, restorer, mask
+    memset(&act, 0, 32);
+    act[0] = &t_pipe_on_signal;
+    #ifdef CYRIUS_ARCH_X86
+    var back = mmap_anon(4096); # the handler returns here: rt_sigreturn, in 7 bytes
+    if (back == 0) { return 0 - 12; }
+    store8(back, 0xB8);         # mov eax, 15
+    store32(back + 1, 15);
+    store16(back + 5, 0x050F);  # syscall
+    if (cyr_mprotect(back, 4096, PROT_READ | PROT_EXEC) != 0) { return 0 - 13; }
+    act[1] = 0x04000000;        # SA_RESTORER
+    act[2] = back;
+    return syscall(13, 10, &act, 0, 8);
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    return syscall(134, 10, &act, 0, 8);
+    #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    return syscall(1134, 10, &act, 0, 8);
+    #endif
+}
+# _ganita_mat_write(p, n) into the pipe that is stdout, which waits for room, while a child sends SIGUSR1 every
+# 100 ms: what it answered.
+fn t_pipe_signalled(p, n): i64 {
+    T_PIPE_EMPTIED = 0;
+    var c = t_pipe_catch();
+    if (c != 0) { return c; }
+    var me = sys_getpid();
+    var pid = sys_fork();
+    if (pid < 0) { return pid; }
+    if (pid == 0) {
+        var ts: i64[2];
+        ts[0] = 0;
+        ts[1] = 100000000;
+        var k = 0;
+        while (k < 100) { sys_nanosleep(&ts, 0); if (sys_kill(me, 10) != 0) { break; } k = k + 1; }
+        sys_exit(0);
+    }
+    var r = _ganita_mat_write(p, n);
+    var st[8];
+    sys_kill(pid, 9);
+    while (sys_waitpid(pid, &st, 0) == 0 - 4) { }
+    signal_ignore(10);
+    return r;
+}
+T_PION = t_pipe_on(0, 1);
+T_PIR = t_pipe_signalled("[ ]\n", 4);
+T_PIG = t_pipe_off();
+assert_eq(T_PIR, 0, "a write that a handled signal ended is made again -> 0");
+assert_eq(T_PIG, 4, "  ... and all of it went in");
+T_PION = t_pipe_on(0 - 1, 1);
+var T_PIL = alloc(T_PIPE_N + 100);
+memset(T_PIL, 120, T_PIPE_N);
+memset(T_PIL + T_PIPE_N, 121, 100);
+T_PIR = t_pipe_signalled(T_PIL, T_PIPE_N + 100);
+T_PIG = t_pipe_off();
+assert_eq(T_PIR, 0, "a write that it ended after a part goes on with the rest -> 0");
+assert_eq(T_PIG, 100, "  ... the 100 bytes that had not gone in");
+assert_eq(load8(T_PIPE_BUF), 121, "  ... and not the first ones again");
+#endif
 
 test_group("linalg: the NaN linalg creates is 0x7FF8000000000000 on every target (1.3.1)");
 # It was f64_div(0, 0): 0xFFF8000000000000 on x86_64, 0x7FF8000000000000 on aarch64.

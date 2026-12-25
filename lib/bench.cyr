@@ -225,7 +225,8 @@ fn _bench_qpc_ns(): i64 {
 #ifdef CYRIUS_TARGET_AGNOS
 var _bench_agnos_ms40 = 0;   # 1 once #95 has answered < 0 — see now_ns
 #endif
-# Get monotonic nanoseconds
+# Get monotonic nanoseconds; 0 when this host's clock cannot be read (a refused clock_gettime on Linux
+# and cx, where it was whatever the stack held). CHANGELOG [6.8.3]
 fn now_ns(): i64 {
     if (_bench_clock_fp != 0) { return fncall0(_bench_clock_fp); }
     var ts[16];   # 16-byte timespec (Linux reads load64(&ts) + load64(&ts+8))
@@ -282,7 +283,7 @@ fn now_ns(): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     #ifndef CYRIUS_TARGET_WIN
-    syscall(228, CLOCK_MONOTONIC_RAW, &ts);
+    if (syscall(228, CLOCK_MONOTONIC_RAW, &ts) != 0) { return 0; }
     return load64(&ts) * 1000000000 + load64(&ts + 8);
     #endif
     #endif

@@ -27,6 +27,7 @@
 # (`SPAWN_ARGV_MAX`) and ~25 undefined functions elsewhere. CHANGELOG [6.6.9]
 include "lib/syscalls.cyr"
 include "lib/alloc.cyr"
+include "lib/atomic.cyr"    # the deadline-kill count: `atomic_fetch_add`, here and in process_win.cyr
 include "lib/string.cyr"
 include "lib/result.cyr"
 include "lib/vec.cyr"
@@ -35,6 +36,8 @@ include "lib/str.cyr"
 # path_which reads PATH and stats each candidate through it (env_block, xstat). io.cyr includes
 # nothing of this module, so there is no cycle. CHANGELOG [6.7.16] [6.7.20]
 include "lib/io.cyr"
+# The process-tree lists are private mappings (mmap_anon): `_proc_map`. CHANGELOG [6.8.1]
+include "lib/mmap.cyr"
 
 # v6.0.51: Win32 has no fork/exec — the Windows process surface lives in a
 # CreateProcessW-based variant. The POSIX implementations below are guarded
@@ -466,7 +469,8 @@ var PROC_ECHILD = 10;
 # at the deadline looked exactly like one that printed less. This count lets an embedder ask
 # "did a deadline fire?" around any call without changing a single return contract (sigil's
 # cryptsetup and deps' git use this module). It counts every child `_proc_wait_deadline`
-# ended AND every capture the idle deadline cut short. CHANGELOG [6.6.8]
+# ended AND every capture the idle deadline cut short. CHANGELOG [6.6.8] Added to atomically: two
+# threads' deadlines can fire at once. CHANGELOG [6.8.1]
 var _proc_deadline_kills = 0;
 
 # How many children this process has ended at a deadline, ever (see above).
@@ -554,10 +558,35 @@ fn _proc_child_guard(ppid_before): i64 {
 # child alone is signalled, still TERM first.
 # The twin of lib/regression.cyr's `_regression_kill_tree`. CHANGELOG [6.6.8]
 var _PROC_GRACE_MS = 5000;
-var _proc_tree = 0;      # i64[4096] snapshot, then a 4 KiB dirent buffer, then 64 KiB of text
+
+# ⛔ 6.8.1 — EVERY KILL HAS A SNAPSHOT OF ITS OWN, OFF THE HEAP. One snapshot from alloc() served
+# the whole process for life. alloc_reset(), or the reset of the scope the first kill ran in, gave
+# that memory to the program, so the next kill wrote pids over its data and read them back from
+# there for up to `_PROC_GRACE_MS`: whatever another thread had stored was taken for pids and
+# SIGKILLed. And two threads whose limits ran out together overwrote each other's list (half of
+# the grandchildren lived on). Now `_proc_kill_begin` maps one and `_proc_kill_finish` unmaps it.
+# A tree block: i64[_PROC_TREE_CAP] pids, a 4 KiB dirent buffer, 64 KiB of text. CHANGELOG [6.8.1]
 const _PROC_TREE_CAP = 4096;
+const _PROC_TREE_DBUF = _PROC_TREE_CAP * 8;
+const _PROC_TREE_CBUF = _PROC_TREE_DBUF + 4096;
+const _PROC_TREE_SIZE = _PROC_TREE_CBUF + 65536;
+
+# 1 when `p` can name one process: kill(2) and waitpid(2) take the low 32 bits of a number, so
+# 4294967295 is -1 there (every process of this user) and 4294967296 is 0 (the caller's own group).
+# ⛔ Never try either. CHANGELOG [6.8.1]
+fn _proc_is_pid(p): i64 {
+    return p > 1 && p <= 0x7FFFFFFF;
+}
 
 #ifdef CYRIUS_TARGET_LINUX
+# `n` zeroed bytes for a list of processes: a private anonymous mapping, 0 when refused. Never
+# alloc(): see _PROC_TREE_CAP above. The heap's single-allocation bound, ALLOC_MAX, still applies.
+# CHANGELOG [6.8.1]
+fn _proc_map(n): i64 {
+    if (n > ALLOC_MAX) { return 0; }
+    return mmap_anon(n);
+}
+
 # Append `v` (>= 0) in decimal at `p`; returns the byte after it.
 fn _proc_put_dec(p, v): i64 {
     var t[24];
@@ -575,8 +604,20 @@ fn _proc_put_str(p, s): i64 {
     return p + i;
 }
 
-# Append the children of thread `tid` of `pid` (tid 0: of every thread) from index `n`.
-fn _proc_tree_add(pid, tid, n): i64 {
+# 1 when `p` is one of the first `n` pids of the tree block `tb` (negated once it has had its TERM).
+fn _proc_tree_has(tb, n, p): i64 {
+    var i = 0;
+    while (i < n) {
+        var e = load64(tb + i * 8);
+        if (e == p || e == 0 - p) { return 1; }
+        i += 1;
+    }
+    return 0;
+}
+
+# Append the children of thread `tid` of `pid` (tid 0: of every thread) that are not listed yet to the
+# tree block `tb` from index `n`; the new count.
+fn _proc_tree_add(tb, pid, tid, n): i64 {
     var path[80];
     var e = _proc_put_dec(_proc_put_str(&path, "/proc/"), pid);
     e = _proc_put_str(e, "/task");
@@ -585,7 +626,7 @@ fn _proc_tree_add(pid, tid, n): i64 {
     var fd = sys_open(&path, 0, 0);
     if (fd < 0) { return n; }
     if (tid == 0) {
-        var db = _proc_tree + _PROC_TREE_CAP * 8;
+        var db = tb + _PROC_TREE_DBUF;
         var got = sys_getdents64(fd, db, 4096);
         while (got > 0) {
             var off = 0;
@@ -594,7 +635,7 @@ fn _proc_tree_add(pid, tid, n): i64 {
                 var t = 0;
                 var j = 0;
                 while (load8(nm + j) >= 48 && load8(nm + j) <= 57) { t = t * 10 + load8(nm + j) - 48; j = j + 1; }
-                if (j > 0 && load8(nm + j) == 0) { n = _proc_tree_add(pid, t, n); }
+                if (j > 0 && load8(nm + j) == 0) { n = _proc_tree_add(tb, pid, t, n); }
                 off += load16(db + off + 16);
             }
             got = sys_getdents64(fd, db, 4096);
@@ -602,7 +643,7 @@ fn _proc_tree_add(pid, tid, n): i64 {
         sys_close(fd);
         return n;
     }
-    var cb = _proc_tree + _PROC_TREE_CAP * 8 + 4096;
+    var cb = tb + _PROC_TREE_CBUF;
     var len = sys_read(fd, cb, 65535);
     sys_close(fd);
     var i = 0;
@@ -612,7 +653,9 @@ fn _proc_tree_add(pid, tid, n): i64 {
         if (i < len) { c = load8(cb + i); }
         if (c >= 48 && c <= 57) { if (v < 0) { v = 0; } v = v * 10 + c - 48; }
         else {
-            if (v >= 0 && n < _PROC_TREE_CAP) { store64(_proc_tree + n * 8, v); n += 1; }
+            if (v >= 0 && n < _PROC_TREE_CAP) {
+                if (_proc_tree_has(tb, n, v) == 0) { store64(tb + n * 8, v); n += 1; }
+            }
             v = 0 - 1;
         }
         i += 1;
@@ -621,30 +664,59 @@ fn _proc_tree_add(pid, tid, n): i64 {
 }
 #endif
 
-# Allocate the snapshot buffer once. Returns 1 when it exists, 0 when the allocation failed —
-# then no tree can be snapshotted and the callers end the direct child alone (6.6.10: the
-# allocation was unchecked, so an exhausted heap walked /proc into address 0). CHANGELOG [6.6.10]
-fn _proc_tree_ready(): i64 {
-    if (_proc_tree != 0) { return 1; }
-    var tb = alloc(_PROC_TREE_CAP * 8 + 4096 + 65536);
-    if (tb == 0) { return 0; }
-    _proc_tree = tb;
-    return 1;
+# A tree block for one kill, or 0: refused, or no /proc to walk (off Linux). With none, no tree can be
+# snapshotted and the kill ends the direct child alone. CHANGELOG [6.6.10] [6.8.1]
+fn _proc_tree_new(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return _proc_map(_PROC_TREE_SIZE);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0;
+    #endif
 }
 
-# Snapshot every descendant of `root` into `_proc_tree`, breadth-first; returns how many
-# (0 off Linux — nothing to walk).
-fn _proc_tree_collect(root): i64 {
+# Give back a tree block (0: none was made).
+fn _proc_tree_free(tb): i64 {
     #ifdef CYRIUS_TARGET_LINUX
-    if (_proc_tree_ready() == 0) { return 0; }
-    var n = _proc_tree_add(root, 0, 0);
+    if (tb != 0) { cyr_munmap(tb, _PROC_TREE_SIZE); }
+    #endif
+    return 0;
+}
+
+# Snapshot every descendant of `root` into the tree block `tb`, breadth-first; returns how many
+# (0 with no block).
+fn _proc_tree_collect(tb, root): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (tb == 0) { return 0; }
+    var n = _proc_tree_add(tb, root, 0, 0);
     var i = 0;
-    while (i < n) { n = _proc_tree_add(load64(_proc_tree + i * 8), 0, n); i += 1; }
+    while (i < n) { n = _proc_tree_add(tb, load64(tb + i * 8), 0, n); i += 1; }
     return n;
     #endif
     #ifndef CYRIUS_TARGET_LINUX
     return 0;
     #endif
+}
+
+# Just before the KILL: list what the tree has started since its snapshot. `n` pids are in `tb`; `root`
+# is the kill's own child, 0 once it is reaped. Each one alive is STOPPED, then its children are read: a
+# stopped process forks no more, so none can start behind the walk. The new count.
+# ⛔ 6.8.1 — a command that outlives its TERM can go on starting processes for the whole grace (a shell
+# whose trap runs one, the next `sleep` of its loop), and only the ones in the snapshot were ended.
+# CHANGELOG [6.8.1]
+fn _proc_tree_late(tb, root, n): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (tb == 0) { return 0; }
+    if (_proc_is_pid(root) == 1) { sys_kill(root, SIGSTOP); n = _proc_tree_add(tb, root, 0, n); }
+    var i = 0;
+    while (i < n) {
+        var p = load64(tb + i * 8);
+        if (p < 0) { p = 0 - p; }
+        if (_proc_is_pid(p) == 1) { sys_kill(p, SIGSTOP); n = _proc_tree_add(tb, p, 0, n); }
+        i += 1;
+    }
+    #endif
+    return n;
 }
 
 # 1 when `p` is a ZOMBIE: `kill(p, 0)` succeeds on one, so a process that honoured its
@@ -673,8 +745,8 @@ fn _proc_zombie(p): i64 {
 # Walk the first `n` entries of the snapshot at `snap`: reap each that is OUR zombie, blank each
 # that is gone (so a later SIGKILL cannot reach a recycled pid), and with `sig` == 15 give each
 # live one that has not had it yet its ONE SIGTERM (stored negated once sent); `sig` == 9 SIGKILLs
-# every listed entry. Returns how many are still alive. `snap` is `_proc_tree`, or a copy a
-# caller keeps for a kill that outlives the next snapshot (lib/async.cyr's kill task, 6.6.11).
+# every listed entry. Returns how many are still alive. An entry that is no pid (`_proc_is_pid`) is
+# nobody: never waited for, signalled or counted.
 fn _proc_snap_sweep(snap, n, sig): i64 {
     var st[8];
     var live = 0;
@@ -683,7 +755,7 @@ fn _proc_snap_sweep(snap, n, sig): i64 {
         var e = load64(snap + i * 8);
         var p = e;
         if (p < 0) { p = 0 - p; }
-        if (p > 0) {
+        if (_proc_is_pid(p) == 1) {
             if (sig == 9) { sys_kill(p, 9); }
             sys_waitpid(p, &st, 1);
             if (sys_kill(p, 0) == 0 && _proc_zombie(p) == 0) {
@@ -698,21 +770,22 @@ fn _proc_snap_sweep(snap, n, sig): i64 {
     return live;
 }
 
-# `_proc_snap_sweep` over the module's own snapshot, `_proc_tree`.
-fn _proc_tree_sweep(n, sig): i64 {
-    var live = _proc_snap_sweep(_proc_tree, n, sig);
-    return live;
-}
-
 # End child `pid` and every process descended from it, and REAP `pid` into `stbuf` (the
 # wait-status buffer — at least 4 bytes; never a signal number). TERM first, a grace of
 # `_PROC_GRACE_MS` (5 s) for the tree to go, then KILL whatever is left. Returns 0. The caller
 # must NOT waitpid `pid` again: it has been reaped here.
-# A `pid` of 1 or below is no child: it returns -1, signals nothing and leaves `stbuf` as it was.
-# ⛔ A refused fork answers -errno, and kill(-1) is every process of this user. CHANGELOG [6.7.23]
+# A `pid` of 1 or below is no child, nor is one past 0x7FFFFFFF (kill reads its low 32 bits: another
+# process): it returns -1, signals nothing and leaves `stbuf` as it was.
+# ⛔ A refused fork answers -errno, and kill(-1) is every process of this user. CHANGELOG [6.7.23] [6.8.1]
 #   Linux: the descendants are snapshotted from /proc/<pid>/task/*/children before the TERM;
 #          `pid` gets its TERM first, and each descendant ONE TERM once `pid` has gone (a
-#          second TERM kills a shell mid-EXIT-trap — see lib/regression.cyr's twin).
+#          second TERM kills a shell mid-EXIT-trap — see lib/regression.cyr's twin). What the
+#          tree started after that is listed at the KILL (`_proc_tree_late`, 6.8.1). When `pid` leads a
+#          process group (a deadline's child here does), whoever is still in it gets the KILL too:
+#          /proc names no parent for a process whose own has exited, so one that `pid` started in its
+#          TERM trap, or had left behind before it, is found by its group alone (6.8.1). Out of reach:
+#          a process that called setsid() itself and whose parent has exited, and, when `pid` leads no
+#          group (lib/regression.cyr's and lib/async.cyr's children), any process whose parent has.
 #   macOS: there is no /proc, so "the tree" is `pid`'s PROCESS GROUP — the whole group gets
 #          one TERM, then one KILL. That covers the tree when the child called setsid() before
 #          exec (this module's verbs do when a deadline is set; cbt's batch runner and
@@ -724,7 +797,7 @@ fn _proc_tree_sweep(n, sig): i64 {
 # stdlib — lib/async.cyr's async_run_process, cbt's test runner — SIGKILLed the pid alone and
 # left the grandchildren running. CHANGELOG [6.6.10]
 fn proc_kill_tree(pid, stbuf): i64 {
-    if (pid <= 1) { return 0 - 1; }
+    if (_proc_is_pid(pid) == 0) { return 0 - 1; }
     #ifdef CYRIUS_TARGET_MACOS
     var g = _proc_kill_group(pid, stbuf);
     return g;
@@ -753,13 +826,17 @@ fn _proc_kill_group(pid, stbuf): i64 {
 # left and reaps. `_proc_kill_run` is the blocking loop over them behind `proc_kill_tree`; the
 # async reactors drive the same three from a task, so their other tasks keep running during the
 # grace instead of stalling behind a 10 ms sleep loop (lib/async.cyr, lib/async_macos.cyr).
-# A kill state is 40 bytes: { pid@0, tgt@8, got@16, n@24, snap@32 }.
+# A kill state is 48 bytes: { pid@0, tgt@8, got@16, n@24, snap@32, group@40 }.
 #   tgt   what the TERM and the KILL go to: `pid`, or `-pid` when `grp` asked for its process
 #         group and one exists.
 #   got   0 until `pid` is reaped; 1 reaped into the caller's status buffer; 2 waitpid failed.
-#   n, snap   the /proc descendant snapshot (Linux, `grp` 0): `n` entries at `snap` — which is
-#         `_proc_tree`; a caller whose kill outlives the next snapshot copies it and repoints.
-const _PROC_KILL_STATE = 40;
+#   n, snap   the /proc descendant snapshot (Linux, `grp` 0): `n` entries at `snap`, a tree block of
+#         this kill's own from begin to finish (0: none). A begun kill must be finished: that unmaps it.
+#   group   (`grp` 0) 1 while `pid`'s process group, when it leads one, has a member: the finish KILLs
+#         that group. ⛔ 6.8.1 — a command that started a process in its TERM trap and then exited left it
+#         running: with the command reaped nothing lists it any more. 0 once the group is seen empty,
+#         for then its number can be a stranger's. CHANGELOG [6.8.1]
+const _PROC_KILL_STATE = 48;
 
 # Begin ending `pid`: with `grp` 1 target its process group when it leads one, else snapshot its
 # descendants; then TERM the target. Fills the kill state `ks`. Returns 0.
@@ -768,12 +845,15 @@ fn _proc_kill_begin(ks, pid, grp): i64 {
     store64(ks + 16, 0);
     store64(ks + 24, 0);
     store64(ks + 32, 0);
+    store64(ks + 40, 0);
     var tgt = pid;
     if (grp == 1) {
         if (sys_kill(0 - pid, 0) == 0) { tgt = 0 - pid; }
     } else {
-        store64(ks + 24, _proc_tree_collect(pid));
-        store64(ks + 32, _proc_tree);
+        var tb = _proc_tree_new();
+        store64(ks + 24, _proc_tree_collect(tb, pid));
+        store64(ks + 32, tb);
+        if (sys_kill(0 - pid, 0) == 0) { store64(ks + 40, 1); }
     }
     store64(ks + 8, tgt);
     sys_kill(tgt, 15);
@@ -783,6 +863,8 @@ fn _proc_kill_begin(ks, pid, grp): i64 {
 # One non-blocking look at a kill in progress: reap `pid` if it has gone, and once it has, give
 # each descendant it left its ONE TERM (a second TERM kills a shell mid-EXIT-trap). Returns 1 when
 # nothing is left to wait for — `pid` reaped and its group, or every snapshot entry, gone — else 0.
+# While `pid` is still there the snapshot is looked at too, unsignalled: an entry that ended early in
+# the grace stayed listed to its end, and the KILL went to whoever had its number by then. CHANGELOG [6.8.1]
 fn _proc_kill_step(ks, stbuf): i64 {
     var pid = load64(ks);
     if (load64(ks + 16) == 0) {
@@ -790,7 +872,8 @@ fn _proc_kill_step(ks, stbuf): i64 {
         if (w == pid) { store64(ks + 16, 1); }
         if (w < 0) { store64(ks + 16, 2); }
     }
-    if (load64(ks + 16) == 0) { return 0; }
+    if (load64(ks + 16) == 0) { _proc_snap_sweep(load64(ks + 32), load64(ks + 24), 0); return 0; }
+    if (load64(ks + 40) == 1) { if (sys_kill(0 - pid, 0) != 0) { store64(ks + 40, 0); } }
     var tgt = load64(ks + 8);
     if (tgt != pid) {
         if (sys_kill(tgt, 0) != 0) { return 1; }
@@ -800,17 +883,24 @@ fn _proc_kill_step(ks, stbuf): i64 {
     return 0;
 }
 
-# Finish a kill: KILL every snapshot entry and the group still listed, and if `pid` itself has not
-# been reaped, KILL and reap it into `stbuf`. Returns 0. The caller must not waitpid `pid` again.
+# Finish a kill: KILL every snapshot entry still listed, what they and `pid` have started since, and
+# the group, and if `pid` itself has not been reaped, KILL and reap it into `stbuf`; then unmap the
+# snapshot. Returns 0. The caller must not waitpid `pid` again.
 fn _proc_kill_finish(ks, stbuf): i64 {
     var pid = load64(ks);
     var tgt = load64(ks + 8);
     var snap = load64(ks + 32);
-    var n = load64(ks + 24);
+    var root = pid;
+    if (load64(ks + 16) != 0) { root = 0; }
+    var n = _proc_tree_late(snap, root, load64(ks + 24));
     _proc_snap_sweep(snap, n, 9);
     if (tgt != pid) { sys_kill(tgt, 9); }
+    if (load64(ks + 40) == 1) { sys_kill(0 - pid, 9); }
     if (load64(ks + 16) == 0) { sys_kill(pid, 9); sys_waitpid(pid, stbuf, 0); }
     _proc_snap_sweep(snap, n, 0);
+    store64(ks + 24, 0);
+    store64(ks + 32, 0);
+    _proc_tree_free(snap);
     return 0;
 }
 
@@ -836,7 +926,7 @@ fn _proc_kill_run(pid, stbuf, grp): i64 {
     return 0;
 }
 
-# A capture the deadline cut short (`_proc_read_cut` == 1) whose child had ALREADY exited on its
+# A capture the deadline cut short (`_proc_read_pipe`'s cut of 1) whose child had ALREADY exited on its
 # own: the drain was held open by something the child left running (a `cmd & echo` grandchild on
 # the pipe), and the verb reports the deadline. End what is left of the child's process group —
 # the child called setsid() because a deadline was set, and POSIX does not reuse a pid while a
@@ -861,19 +951,19 @@ fn _proc_kill_tree(pid, stbuf): i64 {
     return t;
 }
 
-# TERM the first `n` snapshot entries (each once), give them `_PROC_GRACE_MS` to go, KILL
-# what is left, and reap every one of them that is our child. CHANGELOG [6.6.10]
-fn _proc_tree_end(n): i64 {
+# TERM the first `n` entries of the tree block `tb` (each once), give them `_PROC_GRACE_MS` to go,
+# KILL what is left, and reap every one of them that is our child. CHANGELOG [6.6.10]
+fn _proc_tree_end(tb, n): i64 {
     var waited = 0;
-    var live = _proc_tree_sweep(n, 15);
+    var live = _proc_snap_sweep(tb, n, 15);
     while (live > 0 && waited < _PROC_GRACE_MS) {
         syscall(7, 0, 0, 10);
         waited += 10;
-        live = _proc_tree_sweep(n, 15);
+        live = _proc_snap_sweep(tb, n, 15);
     }
-    _proc_tree_sweep(n, 9);
+    _proc_snap_sweep(tb, n, 9);
     var tries = 0;
-    while (_proc_tree_sweep(n, 0) > 0 && tries < 100) { syscall(7, 0, 0, 10); tries += 1; }
+    while (_proc_snap_sweep(tb, n, 0) > 0 && tries < 100) { syscall(7, 0, 0, 10); tries += 1; }
     return 0;
 }
 
@@ -892,6 +982,10 @@ fn _proc_tree_end(n): i64 {
 # from an implicit `cyrius deps` resolve) survives the window. Linux only: elsewhere both
 # return 0 and do nothing (macOS: the child leads its own process group and `proc_kill_tree`
 # ends that group after the reap). Not re-entrant. CHANGELOG [6.6.10]
+# Its two blocks are mapped at the first window and kept for the life of the process: `end` must not
+# fail for want of memory, and an alloc_reset() inside a window rewound the list of children to
+# spare, so one of them was ended. CHANGELOG [6.8.1]
+var _proc_sr_tree = 0;      # the window's own tree block, never a kill's
 var _proc_sr_pre = 0;       # i64[_PROC_TREE_CAP]: our children when the window opened
 var _proc_sr_npre = 0;
 var _proc_sr_set = 0;       # 1 when begin set the bit (it was clear), so end clears it again
@@ -901,12 +995,9 @@ var _proc_sr_open = 0;      # 1 between a SUCCESSFUL begin and its end — end d
 # the caller then runs without one, exactly as before 6.6.10.
 fn _proc_subreap_begin(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
-    if (_proc_tree_ready() == 0) { return 0 - 1; }
-    if (_proc_sr_pre == 0) {
-        var pb = alloc(_PROC_TREE_CAP * 8);
-        if (pb == 0) { return 0 - 1; }
-        _proc_sr_pre = pb;
-    }
+    if (_proc_sr_tree == 0) { _proc_sr_tree = _proc_map(_PROC_TREE_SIZE); }
+    if (_proc_sr_pre == 0) { _proc_sr_pre = _proc_map(_PROC_TREE_CAP * 8); }
+    if (_proc_sr_tree == 0 || _proc_sr_pre == 0) { return 0 - 1; }
     var cur[8];
     store64(&cur, 0);
     sys_prctl(37, &cur, 0, 0, 0);                             # PR_GET_CHILD_SUBREAPER
@@ -915,9 +1006,9 @@ fn _proc_subreap_begin(): i64 {
         if (sys_prctl(36, 1, 0, 0, 0) != 0) { return 0 - 1; } # PR_SET_CHILD_SUBREAPER
         _proc_sr_set = 1;
     }
-    var n = _proc_tree_add(sys_getpid(), 0, 0);
+    var n = _proc_tree_add(_proc_sr_tree, sys_getpid(), 0, 0);
     var i = 0;
-    while (i < n) { store64(_proc_sr_pre + i * 8, load64(_proc_tree + i * 8)); i += 1; }
+    while (i < n) { store64(_proc_sr_pre + i * 8, load64(_proc_sr_tree + i * 8)); i += 1; }
     _proc_sr_npre = n;
     _proc_sr_open = 1;
     #endif
@@ -942,22 +1033,23 @@ fn _proc_subreap_end(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     if (_proc_sr_open == 0) { return 0; }         # begin failed (or never ran): nothing adopted
     _proc_sr_open = 0;
+    var tb = _proc_sr_tree;
     var round = 0;
     while (round < 4) {
-        var n = _proc_tree_add(sys_getpid(), 0, 0);
+        var n = _proc_tree_add(tb, sys_getpid(), 0, 0);
         var k = 0;
         var i = 0;
         while (i < n) {
-            var p = load64(_proc_tree + i * 8);
-            if (_proc_sr_had(p) == 0) { store64(_proc_tree + k * 8, p); k += 1; }
+            var p = load64(tb + i * 8);
+            if (_proc_sr_had(p) == 0) { store64(tb + k * 8, p); k += 1; }
             i += 1;
         }
         if (k == 0) { round = 4; }
         else {
             i = 0;
-            while (i < k) { k = _proc_tree_add(load64(_proc_tree + i * 8), 0, k); i += 1; }
+            while (i < k) { k = _proc_tree_add(tb, load64(tb + i * 8), 0, k); i += 1; }
             if (round == 0) { found = k; }
-            _proc_tree_end(k);
+            _proc_tree_end(tb, k);
             round += 1;
         }
     }
@@ -998,7 +1090,7 @@ fn _proc_wait_deadline(pid, stbuf, timeout_ms): i64 {
         if (waited >= 50) { slice = 10; }
         if (waited >= 2000) { slice = 50; }
     }
-    _proc_deadline_kills += 1;
+    atomic_fetch_add(&_proc_deadline_kills, 1);
     # The deadline fired and WE ended it (6.6.8: its whole tree, TERM -> grace -> KILL): 0 is
     # the truth even if an auto-reap leaves nothing to collect.
     proc_kill_tree(pid, stbuf);
@@ -1026,30 +1118,30 @@ fn _proc_poll_in(fd, timeout_ms): i64 {
 # break a long `git` clone and sigil's cryptsetup; a child that produces nothing and does
 # not exit is the hang this exists to stop. The total is bounded regardless because the loop
 # also stops at `buflen`. `timeout_ms <= 0` is the historical unbounded drain.
-# Set by `_proc_read_pipe`: 1 when it stopped because the idle deadline expired, 2 when poll
+# `cut_out` (i64) gets why it stopped: 1 when the idle deadline expired, 2 when poll
 # failed (6.6.8: EINTR is retried, and an error is no longer reported as the deadline), 0 when
-# it reached EOF or filled the buffer. After a cut the child is abandoned
+# it reached EOF or filled the buffer. It is the caller's own word: it was one global, so a thread
+# whose capture ran to its end read another thread's cut, and reported its child, which had exited
+# 0, as ended at the deadline (CHANGELOG [6.8.1]). After a cut the child is abandoned
 # mid-output — it is then killed at the wait deadline, or dies of SIGPIPE on its next write,
 # and either way the capture is incomplete. `exec_capture_status` reports that as the
 # deadline (-2), not as the SIGPIPE "crash" the reader itself caused. CHANGELOG [6.6.7]
 # Each read asks for at most 1 GiB (lib/io.cyr _io_rw_chunk): a `buflen` over INT_MAX was one
 # request Darwin refuses (-EINVAL), so the capture ended empty on macOS. CHANGELOG [6.7.19]
-var _proc_read_cut = 0;
-
-fn _proc_read_pipe(fd, buf, buflen, timeout_ms): i64 {
+fn _proc_read_pipe(fd, buf, buflen, timeout_ms, cut_out): i64 {
     var total = 0;
     var rgo = 1;
-    _proc_read_cut = 0;
+    store64(cut_out, 0);
     while (rgo == 1) {
         if (timeout_ms > 0) {
             # 0 = the idle deadline expired: a CUT (reported as the deadline). A poll ERROR is
             # not a deadline — 6.6.8: EINTR is retried (a signal handler in the embedder must
             # not read as "the tool hung"), and any other error stops the read as a failure
-            # (`_proc_read_cut` = 2, reported as -1), not as a timeout it was not.
+            # (a cut of 2, reported as -1), not as a timeout it was not.
             var pr = _proc_poll_in(fd, timeout_ms);
             while (pr == 0 - 4) { pr = _proc_poll_in(fd, timeout_ms); }
-            if (pr == 0) { rgo = 0; _proc_read_cut = 1; }
-            if (pr < 0) { rgo = 0; _proc_read_cut = 2; }
+            if (pr == 0) { rgo = 0; store64(cut_out, 1); }
+            if (pr < 0) { rgo = 0; store64(cut_out, 2); }
         }
         if (rgo == 1) {
             var n = sys_read(fd, buf + total, _io_rw_chunk(buflen - total));
@@ -1133,12 +1225,12 @@ fn run_capture(cmd, arg1, arg2, buf, buflen): Result {
         _exec3(cmd, arg1, arg2);
     }
     sys_close(write_fd);
-    var total = _proc_read_pipe(read_fd, buf, buflen, proc_timeout_ms());
-    var cut = _proc_read_cut;
+    var cut = 0;
+    var total = _proc_read_pipe(read_fd, buf, buflen, proc_timeout_ms(), &cut);
     sys_close(read_fd);
     var status_buf[4];
     var reaped = _proc_wait_deadline(pid, &status_buf, proc_timeout_ms());
-    if (cut == 1 && reaped == 1) { _proc_deadline_kills += 1; _proc_end_cut_group(pid); }
+    if (cut == 1 && reaped == 1) { atomic_fetch_add(&_proc_deadline_kills, 1); _proc_end_cut_group(pid); }
     return Ok(total);
 }
 
@@ -1291,8 +1383,8 @@ fn _proc_capture(cmd, argv, envp, buf, buflen, status_out): i64 {
         sys_exit(127);
     }
     sys_close(wfd);
-    var total = _proc_read_pipe(rfd, buf, buflen, proc_timeout_ms());
-    var cut = _proc_read_cut;
+    var cut = 0;
+    var total = _proc_read_pipe(rfd, buf, buflen, proc_timeout_ms(), &cut);
     sys_close(rfd);
     var stbuf[4];
     store32(&stbuf, 0 - 1);   # never a stale stack word, even if a path below forgets
@@ -1302,7 +1394,7 @@ fn _proc_capture(cmd, argv, envp, buf, buflen, status_out): i64 {
     # the child's output, reported as -1, never as the deadline. CHANGELOG [6.6.8]
     if (cut == 1 && reaped == 1) {
         reaped = 0;
-        _proc_deadline_kills += 1;
+        atomic_fetch_add(&_proc_deadline_kills, 1);
         _proc_end_cut_group(pid);
     }
     if (cut == 2 && reaped == 1) { reaped = 0 - 1; }
@@ -1615,7 +1707,7 @@ fn _proc_feed_pump(fs, pid, data, n, buf, cap, stbuf): i64 {
         if (w == pid) { _proc_feed_close(fs, buf, cap); return 1; }
         if (w < 0 && w != 0 - 4) { break; }                      # ECHILD: the wait below says so
         if (tmo > 0 && quiet >= tmo) {
-            _proc_deadline_kills += 1;
+            atomic_fetch_add(&_proc_deadline_kills, 1);
             _proc_feed_close(fs, buf, cap);
             proc_kill_tree(pid, stbuf);
             return 0;

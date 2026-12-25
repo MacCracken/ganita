@@ -1,9 +1,11 @@
 # ws.cyr — WebSocket protocol (RFC 6455)
 # Usage: include "lib/ws.cyr"
 # Self-sufficient: includes syscalls.cyr, alloc.cyr, string.cyr, net.cyr (whose _net_wait_ms
-# ws_recv_frame_timeout waits through, 6.7.19) and the bayan fold (base64_encode — base64.cyr
-# was folded into bayan), whose bundle carries its own requires block since 6.6.19 R1.
-# CHANGELOG [6.6.19], [6.7.19]
+# ws_recv_frame_timeout waits through, 6.7.19), slice.cyr, sha1.cyr (the handshake's accept value) and
+# freelist.cyr (the parts of a message), both since 6.8.3, and the bayan fold
+# (bayan_base64_encode_into — base64.cyr was folded into bayan), whose bundle carries its own requires
+# block since 6.6.19 R1.
+# CHANGELOG [6.6.19], [6.7.19], [6.8.3]
 #
 # Client-side WebSocket over existing TCP connections.
 # Handles framing, masking, ping/pong, close handshake.
@@ -26,6 +28,8 @@ include "lib/bayan.cyr"
 # 6.7.18: the handshake response and the frame header are read through fn-local [u8] slices,
 # checked in every build. CHANGELOG [6.7.18]
 include "lib/slice.cyr"
+include "lib/sha1.cyr"
+include "lib/freelist.cyr"
 
 # WebSocket opcodes
 enum WsOpcode {
@@ -57,7 +61,7 @@ enum WsRecvStatus {
 # +0  fd       socket file descriptor
 # +8  state    connection state
 # +16 mask_key 4-byte mask for client frames
-# +24 flags    (FIN, RSV, etc.)
+# +24 fin      1 when the last frame read had FIN set (ws_frame_fin) — 6.8.3
 # +32 pending  bytes the handshake read past the 101's header block (or 0) — 6.7.18
 # +40 pend_len their count
 # +48 pend_off how many the frame reader has taken
@@ -68,7 +72,7 @@ fn ws_new(fd): i64 {
     if (ws == 0) { return 0; }
     store64(ws, fd);
     store64(ws + 8, WS_CONNECTING);
-    memset(ws + 16, 0, 40);            # mask, flags and the pending bytes: none yet
+    memset(ws + 16, 0, 40);            # mask, fin and the pending bytes: none yet
     return ws;
 }
 
@@ -77,6 +81,14 @@ fn ws_fd(ws): i64 { return load64(ws); }
 
 # Get WebSocket connection state
 fn ws_state(ws): i64 { return load64(ws + 8); }
+
+# 1 when the frame ws_recv_frame or ws_recv_frame_timeout returned last was the last of its message
+# (its FIN bit), 0 when more of the message follows in CONTINUATION frames, or before any frame. A
+# program that reads frames joins a message with it: keep the payload of a TEXT or BINARY frame and of
+# the CONTINUATION frames after it, up to the one this answers 1 for. A control frame always answers 1
+# and may stand between the parts: it is none of them, so ask only after a data frame. ws_recv does the
+# joining itself. CHANGELOG [6.8.3]
+fn ws_frame_fin(ws): i64 { return load64(ws + 24); }
 
 # Generate the 4-byte frame mask key from the kernel CSPRNG.
 # the entropy-fallback hardening item (v6.1.36): fail-CLOSED. RFC 6455 §5.3 requires an UNPREDICTABLE
@@ -91,22 +103,26 @@ fn _ws_gen_mask(ws): i64 {
     return 0;
 }
 
-# Build WebSocket upgrade request. Returns the request buffer, or 0 if the
-# CSPRNG is unavailable (the entropy-fallback hardening item v6.1.36: fail-CLOSED — the old /dev/urandom open
-# could fail and emit an uninitialized Sec-WebSocket-Key nonce).
-fn _ws_handshake_request(path, host, key_out): i64 {
-    # Generate the 16-byte Sec-WebSocket-Key nonce from the kernel CSPRNG.
-    var raw[16];
-    if (sys_getrandom(&raw, 16, 0) != 16) { return 0; }
-    var key = base64_encode(&raw, 16);
-    if (key == 0) { return 0; }
-    var kl = strlen(key);
-    memcpy(key_out, key, kl);
-    store8(key_out + kl, 0);
+# 1 when `s`, the path or the host of an upgrade request, holds a byte that would end or split its
+# line: a control byte (a CR or LF starts another header), a blank, or DEL. lib/http.cyr's rule for a
+# URL. ⛔ Until 6.8.3 both were copied as given, so ws_connect(fd, "/x\r\nEvil: 1", host) sent an
+# `Evil: 1` header. CHANGELOG [6.8.3]
+fn _ws_target_bad(s): bool {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        if (load8(s + i) <= 32 || load8(s + i) == 127) { return true; }
+        i += 1;
+    }
+    return false;
+}
 
+# Build the upgrade request for `path` on `host` with the Sec-WebSocket-Key `key` (24 characters
+# and a NUL), or 0 when its buffer is refused. The caller has checked path and host (_ws_target_bad).
+fn _ws_handshake_request(path, host, key): i64 {
     # 6.6.10: sized from the request, not a fixed 512. The path and host were memcpy'd into a
     # 512-byte buffer with no length check, so a long path overran the heap (the CYRIUS-2026-0010 shape
     # in lib/http.cyr); the fixed text below is 114 bytes plus the NUL. CHANGELOG [6.6.10]
+    var kl = strlen(key);
     var pl = strlen(path);
     var hl = strlen(host);
     var buf = alloc(pl + hl + kl + 160);
@@ -131,6 +147,131 @@ fn _ws_handshake_request(path, host, key_out): i64 {
     return buf;
 }
 
+# The GUID of RFC 6455 §1.3: the accept value is made from the key and this text.
+const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+# The key and the GUID, 24 + 36 bytes: the buffer they are joined in.
+const _WS_ACCEPT_SRC = 64;
+
+# The Sec-WebSocket-Accept value for the 24-byte Sec-WebSocket-Key at `key` (RFC 6455 §4.2.2: the
+# base64 of the SHA-1 of the key and the GUID), written to out[0, cap) with no NUL: 28, the bytes
+# written, or -1 when it does not fit. The server answers it and the client compares it, so there is
+# one place that makes it. Allocates nothing.
+fn _ws_accept_value(key, out, cap): i64 {
+    var concat[_WS_ACCEPT_SRC];
+    memcpy(&concat, key, 24);
+    memcpy(&concat + 24, _WS_GUID, 36);
+    var digest[24];
+    if (sha1(&concat, 60, &digest) != 0) { return 0 - 1; }
+    return bayan_base64_encode_into(&digest, 20, out, cap);
+}
+
+# ── the header block, read through [u8] slices (lib/ws_server.cyr reads its Connection header
+# with the same three) ──
+
+# Whether the n bytes at p are `lit`, a letter's case aside (ASCII).
+fn _ws_is(p, n, lit): bool {
+    if (n != strlen(lit)) { return false; }
+    var a: [u8] = 0;
+    slice_set(&a, p, n);
+    var b: [u8] = 0;
+    slice_set(&b, lit, n);
+    var i = 0;
+    while (i < n) {
+        var x = a[i];
+        var y = b[i];
+        if (x >= 65 && x <= 90) { x += 32; }
+        if (y >= 65 && y <= 90) { y += 32; }
+        if (x != y) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# Whether the comma-separated list p[0, n) (a Connection value) holds the token `tok`, in any case.
+fn _ws_has_token(p, n, tok): bool {
+    var s: [u8] = 0;
+    slice_set(&s, p, n);
+    var at = 0;
+    while (at < n) {
+        var e = at;
+        while (e < n && s[e] != 44) { e += 1; }
+        var a = at;
+        var z = e;
+        while (a < z && (s[a] == 32 || s[a] == 9)) { a += 1; }
+        while (z > a && (s[z - 1] == 32 || s[z - 1] == 9)) { z -= 1; }
+        if (_ws_is(p + a, z - a, tok)) { return true; }
+        at = e + 1;
+    }
+    return false;
+}
+
+# The header line that starts at `pos` in the block buf[0, n): its name's offset and length at f[0]
+# and f[1], its value's at f[2] and f[3] (four i64 slots; the line's CR and the SP / HTAB around the
+# value are left out, RFC 9112 §5). A line with no ':' has a name of 0 bytes. Returns the next
+# line's offset, or -1 when there is no line at `pos`: the blank line that ends the block, or its end.
+fn _ws_head_line(buf, n, pos, f): i64 {
+    var s: [u8] = 0;
+    slice_set(&s, buf, n);
+    var e = pos;
+    while (e < n && s[e] != 10) { e += 1; }
+    var next = e + 1;
+    if (e > pos && s[e - 1] == 13) { e -= 1; }
+    if (e == pos) { return 0 - 1; }
+    var c = pos;
+    while (c < e && s[c] != 58) { c += 1; }
+    var v = c + 1;
+    if (c == e) {
+        c = pos;
+        v = e;
+    }
+    while (v < e && (s[v] == 32 || s[v] == 9)) { v += 1; }
+    while (e > v && (s[e - 1] == 32 || s[e - 1] == 9)) { e -= 1; }
+    store64(f, pos);
+    store64(f + 8, c - pos);
+    store64(f + 16, v);
+    store64(f + 24, e - v);
+    return next;
+}
+
+# Whether the header block resp[0, n) answers our upgrade request as RFC 6455 §4.1 says it must:
+#   - the status line is `HTTP/1.1 101`, then a blank or the line's end;
+#   - Upgrade is `websocket` (every one, when it is repeated) and a Connection holds the token
+#     `upgrade`, in any case;
+#   - there is one Sec-WebSocket-Accept and it is the 28 bytes at `accept`: only a server that read
+#     our key, and speaks WebSocket, can send it;
+#   - there is no Sec-WebSocket-Extensions and no Sec-WebSocket-Protocol: the request asks for neither.
+fn _ws_handshake_proven(resp, n, accept): bool {
+    if (n < 13) { return false; }
+    var s: [u8] = 0;
+    slice_set(&s, resp, n);
+    if (memeq(resp, "HTTP/1.1 101", 12) != 1 || (s[12] != 32 && s[12] != 13)) { return false; }
+    var up = false;
+    var conn = false;
+    var proof = false;
+    var f: i64[4];
+    var at = _ws_head_line(resp, n, 0, &f);          # the status line
+    if (at > 0) { at = _ws_head_line(resp, n, at, &f); }
+    while (at > 0) {
+        var name = resp + load64(&f);
+        var nl = load64(&f + 8);
+        var v = resp + load64(&f + 16);
+        var vl = load64(&f + 24);
+        if (_ws_is(name, nl, "Upgrade")) {
+            if (!_ws_is(v, vl, "websocket")) { return false; }
+            up = true;
+        } elif (_ws_is(name, nl, "Connection")) {
+            if (_ws_has_token(v, vl, "upgrade")) { conn = true; }
+        } elif (_ws_is(name, nl, "Sec-WebSocket-Accept")) {
+            if (proof || vl != 28 || memeq(v, accept, 28) != 1) { return false; }
+            proof = true;
+        } elif (_ws_is(name, nl, "Sec-WebSocket-Extensions") || _ws_is(name, nl, "Sec-WebSocket-Protocol")) {
+            return false;
+        }
+        at = _ws_head_line(resp, n, at, &f);
+    }
+    return up && conn && proof;
+}
+
 # The largest response header block ws_connect reads (8 KiB, the common server limit).
 const _WS_HS_MAX = 8192;
 
@@ -140,13 +281,46 @@ fn _ws_hs_fail(ws): i64 {
     return ws;
 }
 
-# Perform WebSocket handshake on connected socket
+# Upgrade the connected socket `sock` to a WebSocket: send the request for `path` on `host`, read
+# the server's answer and check it. Returns the handle: OPEN when the server proved the handshake,
+# else CLOSED (ask ws_state; the socket is still the caller's to close, ws_close does it); 0 when the
+# handle itself could not be allocated.
+#
+# It is CLOSED, with nothing sent, when path or host holds a control byte, a blank or DEL (it would
+# split the request line or start another header) and when the kernel gives no random bytes for the
+# key. It is CLOSED when the request could not be sent whole, when the answer's header block is
+# longer than 8 KiB or never ends, and when the answer is not the one RFC 6455 §4.1 asks for: status
+# 101, `Upgrade: websocket`, a Connection with the token `upgrade`, the one Sec-WebSocket-Accept made
+# from our key, and no extension or subprotocol (we offer none).
+#
+# ⛔ Until 6.8.3 "101" at bytes 9 to 11 was the whole check: a server with no Sec-WebSocket-Accept or a
+# wrong one, `garbage! 101` and `HTTP/1.1 1015` all opened the socket. CHANGELOG [6.8.3]
 fn ws_connect(sock, path, host): i64 {
+    # The 16-byte nonce the key is made from comes from the kernel CSPRNG, and a refusal fails closed
+    # (the entropy-fallback hardening item, v6.1.36: the old /dev/urandom open could fail and send an
+    # uninitialized one).
+    var raw[16];
+    if (sys_getrandom(&raw, 16, 0) != 16) {
+        var ws = ws_new(sock);
+        if (ws == 0) { return 0; }
+        return _ws_hs_fail(ws);
+    }
+    return _ws_connect_key(sock, path, host, &raw);
+}
+
+# ws_connect with the key's 16 random bytes given at `raw`: what a test calls whose server end has
+# its answer queued before the client starts (RFC 6455's sample nonce, "the sample nonce", wants the
+# accept value s3pPLMBiTxaQ9kYGzzhZRbK+xOo=).
+fn _ws_connect_key(sock, path, host, raw): i64 {
     var ws = ws_new(sock);
     if (ws == 0) { return 0; }
+    if (_ws_target_bad(path) || _ws_target_bad(host)) { return _ws_hs_fail(ws); }
     var key[32];
+    if (bayan_base64_encode_into(raw, 16, &key, 24) != 24) { return _ws_hs_fail(ws); }
+    store8(&key + 24, 0);
+    var accept[32];
+    if (_ws_accept_value(&key, &accept, 28) != 28) { return _ws_hs_fail(ws); }
     var req = _ws_handshake_request(path, host, &key);
-    # the entropy-fallback hardening item: no entropy → fail closed
     if (req == 0) { return _ws_hs_fail(ws); }
     # v6.6.8: the whole request or nothing — a short write left the server reading half a
     # handshake. CHANGELOG [6.6.8]
@@ -173,10 +347,7 @@ fn ws_connect(sock, path, host): i64 {
         got += n;
         hend = _ws_header_end(&resp, from, got);
     }
-    var r: [u8] = 0;
-    slice_set(&r, &resp, got);
-    # 6.6.10: a header block shorter than 12 bytes cannot hold "HTTP/1.1 101". CHANGELOG [6.6.10]
-    if (hend < 12) { return _ws_hs_fail(ws); }
+    if (!_ws_handshake_proven(&resp, hend, &accept)) { return _ws_hs_fail(ws); }
     var left = got - hend;
     if (left > 0) {
         var pend = alloc(left);
@@ -186,11 +357,7 @@ fn ws_connect(sock, path, host): i64 {
         store64(ws + 40, left);
         store64(ws + 48, 0);
     }
-
-    # Check for "101" in first line
-    if (r[9] == 49 && r[10] == 48 && r[11] == 49) {
-        store64(ws + 8, WS_OPEN);
-    }
+    store64(ws + 8, WS_OPEN);
     return ws;
 }
 
@@ -217,16 +384,24 @@ fn _ws_control_too_long(opcode, len): i64 {
     return 0;
 }
 
-# 1 when a RECEIVED frame whose first header byte is `b0` and whose payload is `len` bytes breaks
-# RFC 6455 §5.5: a control frame (`b0 & 0x0F` is 8-15: CLOSE, PING, PONG, the reserved ones) that
-# is fragmented (FIN, `b0 & 0x80`, clear) or carries over 125 bytes (_ws_control_too_long). Both
-# frame readers — ws_recv_frame here and lib/ws_server.cyr's _wss_recv_header — fail the connection
-# on it as soon as the length is known, before the mask or a payload byte is read (6.7.19's a11).
-# CHANGELOG [6.7.19]
-fn _ws_control_frame_bad(b0, len): i64 {
-    if ((b0 & 0x0F) < 8) { return 0; }
-    if ((b0 & 0x80) == 0) { return 1; }
-    return _ws_control_too_long(b0, len);
+# Whether RFC 6455 forbids a RECEIVED frame: `b0` and `b1` are its first two bytes, `len` is its
+# payload's length, `want_mask` the mask bit this side must be sent (a server 1, a client 0; §5.1).
+#   - a reserved bit is set (§5.2: an extension gives one a meaning, and none is ever agreed here);
+#   - the mask bit is not want_mask;
+#   - the opcode is a reserved one, 3-7 or 0xB-0xF;
+#   - a control frame (CLOSE, PING, PONG) is fragmented (FIN clear) or over 125 bytes (§5.5).
+# Both readers, _ws_recv_header here and lib/ws_server.cyr's _wss_recv_header, end the read on it as
+# soon as the length is known: the mask and the payload are not read and nothing is answered.
+# ⛔ Until 6.8.3 only the last was looked at (6.7.19's a11). The three others were read as if they said
+# nothing: a compressed message (RSV1) came back as TEXT holding its compressed bytes.
+# CHANGELOG [6.7.19], [6.8.3]
+fn _ws_frame_bad(b0, b1, len, want_mask): bool {
+    if ((b0 & 0x70) != 0) { return true; }
+    if ((b1 >> 7) != want_mask) { return true; }
+    var op = b0 & 0x0F;
+    if (op > WS_OP_PONG || (op > WS_OP_BINARY && op < WS_OP_CLOSE)) { return true; }
+    if (op < WS_OP_CLOSE) { return false; }
+    return (b0 & 0x80) == 0 || _ws_control_too_long(op, len) == 1;
 }
 
 # Send a WebSocket frame. Returns len (0 for an empty frame such as a ping), -22 (EINVAL) for a
@@ -332,9 +507,10 @@ fn ws_ping(ws): i64 {
     return _ws_send_frame(ws, WS_OP_PING, "", 0);
 }
 
-# Largest incoming frame payload ws_recv_frame accepts, in bytes (16 MiB). A frame declaring
-# more is refused and the connection marked CLOSED. Raise it before receiving if a peer
-# legitimately sends larger messages; it bounds what a peer can make this process allocate.
+# Largest incoming frame payload ws_recv_frame accepts, in bytes (16 MiB), and the largest message
+# ws_recv joins from its parts (6.8.3). More is refused and the connection marked CLOSED. Raise it
+# before receiving if a peer legitimately sends larger messages; it bounds what a peer can make this
+# process allocate.
 var WS_RECV_MAX_PAYLOAD = 16777216;
 
 # Read EXACTLY n bytes into buf. Returns 0, or -1 on EOF / a read error (EINTR is retried).
@@ -386,108 +562,91 @@ fn _ws_recv_fail(ws): i64 {
     return 0;
 }
 
+# Read the next frame's header from `ws` into h (two i64 slots): h[0] the opcode, h[1] the payload's
+# length; ws_frame_fin answers its FIN bit from then on. Returns 0, or -1 on EOF, a read error, a
+# length over WS_RECV_MAX_PAYLOAD or a frame RFC 6455 forbids (_ws_frame_bad): the caller then ends the
+# connection. A server's frames carry no mask, so the payload is next on the stream.
+#
+# 6.7.18 (D1): every header byte is read through a fn-local [u8] slice of exactly the bytes
+# received, the extended lengths through slice_get_be — checked in every build, so a bound this fn
+# gets wrong is `slice bounds violation`, never a read past the frame. CHANGELOG [6.7.18]
+#
+# ⛔ CYRIUS-2026-0011 (6.6.10). The extended-length and payload reads were single unchecked
+# sys_read calls: a short read (routine for any frame larger than one TCP segment) left stale
+# stack bytes as the length, and the payload was reported complete when it was not. The 64-bit
+# length dropped its high 32 bits, and `alloc(plen + 1)` took the peer's length unchecked — so a
+# remote peer chose the allocation size, and a failed alloc was written through at
+# `payload + plen`. Every read is now exact, a 64-bit length with any of its top 32 bits set
+# (RFC 6455 §5.2 requires the MSB to be 0; nothing that large fits the cap) or above the cap is
+# refused, and the allocation is checked. Pinned by
+# tests/tcyr/stdlib/ws_recv_frame_short_reads.tcyr. CHANGELOG [6.6.10]
+fn _ws_recv_header(ws, h): i64 {
+    var hdr[2];
+    if (_ws_recv_ws(ws, &hdr, 2) != 0) { return 0 - 1; }
+    var b: [u8] = 0;
+    slice_set(&b, &hdr, 2);
+    var len = b[1] & 0x7F;
+    var ext[8];
+    var e: [u8] = 0;
+    if (len == 126) {
+        if (_ws_recv_ws(ws, &ext, 2) != 0) { return 0 - 1; }
+        slice_set(&e, &ext, 2);
+        len = slice_get_be(&e, 0, 2);
+    } elif (len == 127) {
+        if (_ws_recv_ws(ws, &ext, 8) != 0) { return 0 - 1; }
+        slice_set(&e, &ext, 8);
+        if (slice_get_be(&e, 0, 4) != 0) { return 0 - 1; }
+        len = slice_get_be(&e, 4, 4);
+    }
+    if (len > WS_RECV_MAX_PAYLOAD || _ws_frame_bad(b[0], b[1], len, 0)) { return 0 - 1; }
+    store64(ws + 24, b[0] >> 7);
+    store64(h, b[0] & 0x0F);
+    store64(h + 8, len);
+    return 0;
+}
+
+# What a control frame is answered with: a PING with a PONG echoing its payload, a CLOSE with an empty
+# CLOSE and the state CLOSED; a PONG with nothing.
+fn _ws_answer(ws, opcode, payload, len): i64 {
+    if (opcode == WS_OP_PING) { _ws_send_frame(ws, WS_OP_PONG, payload, len); }
+    if (opcode == WS_OP_CLOSE) {
+        _ws_send_frame(ws, WS_OP_CLOSE, "", 0);
+        store64(ws + 8, WS_CLOSED);
+    }
+    return 0;
+}
+
 # Receive a WebSocket frame, returns payload pointer (caller must check opcode)
-# Sets opcode_out to the frame opcode and len_out to the payload length. Returns 0, with
-# len_out 0 and the connection CLOSED, on EOF, a read error, a short frame, a length above
-# WS_RECV_MAX_PAYLOAD, a control frame RFC 6455 §5.5 forbids (one over 125 bytes, or fragmented:
-# FIN clear), or a failed allocation.
+# Sets opcode_out to the frame opcode and len_out to the payload length; ws_frame_fin says whether
+# the frame ends its message. Returns 0, with len_out 0, the connection CLOSED and opcode_out not to
+# be read (a refused frame leaves it as it was; through 6.8.2 it held that frame's opcode), on EOF, a
+# read error, a short frame, a length above WS_RECV_MAX_PAYLOAD, a failed allocation, or a frame RFC
+# 6455 forbids: a reserved bit, a masked frame (a server masks none), an opcode 3-7 or 0xB-0xF, a
+# control frame over 125 bytes or with FIN clear. A forbidden frame ends the connection as soon as its
+# length is read — its payload is never read — and gets no pong or close (_ws_frame_bad; 6.7.19's a11,
+# 6.8.3's a2). CHANGELOG [6.7.19], [6.8.3]
 #
 # A PING is answered with a PONG echoing its payload, and a CLOSE with an empty CLOSE.
-#
-# ⛔ 6.7.19 (a11): a control frame over 125 bytes or with FIN clear was returned as a valid frame
-# and the connection left OPEN (a fragmented PING was even answered). It now fails the connection
-# as soon as its length is read — the mask and the payload are never read — and gets no pong or
-# close (_ws_control_frame_bad). CHANGELOG [6.7.19]
 #
 # ⚠ It blocks until a frame arrives. A socket-level receive timeout (sock_set_recv_timeout,
 # SO_RCVTIMEO) that expires is a READ ERROR here and ends the connection, even before a frame's
 # first byte (on Windows the socket is in an indeterminate state after one, so that is the only
 # portable answer). A bounded wait for the next frame is ws_recv_frame_timeout, which waits for
 # readiness first and reads nothing when the time passes. CHANGELOG [6.7.19]
-#
-# ⛔ CYRIUS-2026-0011 (6.6.10). The extended-length, mask and payload reads were single unchecked
-# sys_read calls: a short read (routine for any frame larger than one TCP segment) left stale
-# stack bytes as the length or mask, and the payload was reported complete when it was not.
-# The 64-bit length dropped its high 32 bits, and `alloc(plen + 1)` took the peer's length
-# unchecked — so a remote peer chose the allocation size, and a failed alloc was written through
-# at `payload + plen`. Every read is now exact, a 64-bit length with any of its top 32 bits set
-# (RFC 6455 §5.2 requires the MSB to be 0; nothing that large fits the cap) or above the cap is
-# refused, and the allocation is checked. Pinned by
-# tests/tcyr/stdlib/ws_recv_frame_short_reads.tcyr. CHANGELOG [6.6.10]
 fn ws_recv_frame(ws, opcode_out, len_out): i64 {
     store64(len_out, 0);
     if (ws_state(ws) != WS_OPEN) { return 0; }
-    # 6.7.18 (D1): every header byte and every payload byte is read through a fn-local [u8] slice
-    # of exactly the bytes received, the extended lengths through slice_get_be — checked in every
-    # build, so a bound this fn gets wrong is `slice bounds violation`, never a read past the frame.
-    # CHANGELOG [6.7.18]
-    var hdr[2];
-    if (_ws_recv_ws(ws, &hdr, 2) != 0) { return _ws_recv_fail(ws); }
-    var h: [u8] = 0;
-    slice_set(&h, &hdr, 2);
-
-    var opcode = h[0] & 0x0F;
+    var h: i64[2];
+    if (_ws_recv_header(ws, &h) != 0) { return _ws_recv_fail(ws); }
+    var opcode = load64(&h);
+    var plen = load64(&h + 8);
     store64(opcode_out, opcode);
-    var masked = (h[1] >> 7) & 1;
-    var plen = h[1] & 0x7F;
-
-    var ext[8];
-    var e: [u8] = 0;
-    if (plen == 126) {
-        if (_ws_recv_ws(ws, &ext, 2) != 0) { return _ws_recv_fail(ws); }
-        slice_set(&e, &ext, 2);
-        plen = slice_get_be(&e, 0, 2);
-    } elif (plen == 127) {
-        if (_ws_recv_ws(ws, &ext, 8) != 0) { return _ws_recv_fail(ws); }
-        slice_set(&e, &ext, 8);
-        if (slice_get_be(&e, 0, 4) != 0) { return _ws_recv_fail(ws); }
-        plen = slice_get_be(&e, 4, 4);
-    }
-    if (plen > WS_RECV_MAX_PAYLOAD) { return _ws_recv_fail(ws); }
-    if (_ws_control_frame_bad(h[0], plen) == 1) { return _ws_recv_fail(ws); }   # 6.7.19's a11
-
-    # Read mask if present
-    var mask = 0;
-    if (masked == 1) {
-        var mk[4];
-        if (_ws_recv_ws(ws, &mk, 4) != 0) { return _ws_recv_fail(ws); }
-        var m: [u8] = 0;
-        slice_set(&m, &mk, 4);
-        mask = m[0] | (m[1] << 8) | (m[2] << 16) | (m[3] << 24);
-    }
-
-    # Read payload
     var payload = alloc(plen + 1);
     if (payload == 0) { return _ws_recv_fail(ws); }
-    if (plen > 0) {
-        if (_ws_recv_ws(ws, payload, plen) != 0) { return _ws_recv_fail(ws); }
-    }
-
-    # Unmask if needed
-    if (masked == 1) {
-        var p: [u8] = 0;
-        slice_set(&p, payload, plen);
-        var i = 0;
-        while (i < plen) {
-            var mb = (mask >> ((i % 4) * 8)) & 0xFF;
-            p[i] = p[i] ^ mb;
-            i += 1;
-        }
-    }
+    if (_ws_recv_ws(ws, payload, plen) != 0) { return _ws_recv_fail(ws); }
     store8(payload + plen, 0);
     store64(len_out, plen);
-
-    # Auto-respond to ping with pong
-    if (opcode == WS_OP_PING) {
-        _ws_send_frame(ws, WS_OP_PONG, payload, plen);
-    }
-
-    # Handle close
-    if (opcode == WS_OP_CLOSE) {
-        _ws_send_frame(ws, WS_OP_CLOSE, "", 0);
-        store64(ws + 8, WS_CLOSED);
-    }
-
+    _ws_answer(ws, opcode, payload, plen);
     return payload;
 }
 
@@ -498,10 +657,10 @@ fn ws_recv_frame(ws, opcode_out, len_out): i64 {
 # ws_recv_frame leaves it); WS_RECV_TIMEOUT returns 0 with nothing read and the connection still
 # OPEN, so the next call reads the frame that arrives later; WS_RECV_CLOSED returns 0 when the
 # connection was not OPEN or ended while the frame was read (a frame that stops part-way, or one
-# ws_recv_frame refuses — a control frame over 125 bytes or fragmented among them, 6.7.19 — stays
-# fatal: the stream position is lost); WS_RECV_ERROR returns 0 with the state unchanged when the
-# wait itself failed (an agnos kernel before 1.57.18 has none). Bytes ws_connect read past the 101 are a frame
-# already there: no wait. len_out is 0 unless a frame is returned.
+# ws_recv_frame refuses, stays fatal: the stream position is lost); WS_RECV_ERROR returns 0 with the
+# state unchanged when the wait itself failed (an agnos kernel before 1.57.18 has none). Bytes
+# ws_connect read past the 101 are a frame already there: no wait. len_out is 0 unless a frame is
+# returned.
 #
 # ⛔ 6.7.19 (yantra 1.2.1's filing,
 # issues/archived/2026-12-06-ws-read-timeout-between-frames-closes-the-connection.md): a client that bounded
@@ -535,15 +694,114 @@ fn ws_recv_frame_timeout(ws, ms, opcode_out, len_out, status_out): i64 {
     return p;
 }
 
-# Receive text message (convenience — returns string or 0)
-fn ws_recv(ws): i64 {
-    var opcode[8];
-    var len[8];
-    var data = ws_recv_frame(ws, &opcode, &len);
-    if (data == 0) { return 0; }
-    if (load64(&opcode) == WS_OP_TEXT) { return data; }
-    if (load64(&opcode) == WS_OP_BINARY) { return data; }
+# ── a message sent in parts (6.8.3) ──
+# lib/ws_server.cyr's ws_server_recv gathers with these three too. The parts go into one
+# lib/freelist.cyr block that doubles, and the whole message is copied once into the allocation the
+# caller gets. alloc() memory is never given back, so an allocation for each part would let a peer that
+# sends a message one byte at a time fill the heap. `m` is three i64 slots, 0 before the first part:
+# the block, its size, the bytes in it.
+
+# Room for a part of n bytes after those gathered: its address, or 0 when the block is refused. The n
+# bytes count as gathered from here on. (cx has no block to give: a message in parts ends there.)
+fn _ws_parts_room(m, n): i64 {
+    var buf = load64(m);
+    var cap = load64(m + 8);
+    var len = load64(m + 16);
+    if (buf == 0 || len + n > cap) {
+        if (cap == 0) { cap = 256; }
+        while (cap < len + n) { cap = cap * 2; }
+        var grown = fl_alloc(cap);
+        if (grown == 0) { return 0; }
+        if (len > 0) { memcpy(grown, buf, len); }
+        fl_free(buf);
+        buf = grown;
+        store64(m, buf);
+        store64(m + 8, cap);
+    }
+    store64(m + 16, len + n);
+    return buf + len;
+}
+
+# Give the block back. Nothing when there is none.
+fn _ws_parts_drop(m): i64 {
+    fl_free(load64(m));
+    store64(m, 0);
     return 0;
+}
+
+# The gathered message in an allocation of its own, NUL-terminated, or 0 when that is refused. The
+# block is given back either way.
+fn _ws_parts_join(m): i64 {
+    var len = load64(m + 16);
+    var msg = alloc(len + 1);
+    if (msg != 0) {
+        memcpy(msg, load64(m), len);
+        store8(msg + len, 0);
+    }
+    _ws_parts_drop(m);
+    return msg;
+}
+
+# The stack buffer ws_recv reads a control frame into (RFC 6455 §5.5: 125 bytes at most).
+const _WS_CBUF = 128;
+
+# Receive the next message: the payload of a TEXT or BINARY message, NUL-terminated, and whole however
+# many frames it came in. A PING between the parts is answered and a PONG passed over.
+#
+# Returns 0 when there is no message:
+#   - the connection still OPEN (ws_state): a PING (answered) or a PONG came between two messages.
+#     Call again;
+#   - the connection CLOSED: a CLOSE came (answered), the peer closed, a read failed or timed out, the
+#     message passed WS_RECV_MAX_PAYLOAD, an allocation was refused, or the peer broke RFC 6455: a frame
+#     ws_recv_frame refuses, a CONTINUATION with no message begun, a new TEXT or BINARY inside one
+#     (§5.4). The parts read so far are dropped.
+# For the length of a BINARY message, or the pieces as they come, read frames: ws_recv_frame and
+# ws_frame_fin.
+#
+# ⛔ Until 6.8.3 each frame was returned as a message: "hel" + "lo" gave "hel", then 0 for the
+# CONTINUATION, with the connection OPEN — the rest of the text was lost. CHANGELOG [6.8.3]
+fn ws_recv(ws): i64 {
+    if (ws_state(ws) != WS_OPEN) { return 0; }
+    var h: i64[2];
+    var cbuf[_WS_CBUF];
+    var m: i64[3];
+    memset(&m, 0, 24);
+    var begun = 0;                      # 1 between a message's first part and its last
+    loop {
+        if (_ws_recv_header(ws, &h) != 0) { break; }
+        var op = load64(&h);
+        var n = load64(&h + 8);
+        if (op >= WS_OP_CLOSE) {
+            if (n > 125) { break; }     # _ws_recv_header refuses it; cbuf's own bound
+            if (_ws_recv_ws(ws, &cbuf, n) != 0) { break; }
+            _ws_answer(ws, op, &cbuf, n);
+            if (begun == 1 && op != WS_OP_CLOSE) { continue; }
+            _ws_parts_drop(&m);
+            return 0;
+        }
+        if (op == WS_OP_CONTINUATION && begun == 0) { break; }
+        if (op != WS_OP_CONTINUATION && begun == 1) { break; }
+        if (begun == 0 && ws_frame_fin(ws) == 1) {
+            # The whole message in one frame: read straight into what the caller gets.
+            var whole = alloc(n + 1);
+            if (whole == 0) { break; }
+            if (_ws_recv_ws(ws, whole, n) != 0) { break; }
+            store8(whole + n, 0);
+            return whole;
+        }
+        begun = 1;
+        if (load64(&m + 16) + n > WS_RECV_MAX_PAYLOAD) { break; }
+        var part = _ws_parts_room(&m, n);
+        if (part == 0) { break; }
+        if (_ws_recv_ws(ws, part, n) != 0) { break; }
+        if (ws_frame_fin(ws) == 1) {
+            var msg = _ws_parts_join(&m);
+            if (msg == 0) { break; }
+            return msg;
+        }
+    }
+    _ws_parts_drop(&m);
+    return _ws_recv_fail(ws);
 }
 
 # Close WebSocket connection. Closes the socket too — the caller must not close ws_fd(ws) again.

@@ -8,7 +8,9 @@
 # a bad URL (CYRIUS-2026-0010). Every socket is closed with net.cyr's sock_close: on Windows it is a
 # Winsock SOCKET, which sys_close (CloseHandle there) does not close (6.6.11). Every call is bounded
 # by HTTP_IDLE_TIMEOUT_MS (5 s per wait) and HTTP_TIMEOUT_MS (30 s for the whole call) — 6.7.18,
-# CYRIUS-2026-0049; see their definitions.
+# CYRIUS-2026-0049; see their definitions. What a call answers is a whole response of at most 64 KiB,
+# or a failure (6.8.3), never a part of one. Only a response with no Content-Length is ended by the close
+# of the connection, and cannot say whether it was done.
 
 # v5.8.31: Result-returning *_r variant (`http_get_r`) for typed
 # error returns. Also v5.8.31 fixes a long-standing bug in the
@@ -196,8 +198,9 @@ fn _http_prepare(host, port, path, slot, dl = 0): i64 {
 # response — and HTTP_TIMEOUT_MS the whole call, its name lookup included (6.7.22), so a server that
 # never answers ends the call after 5 s and one that dribbles a byte at a time after 30 s. A call
 # that runs out of either is a failure (HTTP_ERROR, Err(HttpNetErr)), never a truncated response
-# returned as complete. 0 disables that bound (both 0: the pre-6.7.18 behaviour, where a peer could hold the call for
-# ever). Read once per call: set them before calling, e.g. lower both when fetching untrusted URLs.
+# returned as complete (nor is any other response cut short: _http_read_whole). 0 disables that bound
+# (both 0: the pre-6.7.18 behaviour, where a peer could hold the call for ever). Read once per call:
+# set them before calling, e.g. lower both when fetching untrusted URLs.
 # ⛔ WHY. The three calls connected and read with no deadline and kept the socket private, so a
 # server that accepted and stayed silent pinned the fetching thread for ever, with no way for the
 # caller to bound it — the client-side slowloris (the TLS stack's CYRIUS-2026-0017). CHANGELOG [6.7.18]
@@ -229,9 +232,10 @@ fn _http_wait_ms(dl): i64 {
 # cannot be made (cx and an agnos kernel before 1.57.18 have none: -38; no memory or no epoll instance
 # for it: -12) the socket's own timeout bounds the next call instead, and this answers true.
 # ⛔ Every failed wait, not -38 alone: after a -12 the read was bounded by nothing. CHANGELOG [6.7.22]
+# ⛔ A wait that a signal interrupts goes on for what is left of `ms` (_net_wait_ms). It started over with the whole
+# `ms`, so under a signal that repeats faster (an interval timer) neither deadline ended the call. CHANGELOG [6.8.3]
 fn _http_wait(fd, want_write, ms): bool {
-    var r = fd_wait_ready(fd, want_write, ms);
-    while (r == 0 - 4) { r = fd_wait_ready(fd, want_write, ms); }   # EINTR: wait again
+    var r = _net_wait_ms(fd, want_write, ms);
     if (r == 0) { return false; }
     if (r < 0) {
         if (want_write == 0) { sock_set_recv_timeout(fd, ms / 1000, (ms % 1000) * 1000); }
@@ -240,11 +244,136 @@ fn _http_wait(fd, want_write, ms): bool {
     return true;
 }
 
-# Connect to addr:port, send the NUL-terminated request `req`, and read the response into a 64 KiB
-# buffer from allocator `a` (0: alloc), under the deadlines above. Returns (the bytes read, the
-# buffer): the read ends at EOF, at 64 KiB, or at a read error after the connect; (-1, 0) when
-# there is no socket, the connect or the send failed, or a deadline passed; (-2, 0) when the buffer
-# was refused. One body for http_get / http_get_r / http_get_a, which open-coded it three times.
+# The most bytes of one response, status line and headers included: the receive buffer's size.
+const _HTTP_RESP_CAP = 65536;
+
+# Where the body starts in the response buf[0, len): after its first blank line (CR LF CR LF), or -1
+# while there is none. No blank line starts before `from`, which the caller has searched.
+fn _http_head_end(buf, from, len): i64 {
+    var r: [u8] = 0;
+    slice_set(&r, buf, len);
+    var p = from;
+    if (p < 0) { p = 0; }
+    while (p + 4 <= len) {
+        if (r[p] == 13 && r[p + 1] == 10 && r[p + 2] == 13 && r[p + 3] == 10) { return p + 4; }
+        p += 1;
+    }
+    return 0 - 1;
+}
+
+# The Content-Length of the header block buf[0, len), which ends with its blank line: the number, held
+# at 2^40 (more than any buffer here); -1 when no header has that name (in any case); -2 when one is not
+# a decimal number alone on its line, blanks around it aside, or when two differ. CHANGELOG [6.8.3]
+fn _http_content_length(buf, len): i64 {
+    var r: [u8] = 0;
+    slice_set(&r, buf, len);
+    var name: [u8] = 0;
+    slice_set(&name, "content-length", 14);
+    var found = 0 - 1;
+    var p = 0;
+    while (p < len) {
+        # p is on a line's first byte: is the line this header?
+        var k = 0;
+        var same = 1;
+        while (k < 14 && p < len && same == 1) {
+            var c = r[p];
+            if (c >= 65 && c <= 90) { c += 32; }
+            if (c == name[k]) { k += 1; p += 1; }
+            else { same = 0; }
+        }
+        if (k == 14) {
+            while (p < len && (r[p] == 32 || r[p] == 9)) { p += 1; }
+            if (p < len && r[p] == 58) {
+                p += 1;
+                while (p < len && (r[p] == 32 || r[p] == 9)) { p += 1; }
+                var v = 0;
+                var digits = 0;
+                while (p < len && r[p] >= 48 && r[p] <= 57) {
+                    v = v * 10 + (r[p] - 48);
+                    if (v > 0x10000000000) { v = 0x10000000000; }
+                    digits += 1;
+                    p += 1;
+                }
+                while (p < len && (r[p] == 32 || r[p] == 9)) { p += 1; }
+                if (p < len && r[p] == 13) { p += 1; }
+                if (digits == 0 || p >= len || r[p] != 10) { return 0 - 2; }
+                # a line that starts with a blank goes on with the value
+                if (p + 1 < len && (r[p + 1] == 32 || r[p + 1] == 9)) { return 0 - 2; }
+                if (found >= 0 && found != v) { return 0 - 2; }
+                found = v;
+            }
+        }
+        while (p < len && r[p] != 10) { p += 1; }
+        p += 1;
+    }
+    return found;
+}
+
+# How many bytes the response is whose status line and headers are buf[0, hend), the body included: -1
+# when only the end of the connection ends it (no Content-Length), -2 when its Content-Length is no number,
+# or two differ (_http_content_length). A 1xx, a 204 and a 304 have no body, whatever the header says
+# (RFC 9112 6.3).
+fn _http_whole_len(buf, hend): i64 {
+    var head[32];
+    var st = load64(_http_parse_into(&head, buf, hend));
+    if (st == 204 || st == 304 || (st >= 100 && st < 200)) { return hend; }
+    var clen = _http_content_length(buf, hend);
+    if (clen < 0) { return clen; }
+    return hend + clen;
+}
+
+# Read the response on socket `fd` into `rbuf` (_HTTP_RESP_CAP bytes) under the deadlines above, until
+# it is WHOLE: at its Content-Length, at its blank line when it has no body, or at the end of the
+# connection when it says no length. Returns its length (bytes sent past Content-Length are not counted);
+# -1 when it was cut short: the connection ended before the blank line or before Content-Length was met,
+# a read failed, a deadline passed, or its Content-Length is no number, or two that differ; -3 when it does
+# not fit.
+# ⛔ WHY. The read ended at EOF, at a read error or at 64 KiB, whichever came first, and all three were a
+# response: 10 bytes of a 100-byte body, or the first 64 KiB of a 100,000-byte one, were status 200 and
+# Ok. And a server that kept the connection open after its whole body made the call fail at the idle
+# bound. CHANGELOG [6.8.3]
+fn _http_read_whole(fd, rbuf, dl): i64 {
+    var total = 0;
+    var hend = 0 - 1;               # where the body starts, once the blank line is in
+    var whole = 0 - 1;              # the response's length, once its headers have said
+    var past[8];                    # the byte that would not fit
+    loop {
+        var ms = _http_wait_ms(dl);
+        if (ms == 0) { return 0 - 1; }
+        if (ms > 0 && !_http_wait(fd, 0, ms)) { return 0 - 1; }
+        # A full buffer reads one byte more: a response of exactly its size ends here, a longer one does not.
+        var at = rbuf + total;
+        var room = _HTTP_RESP_CAP - total;
+        if (room == 0) { at = &past; room = 1; }
+        var rd_r_tag, rd_r = sock_recv(fd, at, room);
+        if (is_err_result(rd_r_tag) == 1) {
+            if (rd_r == 4) { continue; }            # EINTR: a signal is no failure of the connection
+            return 0 - 1;
+        }
+        if (rd_r <= 0) {
+            if (hend >= 0 && whole < 0) { return total; }
+            return 0 - 1;
+        }
+        if (total == _HTTP_RESP_CAP) { return 0 - 3; }
+        var from = total - 3;       # the blank line may have begun in the bytes before
+        total += rd_r;
+        if (hend < 0) {
+            hend = _http_head_end(rbuf, from, total);
+            if (hend >= 0) {
+                whole = _http_whole_len(rbuf, hend);
+                if (whole == 0 - 2) { return 0 - 1; }
+                if (whole > _HTTP_RESP_CAP) { return 0 - 3; }
+            }
+        }
+        if (whole >= 0 && total >= whole) { return whole; }
+    }
+}
+
+# Connect to addr:port, send the NUL-terminated request `req`, and read the whole response into a 64 KiB
+# buffer from allocator `a` (0: alloc), under the deadlines above. Returns (its length, the buffer);
+# (-1, 0) when there is no socket, the connect or the send failed, a deadline passed, or the response was
+# cut short; (-2, 0) when the buffer was refused; (-3, 0) when the response does not fit it
+# (_http_read_whole). One body for http_get / http_get_r / http_get_a, which open-coded it three times.
 fn _http_exchange(a, addr, port, req, dl): (i64, i64) {
     var fd_r_tag, fd_r = tcp_socket();
     if (is_err_result(fd_r_tag) == 1) { return (0 - 1, 0); }
@@ -267,26 +396,12 @@ fn _http_exchange(a, addr, port, req, dl): (i64, i64) {
     if (ms > 0) { sock_set_send_timeout(fd, ms / 1000, (ms % 1000) * 1000); }
     if (sock_send_all(fd, req, qlen) != qlen) { sock_close(fd); return (0 - 1, 0); }
     var rbuf = 0;
-    if (a == 0) { rbuf = alloc(65536); }
-    else { rbuf = alloc_via(a, 65536); }
+    if (a == 0) { rbuf = alloc(_HTTP_RESP_CAP); }
+    else { rbuf = alloc_via(a, _HTTP_RESP_CAP); }
     if (rbuf == 0) { sock_close(fd); return (0 - 2, 0); }
-    var total = 0;
-    loop {
-        ms = _http_wait_ms(dl);
-        if (ms == 0) { sock_close(fd); return (0 - 1, 0); }
-        if (ms > 0 && !_http_wait(fd, 0, ms)) { sock_close(fd); return (0 - 1, 0); }
-        var rd_r_tag, rd_r = sock_recv(fd, rbuf + total, 65536 - total);
-        if (is_err_result(rd_r_tag) == 1) {
-            # Where the socket's own timeout bounded the read (no wait), its expiry (EAGAIN) is a
-            # deadline that passed, not the end of the response.
-            if (ms > 0 && (rd_r == _NET_EAGAIN || _http_wait_ms(dl) == 0)) { sock_close(fd); return (0 - 1, 0); }
-            break;
-        }
-        if (rd_r <= 0) { break; }
-        total += rd_r;
-        if (total >= 65536) { break; }
-    }
+    var total = _http_read_whole(fd, rbuf, dl);
     sock_close(fd);
+    if (total < 0) { return (total, 0); }
     return (total, rbuf);
 }
 
@@ -369,9 +484,10 @@ fn _http_err_resp(a): i64 {
 # that does not resolve before any socket — v6.6.9), then the exchange with allocator `a`
 # (_http_exchange, under HTTP_IDLE_TIMEOUT_MS / HTTP_TIMEOUT_MS — CYRIUS-2026-0049). Returns (rc,
 # the bytes read, the buffer): rc 0 read; 1 a malformed, unsafe or over-long URL; 2 a host that
-# does not resolve; 3 no socket, a failed connect or send, or a deadline that passed; 4 the
-# receive buffer was refused. The three callers open-coded it, each with a 16-byte heap slot for
-# _http_prepare's results that is now on the stack. CHANGELOG [6.7.18]
+# does not resolve; 3 no socket, a failed connect or send, a deadline that passed, or a response cut
+# short; 4 the receive buffer was refused; 5 the response does not fit it (6.8.3). The three callers
+# open-coded it, each with a 16-byte heap slot for _http_prepare's results that is now on the stack.
+# CHANGELOG [6.7.18]
 fn _http_fetch(a, url): (i64, i64, i64) {
     var parsed = _http_parse_url(url);
     if (parsed == 0) { return (1, 0, 0); }
@@ -382,6 +498,7 @@ fn _http_fetch(a, url): (i64, i64, i64) {
     if (prep != 0) { return (prep, 0, 0); }
     var total, rbuf = _http_exchange(a, load64(&slot + 8), port, load64(&slot), dl);
     if (total == 0 - 2) { return (4, 0, 0); }
+    if (total == 0 - 3) { return (5, 0, 0); }
     if (total < 0) { return (3, 0, 0); }
     return (0, total, rbuf);
 }
@@ -389,9 +506,12 @@ fn _http_fetch(a, url): (i64, i64, i64) {
 # HTTP GET request. Returns response struct {status, body_ptr, body_len}.
 # On malformed or unsafe URL (CRLF injection, empty host, out-of-range
 # port, embedded whitespace, a request over _HTTP_REQ_CAP bytes), a host
-# that does not resolve, a network failure, or a deadline that passed
-# (HTTP_IDLE_TIMEOUT_MS / HTTP_TIMEOUT_MS, 6.7.18), returns a response with
+# that does not resolve, a network failure, a deadline that passed
+# (HTTP_IDLE_TIMEOUT_MS / HTTP_TIMEOUT_MS, 6.7.18), or a response that was cut
+# short or is over 64 KiB, headers included (6.8.3), returns a response with
 # status == HTTP_ERROR so callers can fail fast without a separate validator.
+# So a 200 comes with its whole body; only a response with no Content-Length
+# cannot say so, whose body is what came before the server closed.
 fn http_get(url): i64 {
     var rc, total, rbuf = _http_fetch(0, url);
     if (rc == 4) { return 0; }
@@ -403,12 +523,13 @@ fn http_get(url): i64 {
 # HttpError variants instead of the back-compat HTTP_ERROR sentinel
 # in resp.status. Bad URL (or a request over _HTTP_REQ_CAP bytes) →
 # Err(HttpBadUrl); a host that does not resolve, a net.cyr Err in
-# tcp_socket / the connect / the send, or a deadline that passed (6.7.18) →
-# Err(HttpNetErr); 2xx response → Ok(resp); non-2xx → Err(HttpNon2xx).
+# tcp_socket / the connect / the send, a deadline that passed (6.7.18), or a
+# response cut short (6.8.3) → Err(HttpNetErr); one over 64 KiB, or memory
+# refused → Err(HttpOther); 2xx response → Ok(resp); non-2xx → Err(HttpNon2xx).
 fn http_get_r(url) : Result {
     var rc, total, rbuf = _http_fetch(0, url);
     if (rc == 1) { return Err(HttpBadUrl); }                  # v6.6.9: over-long (CYRIUS-2026-0010)
-    if (rc == 4) { return Err(HttpOther); }
+    if (rc == 4 || rc == 5) { return Err(HttpOther); }
     if (rc != 0) { return Err(HttpNetErr); }                  # unresolved, or CYRIUS-2026-0049
     var resp = _http_parse_response(rbuf, total);
     # 6.7.18: a refused response struct is Err(HttpOther) — it was read through (load64(0)).
@@ -426,7 +547,8 @@ fn http_get_r(url) : Result {
 # on default_alloc — those are smaller, bounded, and shared between
 # requests in the typical per-request-arena pattern. Returns the
 # response struct (status / body / body_len); status == HTTP_ERROR
-# on bad URL / net failure / OOM (caller checks via http_status).
+# on bad URL / net failure / a response cut short or over 64 KiB (caller
+# checks via http_status); 0 when the buffer was refused.
 #
 # Per-request-arena pattern (cyrius idiom for HTTP):
 #   var req_arena = arena_allocator(96 * 1024);   # 96KB headroom

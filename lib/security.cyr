@@ -1,36 +1,50 @@
-# security.cyr — Linux landlock unprivileged sandboxing
+# security.cyr — Landlock, Linux's sandbox a process puts itself in
 #
-# Landlock (Linux 5.13+) lets a process voluntarily restrict
-# its own filesystem access without needing root or capability
-# privileges. Once a ruleset is applied via
-# sys_landlock_restrict_self, the calling thread (and its
-# children, by clone(2) inheritance) can no longer access
-# resources outside the ruleset — and cannot relax the
-# restriction. Use it for daemon hardening, sandbox-first CLI
-# tools, or zero-trust execution paths.
+# Landlock (Linux 5.13 and later) lets a process take rights away from itself, without root: the files it may
+# open, the ports it may use. What it gives up stays given up, for the calling thread and every process it starts
+# from then on. Here are the constants of linux/landlock.h, all of them as of Linux 7.4, and two fns that say what
+# the running kernel has. The three calls are lib/syscalls.cyr's. CHANGELOG [5.7.35], [6.8.3]
 #
-# Three syscalls in sequence:
-#   1. sys_landlock_create_ruleset — declare which access
-#      classes the ruleset will gate, get a ruleset_fd back.
-#   2. sys_landlock_add_rule — for each path beneath the
-#      ruleset's purview, add a rule allowing the bits the
-#      caller needs.
-#   3. sys_landlock_restrict_self — apply.
+# THE STEPS, IN THIS ORDER
 #
-# Same syscall numbers on x86_64 and aarch64 (444/445/446
-# since they were added in 5.13 to the unified syscall table).
+#   1  Ask what the kernel has. 0: no Landlock, so nothing below restricts anything, and the program decides
+#      whether to go on without it.
+#          var abi = landlock_abi();
+#   2  Make a ruleset that HANDLES the rights to take away. A right that is not handled stays open to the program,
+#      and a right the kernel does not know is refused (-22), so handle what landlock_fs_rights(abi) answers.
+#          var attr: i64[1];
+#          attr[0] = landlock_fs_rights(abi);
+#          var rs = sys_landlock_create_ruleset(&attr, 8, 0);
+#   3  Give back what the program needs, one rule for each directory (or file) and everything beneath it. A rule
+#      may allow handled rights alone (else -22), and the descriptor may be closed after the call.
+#          var rule[12];
+#          store64(&rule, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+#          store32(&rule + 8, sys_open("/usr", 0x280000, 0));      # O_PATH | O_CLOEXEC
+#          sys_landlock_add_rule(rs, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
+#   4  Give up new privileges, then enter the ruleset.
+#      ⛔ Without PR_SET_NO_NEW_PRIVS (38) the last call is -1, EPERM, unless the process is privileged
+#      (CAP_SYS_ADMIN), and a program that does not look at its answer runs on with every right it had.
+#          sys_prctl(38, 1, 0, 0, 0);
+#          sys_landlock_restrict_self(rs, 0);
 #
-# Added v5.7.35 (agnosys security-surfaced).
+# Read every answer: each step is 0 (step 2: a descriptor) or a negative errno. A file that is already open stays
+# open, with the rights it was opened with. Other threads that are already running are not restricted: enter the
+# ruleset before the first one starts, or pass LANDLOCK_RESTRICT_SELF_TSYNC (ABI 8). Landlock does not judge chdir,
+# stat, chmod, chown or access.
+#
+# THE ATTRIBUTES. Each field is a u64, but for path_beneath's descriptor. A kernel takes a longer struct than its
+# own when the rest is 0 (else -7, E2BIG), and `size` may stop after the last field a program sets:
+#   landlock_ruleset_attr       0 handled_access_fs · 8 handled_access_net (ABI 4) · 16 scoped (ABI 6) ·
+#                               24 quiet_access_fs · 32 quiet_access_net · 40 quiet_scoped (ABI 10) ·
+#                               48 handled_permissions (ABI 12)
+#   landlock_path_beneath_attr  0 allowed_access · 8 parent_fd, an s32: 12 bytes, not 16
+#   landlock_net_port_attr      0 allowed_access · 8 port, in the host's byte order: 16 bytes
+#   landlock_namespace_attr     0 permissions · 8 allowed_namespace_types · 16 quiet_namespace_types: 24 bytes
+#   landlock_capability_attr    0 permissions · 8 allowed_capabilities · 16 quiet_capabilities: 24 bytes
 
-# Filesystem access classes, as bit flags for both
-# `landlock_ruleset_attr.handled_access_fs` (which classes the
-# ruleset gates) and `landlock_path_beneath_attr.allowed_access`
-# (which subset is permitted under a specific path).
-#
-# Track upstream linux/landlock.h. Cyrius pins the 5.13 set
-# (EXECUTE through MAKE_SYM); newer kernels add bits but the
-# 5.13 surface is universally available and covers the
-# agnosys consumer.
+include "lib/syscalls.cyr"
+
+# The file rights: bits of handled_access_fs, and of a path rule's allowed_access.
 enum LandlockAccessFs {
     LANDLOCK_ACCESS_FS_EXECUTE = 1;            # 0x01
     LANDLOCK_ACCESS_FS_WRITE_FILE = 2;         # 0x02
@@ -44,12 +58,76 @@ enum LandlockAccessFs {
     LANDLOCK_ACCESS_FS_MAKE_SOCK = 512;        # 0x200
     LANDLOCK_ACCESS_FS_MAKE_FIFO = 1024;       # 0x400
     LANDLOCK_ACCESS_FS_MAKE_BLOCK = 2048;      # 0x800
-    LANDLOCK_ACCESS_FS_MAKE_SYM = 4096;        # 0x1000
+    LANDLOCK_ACCESS_FS_MAKE_SYM = 4096;        # 0x1000, the last of ABI 1
+    # Link or rename into another directory (ABI 2). A ruleset that handles any file right denies it, handled or not.
+    LANDLOCK_ACCESS_FS_REFER = 8192;           # 0x2000
+    LANDLOCK_ACCESS_FS_TRUNCATE = 16384;       # 0x4000, ABI 3: truncate, ftruncate, O_TRUNC
+    LANDLOCK_ACCESS_FS_IOCTL_DEV = 32768;      # 0x8000, ABI 5: ioctl on a device opened after
+    LANDLOCK_ACCESS_FS_RESOLVE_UNIX = 65536;   # 0x10000, ABI 9: connect to a UNIX socket by its path
 }
 
-# Rule type passed to sys_landlock_add_rule. Currently only
-# PATH_BENEATH is universally available; NET_PORT (6.7+) is
-# kernel-version-gated and not exposed here yet.
+# The port rights: bits of handled_access_net, and of a port rule's allowed_access.
+enum LandlockAccessNet {
+    LANDLOCK_ACCESS_NET_BIND_TCP = 1;          # ABI 4
+    LANDLOCK_ACCESS_NET_CONNECT_TCP = 2;       # ABI 4
+    LANDLOCK_ACCESS_NET_BIND_UDP = 4;          # ABI 10
+    LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP = 8;  # ABI 10
+}
+
+# What `scoped` keeps inside the sandbox (ABI 6): no rule gives any of it back.
+enum LandlockScope {
+    LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET = 1;   # connecting to an abstract UNIX socket made outside
+    LANDLOCK_SCOPE_SIGNAL = 2;                 # sending a signal to a process outside
+}
+
+# What handled_permissions takes away, and a namespace or capability rule gives back (ABI 12).
+enum LandlockPermission {
+    LANDLOCK_PERMISSION_NAMESPACE_USE = 1;
+    LANDLOCK_PERMISSION_CAPABILITY_USE = 2;
+}
+
+# sys_landlock_add_rule's `rule_type`: which of the attribute structs above `rule_attr` is.
 enum LandlockRuleType {
     LANDLOCK_RULE_PATH_BENEATH = 1;
+    LANDLOCK_RULE_NET_PORT = 2;                # ABI 4
+    LANDLOCK_RULE_NAMESPACE = 3;               # ABI 12
+    LANDLOCK_RULE_CAPABILITY = 4;              # ABI 12
+}
+
+# The flags of the three calls. The first two are questions: with one of them sys_landlock_create_ruleset(0, 0, flag)
+# makes no ruleset, it answers the ABI, or the fixed kernel issues as bits.
+enum LandlockFlag {
+    LANDLOCK_CREATE_RULESET_VERSION = 1;
+    LANDLOCK_CREATE_RULESET_ERRATA = 2;
+    LANDLOCK_ADD_RULE_QUIET = 1;                       # ABI 10
+    LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF = 1;      # the audit log's three
+    LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON = 2;
+    LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF = 4;
+    LANDLOCK_RESTRICT_SELF_TSYNC = 8;                  # every thread of the process
+    LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS = 16;          # step 4 in one call, on a kernel that has it
+}
+
+# The running kernel's Landlock ABI: 1 and up, or 0 when it has none (an older Linux, one built or started without
+# it, every other system).
+fn landlock_abi(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var abi = sys_landlock_create_ruleset(0, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 0) { return 0; }
+    return abi;
+    #endif
+}
+
+# Every file right that a kernel of Landlock ABI `abi` knows, as one mask: what a program that wants no file but
+# those its rules allow puts in handled_access_fs. 0 for an `abi` under 1; for one past 12 the rights of ABI 12.
+fn landlock_fs_rights(abi): i64 {
+    if (abi < 1) { return 0; }
+    var rights = LANDLOCK_ACCESS_FS_MAKE_SYM * 2 - 1;
+    if (abi >= 2) { rights = rights | LANDLOCK_ACCESS_FS_REFER; }
+    if (abi >= 3) { rights = rights | LANDLOCK_ACCESS_FS_TRUNCATE; }
+    if (abi >= 5) { rights = rights | LANDLOCK_ACCESS_FS_IOCTL_DEV; }
+    if (abi >= 9) { rights = rights | LANDLOCK_ACCESS_FS_RESOLVE_UNIX; }
+    return rights;
 }

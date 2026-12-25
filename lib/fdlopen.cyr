@@ -21,9 +21,12 @@
 # locale, setlocale(LC_ALL, "C"), setenv realloc — anything that
 # needs glibc's full internal state. Approach:
 #
-#   1. At install time, `scripts/install.sh` compiles a ~40-line C
+#   1. In a cyrius checkout `scripts/install.sh` compiles a ~40-line C
 #      helper (`programs/dlopen-helper.c`) against the host libc
-#      and caches it at `~/.cyrius/dlopen-helper`.
+#      and caches it at `~/.cyrius/dlopen-helper`. No release archive has
+#      the C source, so an install from one says that the helper is missing
+#      and how to build it (6.8.2):
+#          cc -O2 -fPIE -pie -o ~/.cyrius/dlopen-helper programs/dlopen-helper.c -ldl
 #
 #   2. At runtime, `fdlopen_init(state_buf)`:
 #      a. mmaps `~/.cyrius/dlopen-helper` + `/lib64/ld-linux-x86-64.so.2`
@@ -95,7 +98,8 @@
 # ERROR CODES
 # ===========
 #
-#   FDL_ERR_HELPER_MISSING  = -1  `~/.cyrius/dlopen-helper` not found
+#   FDL_ERR_HELPER_MISSING  = -1  `~/.cyrius/dlopen-helper` not found; to build it, in a cyrius checkout:
+#                                 cc -O2 -fPIE -pie -o ~/.cyrius/dlopen-helper programs/dlopen-helper.c -ldl
 #   FDL_ERR_LDSO_MISSING    = -2  ld-linux-x86-64.so.2 not found
 #   FDL_ERR_MMAP_FAILED     = -3  mmap of helper / ld.so / stack failed
 #   FDL_ERR_ELF_PARSE       = -4  helper or ld.so ELF header bogus
@@ -122,7 +126,7 @@ include "lib/io.cyr"         # env_block: the helper path's HOME (_fdlopen_helpe
 # Error codes — cyrius enums don't accept negative literals, so these
 # live as plain constants. Returned as negative values from init:
 #
-#   FDL_ERR_HELPER_MISSING    = -1  ~/.cyrius/dlopen-helper not found
+#   FDL_ERR_HELPER_MISSING    = -1  ~/.cyrius/dlopen-helper not found (how to build it: ERROR CODES, above)
 #   FDL_ERR_LDSO_MISSING      = -2  ld-linux-x86-64.so.2 not found
 #   FDL_ERR_MMAP_FAILED       = -3  mmap of helper / ld.so / stack failed
 #   FDL_ERR_ELF_PARSE         = -4  helper or ld.so ELF header bogus
@@ -193,11 +197,14 @@ var _fdlopen_state_global = 0;
 #   +48  caller sp (via x9)          +56  x30 (return address)
 #   +64/+72 x25,x26  +80/+88 x27,x28  +96 x29 (caller fp)
 #
+# riscv64 / lp64d (6.8.1), 112 B of 128, +48 and +56 the same two again:
+#   +0..+40 s1..s6   +48 caller sp   +56 ra   +64..+96 s7..s11   +104 s0 (caller fp)
+#
 # Return value: 0 on direct call, non-zero on return-via-longjmp. If
 # longjmp was called with val==0, returns 1 (POSIX convention).
 #
 # v6.2.x: #naked so there is NO prologue — at entry the arg is in the first
-# arg register (rdi / x0) and the live sp + return address ARE the caller's. On
+# arg register (rdi / x0 / a0) and the live sp + return address ARE the caller's. On
 # aarch64 the caller's sp is `x29 + frame_size` (not x86's fixed `rbp+16`), so a
 # framed version can't capture it by a constant offset; #naked sidesteps that
 # entirely. Buffer offsets the test relies on: +48 = caller sp, +56 = return addr.
@@ -210,16 +217,17 @@ fn dl_setjmp(buf): i64 {
     # it is correct on EVERY target sharing the ABI it was written against:
     #   x86 arm     -> SysV AMD64  (Linux, macOS/Darwin, agnos)
     #   aarch64 arm -> AAPCS64     (Linux, macOS/Darwin)
+    #   riscv64 arm -> lp64d       (Linux)
     # Darwin-arm64 specifics hold: x18 (reserved) is never touched, the temp is
     # the caller-saved x9, and SP stays 16-byte aligned across mov x9,sp /
     # mov sp,x9. Neither OS has a red zone and nothing is written below SP.
     # Win64 is the ONE genuinely different ABI (arg1 = rcx not rdi, callee-saved
     # adds rdi/rsi/xmm6-15, 32-byte shadow space) so it keeps the stub below.
     # KNOWN GAP, deliberate and identical to the Linux behaviour this replaces:
-    # the FP callee-saved state (aarch64 d8-d15, x86 x87/MXCSR control words) is
-    # NOT saved. glibc setjmp does save it. Do not "fix" that here without a
-    # matching buf-size review — the buffer is 128 B and the aarch64 arm already
-    # uses 104 of it.
+    # the FP callee-saved state (aarch64 d8-d15, riscv64 fs0-fs11, x86 x87/MXCSR control
+    # words) is NOT saved. glibc setjmp does save it. Do not "fix" that here without a
+    # matching buf-size review — the buffer is 128 B, of which the aarch64 arm already
+    # uses 104 and the riscv64 arm 112.
     #ifndef CYRIUS_TARGET_WIN
     #ifdef CYRIUS_ARCH_X86
     asm {
@@ -253,6 +261,26 @@ fn dl_setjmp(buf): i64 {
         0xC0; 0x03; 0x5F; 0xD6;    # ret
     }
     #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        0x23; 0x30; 0x95; 0x00;    # sd s1, 0(a0)
+        0x23; 0x34; 0x25; 0x01;    # sd s2, 8(a0)
+        0x23; 0x38; 0x35; 0x01;    # sd s3, 16(a0)
+        0x23; 0x3C; 0x45; 0x01;    # sd s4, 24(a0)
+        0x23; 0x30; 0x55; 0x03;    # sd s5, 32(a0)
+        0x23; 0x34; 0x65; 0x03;    # sd s6, 40(a0)
+        0x23; 0x38; 0x25; 0x02;    # sd sp, 48(a0)      ; caller sp
+        0x23; 0x3C; 0x15; 0x02;    # sd ra, 56(a0)      ; return addr
+        0x23; 0x30; 0x75; 0x05;    # sd s7, 64(a0)
+        0x23; 0x34; 0x85; 0x05;    # sd s8, 72(a0)
+        0x23; 0x38; 0x95; 0x05;    # sd s9, 80(a0)
+        0x23; 0x3C; 0xA5; 0x05;    # sd s10, 88(a0)
+        0x23; 0x30; 0xB5; 0x07;    # sd s11, 96(a0)
+        0x23; 0x34; 0x85; 0x06;    # sd s0, 104(a0)     ; caller fp
+        0x13; 0x05; 0x00; 0x00;    # li a0, 0
+        0x67; 0x80; 0x00; 0x00;    # ret
+    }
+    #endif
     #endif
     # --- STUBBED TARGETS ------------------------------------------------
     # Windows/PE — Win64 is a genuinely different ABI (see above), so the SysV
@@ -265,8 +293,8 @@ fn dl_setjmp(buf): i64 {
     #ifdef CYRIUS_TARGET_WIN
     asm { 0x31; 0xC0; 0xC3; }      # xor eax,eax; ret
     #endif
-    # cyrius-x bytecode — main_cx.cyr predefines NEITHER CYRIUS_ARCH_X86 nor
-    # CYRIUS_ARCH_AARCH64, so both arms above vanish. setjmp is not expressible
+    # cyrius-x bytecode — main_cx.cyr predefines no CYRIUS_ARCH_*, so every arm
+    # above vanishes. setjmp is not expressible
     # on a bytecode VM: cxvm owns no machine registers, no native return address
     # on a stack it controls, and no sp to restore, and it would decode the raw
     # machine bytes above as opcodes. PERMANENTLY stubbed here — and #naked must
@@ -274,9 +302,17 @@ fn dl_setjmp(buf): i64 {
     # into the next fn. Kept as ordinary cyrius code so it gets a real framed
     # epilogue and a deterministic 0 (rather than the previous empty body, which
     # returned whatever happened to be in the return register).
+    # A machine of another architecture HAS registers to save, so it is refused by name, not given
+    # the bytecode's stub: a setjmp that saves nothing and a longjmp that returns. CHANGELOG [6.8.1]
     #ifndef CYRIUS_ARCH_X86
     #ifndef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_RISCV64
+    #ifdef CYRIUS_TARGET_CX
     return 0;
+    #else
+    #assert 0 == 1, "dl_setjmp has no arm for this architecture";
+    #endif
+    #endif
     #endif
     #endif
 }
@@ -323,6 +359,27 @@ fn dl_longjmp(buf, val): i64 {
         0xC0; 0x03; 0x5F; 0xD6;    # ret
     }
     #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        0x13; 0xB6; 0x15; 0x00;    # seqz a2, a1        ; 1 when val == 0
+        0x83; 0x34; 0x05; 0x00;    # ld s1, 0(a0)
+        0x03; 0x39; 0x85; 0x00;    # ld s2, 8(a0)
+        0x83; 0x39; 0x05; 0x01;    # ld s3, 16(a0)
+        0x03; 0x3A; 0x85; 0x01;    # ld s4, 24(a0)
+        0x83; 0x3A; 0x05; 0x02;    # ld s5, 32(a0)
+        0x03; 0x3B; 0x85; 0x02;    # ld s6, 40(a0)
+        0x03; 0x31; 0x05; 0x03;    # ld sp, 48(a0)      ; caller sp
+        0x83; 0x30; 0x85; 0x03;    # ld ra, 56(a0)      ; return addr
+        0x83; 0x3B; 0x05; 0x04;    # ld s7, 64(a0)
+        0x03; 0x3C; 0x85; 0x04;    # ld s8, 72(a0)
+        0x83; 0x3C; 0x05; 0x05;    # ld s9, 80(a0)
+        0x03; 0x3D; 0x85; 0x05;    # ld s10, 88(a0)
+        0x83; 0x3D; 0x05; 0x06;    # ld s11, 96(a0)
+        0x03; 0x34; 0x85; 0x06;    # ld s0, 104(a0)     ; caller fp
+        0x33; 0x85; 0xC5; 0x00;    # add a0, a1, a2     ; val, or 1 for 0
+        0x67; 0x80; 0x00; 0x00;    # ret
+    }
+    #endif
     #endif
     # --- STUBBED TARGETS: Windows/PE + cyrius-x. See dl_setjmp for the full
     # reasoning and the exact stub contract. dl_longjmp RETURNS NORMALLY here
@@ -332,7 +389,13 @@ fn dl_longjmp(buf, val): i64 {
     #endif
     #ifndef CYRIUS_ARCH_X86
     #ifndef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_RISCV64
+    #ifdef CYRIUS_TARGET_CX
     return 0;
+    #else
+    #assert 0 == 1, "dl_longjmp has no arm for this architecture";
+    #endif
+    #endif
     #endif
     #endif
 }
@@ -464,9 +527,13 @@ fn fdlopen_helper_available(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0;
     #endif
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     # v6.6.4: fdlopen_init* already return -6 off x86-Linux; the availability gate must
-    # agree, or a consumer (lib/tls.cyr:218) sees "available" and then fails to init.
+    # agree, or a consumer (lib/tls.cyr) sees "available" and then fails to init.
+    return 0;
+    #endif
+    # Intel macOS too, an x86_64 host: with the file there it answered 1, and the inits -6. CHANGELOG [6.8.3]
+    #ifdef CYRIUS_TARGET_MACOS
     return 0;
     #endif
     # An ELF / Linux facility: declined on Windows, and the body is compiled out there — its raw
@@ -509,13 +576,16 @@ fn fdlopen_state_size(): i64 { return FDL_STATE_SIZE; }
 # dynlib_open this applies NO relocations and resolves NO symbols —
 # ld.so does all of that once we hand it control.
 #
-# Writes five u64 slots into out_info:
+# Writes six u64 slots into out_info:
 #   out_info+0  : base address
 #   out_info+8  : absolute entry (base + e_entry)
 #   out_info+16 : phdr address   (base + e_phoff)
 #   out_info+24 : phnum
 #   out_info+32 : phentsize
-# Returns 0 on success, negative error code on failure.
+#   out_info+40 : bytes mapped at the base address (6.8.3)
+# Returns 0 on success; on failure a negative error code, out_info as it was and nothing left mapped:
+# -1 the file cannot be opened, -3 a map or a protection was refused, -4 the file is no x86_64 ELF
+# program or library, or its headers name what is not there.
 # ---------------------------------------------------------------
 fn _fdlopen_mmap_elf(path, out_info): i64 { return _fdlopen_mmap_elf_v(path, out_info, 0); }
 
@@ -527,16 +597,19 @@ fn _fdlopen_mmap_elf_v(path, out_info, verify): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 1;   # Linux-host-only (raw open/fstat/mmap mis-dispatch on agnos)
     #endif
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     # v6.6.4: an x86_64-Linux facility (ld-linux-x86-64.so.2 + the x86 asm trampoline in
     # _fdlopen_enter_ldso) — declined BY DECISION, not accidentally dead. Its raw fstat(5)
     # reached aarch64 as setxattr and failed closed; now that 5→80 is routed the load would
     # proceed into x86-only code. CHANGELOG [6.6.4]
     return 0 - 1;
     #endif
-    # Declined on Windows, the body compiled out: its raw fstat (5) and mprotect (10) have no PE
-    # route (each warned in every PE build; the fstat answered -38, so this returned -1 there
-    # too). CHANGELOG [6.7.20]
+    # Declined on Intel macOS, as dynlib_open is: it is an x86_64 host and no ELF one. CHANGELOG [6.8.3]
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 1;
+    #endif
+    # Declined on Windows, the body compiled out: its raw fstat (5) has no PE route (it warned in
+    # every PE build and answered -38, so this returned -1 there too). CHANGELOG [6.7.20]
     #ifdef CYRIUS_TARGET_WIN
     return 0 - 1;
     #else
@@ -548,121 +621,77 @@ fn _fdlopen_mmap_elf_v(path, out_info, verify): i64 {
         return 0 - 1;
     }
 
-    # fstat for file size
-    var stbuf = alloc(144);
-    if (stbuf == 0) { syscall(3, fd); return 0 - 3; }
-    var sr = syscall(5, fd, stbuf);    # fstat
+    var stbuf[144];
+    var sr = syscall(5, fd, &stbuf);   # fstat
     if (sr < 0) { syscall(3, fd); return 0 - 1; }
-    var fsize = load64(stbuf + 48);    # st_size at offset 48
+    var fsize = load64(&stbuf + 48);   # st_size at offset 48
     if (verify == 1) {
-        var vmode = load32(stbuf + 24);    # st_mode
-        var vuid = load32(stbuf + 28);     # st_uid
+        var vmode = load32(&stbuf + 24);   # st_mode
+        var vuid = load32(&stbuf + 28);    # st_uid
         var vbad = 0;
         if ((vmode & 0xF000) != 0x8000) { vbad = 1; }   # not a regular file
         if (vuid != 0) { vbad = 1; }                    # not root-owned
         if ((vmode & 0x12) != 0) { vbad = 1; }          # group/other-writable
         if (vbad == 1) { syscall(3, fd); return 0 - 9; }
     }
-
-    # mmap file read-only
-    var fmap = syscall(9, 0, fsize, 1, 2, fd, 0);   # PROT_READ, MAP_PRIVATE
+    if (fsize < EHDR_SIZE) { syscall(3, fd); return 0 - 4; }
+    var fmap = mmap_file_ro(fd, fsize);
     syscall(3, fd);
-    if (fmap < 0) { return 0 - 3; }
     if (fmap == 0) { return 0 - 3; }
-
-    # Verify ELF magic
-    if (load8(fmap + 0) != 0x7F) { return 0 - 4; }
-    if (load8(fmap + 1) != 69) { return 0 - 4; }   # 'E'
-    if (load8(fmap + 2) != 76) { return 0 - 4; }   # 'L'
-    if (load8(fmap + 3) != 70) { return 0 - 4; }   # 'F'
-    # ELFCLASS64 + little-endian
-    if (load8(fmap + 4) != 2) { return 0 - 4; }
-    # e_type ET_EXEC (2) or ET_DYN (3)
-    var etype = load16(fmap + 16);
-    if (etype != 2) { if (etype != 3) { return 0 - 4; } }
-
-    var eentry = load64(fmap + 24);
-    var ephoff = load64(fmap + 32);
-    var ephent = load16(fmap + 54);
-    var ephnum = load16(fmap + 56);
-
-    # Scan PT_LOAD to find total memory span (max p_vaddr+p_memsz)
-    var span = 0;
-    var pi = 0;
-    while (pi < ephnum) {
-        var ph = fmap + ephoff + pi * ephent;
-        if (load32(ph) == 1) {         # PT_LOAD
-            var va = load64(ph + 16);
-            var ms = load64(ph + 40);
-            var end = va + ms;
-            if (end > span) { span = end; }
-        }
-        pi += 1;
-    }
-    # Page-align span up
-    span = (span + 4095) / 4096 * 4096;
-    if (span == 0) { return 0 - 4; }
-
-    # Allocate PIE region via mmap_anon (RW)
-    var base = syscall(9, 0, span, 3, 34, 0 - 1, 0);  # PROT_READ|WRITE, MAP_PRIVATE|ANON
-    if (base < 0) { return 0 - 3; }
-
-    # Copy each PT_LOAD segment, then mprotect to requested flags
-    pi = 0;
-    while (pi < ephnum) {
-        var ph2 = fmap + ephoff + pi * ephent;
-        if (load32(ph2) == 1) {
-            var p_off = load64(ph2 + 8);
-            var p_va = load64(ph2 + 16);
-            var p_fz = load64(ph2 + 32);
-            var p_mz = load64(ph2 + 40);
-            # Copy file bytes
-            memcpy(base + p_va, fmap + p_off, p_fz);
-            # BSS zero-fill (alloc_anon already zero, but belt-and-braces)
-            if (p_mz > p_fz) { memset(base + p_va + p_fz, 0, p_mz - p_fz); }
-        }
-        pi += 1;
-    }
-
-    # Second pass: mprotect per p_flags. NB — PF bits and PROT bits
-    # are NOT 1:1. ELF p_flags: PF_X=1, PF_W=2, PF_R=4. Linux mmap
-    # prot: PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4. R and X are
-    # swapped between the two encodings. v5.5.34 A1 investigation
-    # found pre-v5.5.34 code erroneously mapped PF_R→prot+=4 and
-    # PF_X→prot+=1, making PF_R-only segments execute-only (reads
-    # SIGSEGV'd silently, which is why v5.5.29's helper main was
-    # never reached — ld.so's auxv walk hit unreadable pages).
-    pi = 0;
-    while (pi < ephnum) {
-        var ph3 = fmap + ephoff + pi * ephent;
-        if (load32(ph3) == 1) {
-            var p_fl = load32(ph3 + 4);
-            var p_va2 = load64(ph3 + 16);
-            var p_mz2 = load64(ph3 + 40);
-            var prot = 0;
-            if ((p_fl & 4) != 0) { prot |= 1; }        # PF_R (4) → PROT_READ (1)
-            if ((p_fl & 2) != 0) { prot |= 2; }        # PF_W (2) → PROT_WRITE (2)
-            if ((p_fl & 1) != 0) { prot |= 4; }        # PF_X (1) → PROT_EXEC (4)
-            # Page-align vaddr down, length up
-            var vpg = p_va2 / 4096 * 4096;
-            var vend = (p_va2 + p_mz2 + 4095) / 4096 * 4096;
-            if (prot == 0) { prot = 1; }                # PROT_READ fallback
-            syscall(10, base + vpg, vend - vpg, prot);
-        }
-        pi += 1;
-    }
-
-    # Munmap the file backing — we've copied what we need
+    var rc = _fdlopen_copy_elf(fmap, fsize, out_info);
     cyr_munmap(fmap, fsize);
-
-    store64(out_info + 0,  base);
-    store64(out_info + 8,  base + eentry);
-    store64(out_info + 16, base + ephoff);
-    store64(out_info + 24, ephnum);
-    store64(out_info + 32, ephent);
-    return 0;
+    return rc;
     #endif
 }
+
+# Copy the segments of the ELF file whole at `img`, `size` bytes, to where they run, and fill out_info: 0, or
+# _fdlopen_mmap_elf's -3 or -4. The headers were taken at their word through 6.8.2: one that named more
+# than the file or the segment has was a SIGSEGV, half a file was a whole one, a refused protection was
+# dropped, and every refusal left the file mapped. CHANGELOG [6.8.3]
+fn _fdlopen_copy_elf(img, size, out_info): i64 {
+    if (_dynlib_headers_ok(img, size) == 0) { return 0 - 4; }
+    var etype = _elf_type(img);
+    if (etype != 2 && etype != ET_DYN) { return 0 - 4; }   # 2: ET_EXEC
+    var phoff = _elf_phoff(img);
+    var phnum = _elf_phnum(img);
+    var phent = _elf_phentsize(img);
+    var span = 0;                      # from address 0 to the end of the last segment, in whole pages
+    for (var i = 0; i < phnum; i = i + 1) {
+        var ph = img + phoff + i * phent;
+        if (_phdr_type(ph) == PT_LOAD) {
+            var end = (_phdr_vaddr(ph) + _phdr_memsz(ph) + 4095) & (0 - 4096);
+            if (end > span) { span = end; }
+        }
+    }
+    # ld.so is told where the program headers are, and starts at the entry point: both are in the copy
+    var entry = load64(img + 24);
+    if (entry < 0 || entry >= span || phoff + phnum * phent > span) { return 0 - 4; }
+
+    var base = mmap_anon(span);        # zeros: .bss needs no more
+    if (base == 0) { return 0 - 3; }
+    for (var i = 0; i < phnum; i = i + 1) {
+        var ph = img + phoff + i * phent;
+        if (_phdr_type(ph) == PT_LOAD) { memcpy(base + _phdr_vaddr(ph), img + _phdr_offset(ph), _phdr_filesz(ph)); }
+    }
+    # After every copy: two segments may share a page
+    for (var i = 0; i < phnum; i = i + 1) {
+        if (_dynlib_protect(base, img + phoff + i * phent) == 0) {
+            cyr_munmap(base, span);
+            return 0 - 3;
+        }
+    }
+
+    store64(out_info + 0,  base);
+    store64(out_info + 8,  base + entry);
+    store64(out_info + 16, base + phoff);
+    store64(out_info + 24, phnum);
+    store64(out_info + 32, phent);
+    store64(out_info + 40, span);
+    return 0;
+}
+
+# Give back what _fdlopen_mmap_elf mapped and described in `info`.
+fn _fdlopen_unmap_elf(info): i64 { return cyr_munmap(load64(info), load64(info + 40)); }
 
 # ---------------------------------------------------------------
 # The callback the helper invokes after populating state slots.
@@ -816,6 +845,8 @@ fn _fdlopen_enter_ldso(ldso_entry, new_rsp): i64 {
         0x31; 0xD2;                    # xor edx, edx       (no atexit fn)
         0xFF; 0xE0;                    # jmp rax
     }
+    #else
+    # Never called: _fdlopen_run_loader's only caller, fdlopen_init_full, answers -6 here.
     #endif
     #endif
     return 0;  # unreachable
@@ -840,24 +871,27 @@ fn _fdlopen_run_loader(state): i64 {
     if (hpath == 0) { return 0 - 3; }
     if (_fdlopen_helper_path(hpath, 512) == 0) { return 0 - 1; }
 
-    # Map helper ELF
+    # Map helper ELF. Until ld.so runs, what a refusal below has mapped is given back (6.8.3).
     var helper_info = alloc(64);
-    if (helper_info == 0) { return 0 - 3; }
+    var ldso_info = alloc(64);
+    if (helper_info == 0 || ldso_info == 0) { return 0 - 3; }
     var hr = _fdlopen_mmap_elf_v(hpath, helper_info, _fdlopen_must_trust());   # 6.7.18
     if (hr != 0) { return hr; }
 
     # Map ld.so (canonical path — future work: read helper's PT_INTERP)
-    var ldso_info = alloc(64);
-    if (ldso_info == 0) { return 0 - 3; }
     var lr = _fdlopen_mmap_elf("/lib64/ld-linux-x86-64.so.2", ldso_info);
-    if (lr != 0) { return 0 - 2; }
+    if (lr != 0) { _fdlopen_unmap_elf(helper_info); return 0 - 2; }
 
     # Allocate fresh 64 KB stack region
     # (renamed from `stack` → `stk_region` in v5.5.36 because `stack`
     # became a reserved keyword for stack-local array declarations)
     var stack_sz = FDL_STACK_SIZE;
     var stk_region = syscall(9, 0, stack_sz, 3, 34, 0 - 1, 0);
-    if (stk_region < 0) { return 0 - 3; }
+    if (stk_region < 0) {
+        _fdlopen_unmap_elf(helper_info);
+        _fdlopen_unmap_elf(ldso_info);
+        return 0 - 3;
+    }
 
     # Build startup stack layout
     var cb_addr = &_fdlopen_cb;
@@ -865,7 +899,12 @@ fn _fdlopen_run_loader(state): i64 {
       helper_info, ldso_info,
       auxv, auxv_len,
       state, cb_addr);
-    if (new_rsp == 0) { return 0 - 3; }
+    if (new_rsp == 0) {
+        _fdlopen_unmap_elf(helper_info);
+        _fdlopen_unmap_elf(ldso_info);
+        cyr_munmap(stk_region, stack_sz);
+        return 0 - 3;
+    }
 
     # Capture return state — longjmp from callback comes back here
     var rt = dl_setjmp(state + 0);
@@ -902,6 +941,8 @@ fn fdlopen_init(state): i64 {
     # opt in via fdlopen_init_full.
     store64(state + FDL_STATUS, 0 - 8);
     return 0 - 8;
+    #else
+    # Declined below: -6, FDL_ERR_ARCH_UNSUPPORTED.
     #endif
     #endif
     store64(state + FDL_STATUS, 0 - 6);
@@ -917,8 +958,8 @@ fn fdlopen_init(state): i64 {
 # STATUS: complete since v5.5.34. The v5.5.29 attempts hit a
 # prot-bit encoding bug in `_fdlopen_mmap_elf` (PF_R / PF_X are
 # swapped relative to PROT_READ / PROT_EXEC); v5.5.34 fixed the
-# extraction and the full round-trip works — see the per-byte
-# reasoning at lines 405-413. `tests/tcyr/platform/fdlopen.tcyr` exercises
+# extraction and the full round-trip works — _dynlib_protect
+# (lib/dynlib.cyr) has it. `tests/tcyr/platform/fdlopen.tcyr` exercises
 # the full path end-to-end (real `dlopen("libc.so.6")` →
 # `dlsym("getpid")` → `fncall0(...) == syscall(39)` round-trip).
 fn fdlopen_init_full(state): i64 {
@@ -943,6 +984,8 @@ fn fdlopen_init_full(state): i64 {
     }
     store64(state + FDL_STATUS, 1);
     return 0;
+    #else
+    # Declined below: -6, FDL_ERR_ARCH_UNSUPPORTED.
     #endif
     #endif
     store64(state + FDL_STATUS, 0 - 6);
@@ -968,8 +1011,8 @@ fn _fdlopen_verify_trusted(path): i64 {
     # decline rather than port the offsets.
     return 0;
     #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    # v6.6.4: same reasoning as the macOS arm. aarch64-Linux struct stat puts st_mode @16
+    #ifndef CYRIUS_ARCH_X86
+    # v6.6.4: same reasoning as the macOS arm, for every Linux but x86_64. aarch64-Linux struct stat puts st_mode @16
     # and st_uid @24, so the @24/@28 reads below would be st_uid/st_gid; and the raw
     # lstat(6) that used to reach the kernel as lsetxattr (fail-closed) is now routed to
     # fstatat(AT_SYMLINK_NOFOLLOW), so without this the check would SUCCEED and misread.
@@ -1012,6 +1055,8 @@ fn fdlopen_init_trusted(state): i64 {
     var rc = fdlopen_init_full(state);
     _fdl_trusted_mode = 0;
     return rc;
+    #else
+    # Declined below: -6, FDL_ERR_ARCH_UNSUPPORTED.
     #endif
     #endif
     # Non-x86-Linux: foreign-dlopen is glibc-shaped; unsupported here.

@@ -22,13 +22,15 @@
 #     more than that before it has read all of its stdin BLOCKS on its write, so a parent that
 #     writes all of stdin before it reads blocks on ITS write — a deadlock until the deadline.
 #     The pump alternates sys_write_nb of a stdin chunk with sys_read_nb of each output.
-#   * THE SOURCE IS STREAMED in chunks (the POSIX verb reads up to 1 MB into an alloc first).
+#   * THE SOURCE IS STREAMED in chunks (the POSIX verb reads it whole into an alloc first), so a read
+#     of it that fails partway has already run the child: the verb answers -1 then, never the child's
+#     exit code, and a source that cannot be opened runs nothing, as on POSIX. CHANGELOG [6.8.3]
 #   * THE DEADLINE is the same CYRIUS_CHECK_TIMEOUT bound, over the whole run (pump + wait), on the
 #     peer's clock (_agnos_dl_*: uptime_us#95, the RTC, a spin backstop). At the deadline the
 #     child's tree is ended with kill_tree(9) AT ONCE — SIGTERM has no default action on agnos, so
 #     the POSIX TERM -> grace -> KILL sequence would end nothing — reaped, COUNTED (the shared
 #     regression_deadline_kills / regression_last_deadline_ms) and reported as -2.
-#   * THE WAIT POLLS #4: WAIT_BLOCK has no timeout and takes only pids 0..15.
+#   * THE WAIT POLLS #4: WAIT_BLOCK has no timeout.
 # Differences from the POSIX verbs, stated: argv[0] must be an ABSOLUTE path on the ext2 root (no
 # PATH search, no shell); an EMPTY envp runs the child with the kernel's default environment
 # (agnos cannot say "no environment"); a death by a ring-3 fault reads as exit code 128 + vector
@@ -60,7 +62,8 @@ include "lib/regression.cyr"
 #   +0 pid · +8 stdin write end · +16 stdout read end · +24 stderr read end (-1 = none / closed)
 #   +32 the file streamed to stdin (-1: none) · +40 the file stdout is written to (-1: none)
 #   +48 capture buffer · +56 its size · +64 bytes captured · +72 1 once the deadline fired
-#   +80 1 once a write to the output file failed or came up short
+#   +80 1 once the run is no answer: a write to the output file failed or came up short, or a read of
+#       the source failed
 
 # Close `fd` when it is open. Returns -1, the "closed" marker a slot is set back to.
 fn _rga_close(fd): i64 {
@@ -188,13 +191,14 @@ fn _rga_take(j, slot): i64 {
 # One step of feeding stdin: refill `chunk` (at `cst`: +0 length, +8 offset) from the source file
 # when it is used up — closing the write end at the source's end, so the child reads EOF — then
 # write what the pipe will take. Returns 1 on progress. A -1 from the write means the child closed
-# its stdin: feeding stops.
+# its stdin: feeding stops. A read of the source that fails is not its end: j+80 says so. CHANGELOG [6.8.3]
 fn _rga_feed(j, chunk, cst): i64 {
     var w_fd = load64(j + 8);
     if (w_fd < 0) { return 0; }
     if (load64(cst + 8) >= load64(cst)) {
         var got = 0;
         if (load64(j + 32) >= 0) { got = sys_read(load64(j + 32), chunk, 2048); }
+        if (got < 0) { store64(j + 80, 1); }
         if (got <= 0) { store64(j + 8, _rga_close(w_fd)); return 1; }
         store64(cst, got);
         store64(cst + 8, 0);
@@ -301,16 +305,19 @@ fn _rga_run_capture(bin, arg, buf, buflen, envp, status_out, merge): i64 {
 # Pipe `src_path`'s bytes to `bin_path`'s stdin and write its stdout to `out_path` (0: discard);
 # stderr is discarded. Returns the exit code, 128 + signal, -2 (the deadline) or -1 (the output
 # file could not be opened or fully written — a truncated output file is never reported as the
-# child's exit code — or nothing could be spawned). An unreadable source feeds nothing, as
-# the POSIX verb sends 0 bytes. The source is STREAMED in chunks and interleaved with the output.
+# child's exit code — or nothing could be spawned). The source is STREAMED in chunks and interleaved
+# with the output. One that cannot be opened is -1 before an output file is made or a child runs, and one
+# whose read fails is -1 too: both fed nothing more, and the child's exit code was the answer.
+# CHANGELOG [6.8.3]
 fn regression_pipe_to_bin_capture(bin_path, src_path, out_path, envp): i64 {
+    if (src_path == 0) { return 0 - 1; }
+    var src_fd = file_open(src_path, 0, 0);
+    if (src_fd < 0) { return 0 - 1; }
     var out_fd = 0 - 1;
     if (out_path != 0) {
         out_fd = file_open(out_path, 577, 420);
-        if (out_fd < 0) { return 0 - 1; }
+        if (out_fd < 0) { _rga_close(src_fd); return 0 - 1; }
     }
-    var src_fd = 0 - 1;
-    if (src_path != 0) { src_fd = file_open(src_path, 0, 0); }
     var b[_SPAWN_ARGV_MAX];
     var e[_SPAWN_ENV_MAX];
     var j[88];
@@ -373,17 +380,21 @@ fn regression_exec_with_arg_capture_status(bin_path, arg, buf, buflen, envp, sta
     return _rga_run_capture(bin_path, arg, buf, buflen, envp, status_out, 0);
 }
 
+# The records regression_terminate_children reads: the process table's slots, 48 since agnos 1.58.0 (16 before).
+const _RGA_PROCS = 48;
+
 # End every child of this process, and its tree: each direct child that is still RUNNING (read
 # from proclist#99 — agnos has no /proc) is ended with kill_tree(9) at once, then everything is
 # reaped. Returns how many direct children were running when it started. `grace_ms` is not used:
 # SIGTERM has no default action on agnos, so there is nothing a grace period would let finish —
 # only SIGKILL ends a process there. An agnos without #99 (< 1.56.47) reaps what has ended and
-# returns 0, as the POSIX verb does off Linux.
+# returns 0, as the POSIX verb does off Linux. A child the kill does not end is waited for 5 s, on the
+# peer's clock: 5000 sleeps of "1 ms" were 50 s, one 10 ms tick each. CHANGELOG [6.8.1]
 fn regression_terminate_children(grace_ms): i64 {
     regression_reap_orphans();
     var me = sys_getpid();
-    var recs[1024];                                 # 16 records of 64 bytes: the whole table
-    var n = sys_proclist(&recs, 16);
+    var recs[_RGA_PROCS * 64];                      # 64-byte records: the whole table
+    var n = sys_proclist(&recs, _RGA_PROCS);
     var live = 0;
     var i = 0;
     while (i < n) {
@@ -397,11 +408,15 @@ fn regression_terminate_children(grace_ms): i64 {
         }
         i = i + 1;
     }
-    var rounds = 0;
-    while (rounds < 5000) {                         # ~5 s: a SIGKILLed child is reaped at once
+    var dl[32];
+    _agnos_dl_start(&dl, 5000 * 1000);
+    while (1 == 1) {
         var w = sys_waitpid(0 - 1);
         if (w == 0 - 1) { return live; }            # no children left
-        if (w == 0 - 2) { sys_sleep_ms(1); rounds = rounds + 1; }
+        if (w == 0 - 2) {
+            if (_agnos_dl_over(&dl) == 1) { return live; }
+            sys_sleep_ms(1);
+        }
     }
     return live;
 }

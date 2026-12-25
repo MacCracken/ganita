@@ -86,6 +86,25 @@ BODY
         ok=0; problems=$(echo "$out" | tail -20)
     fi
 
+    # The bundle alone, beside functions of the program's own that share a name with a wrapper of
+    # lib/syscalls.cyr (1.5.3). A bundle that brings that file refuses the program, for is_err has
+    # another arity there, or prints through the program's sys_write, so the text is lost.
+    own="$OUT/own_names_${name}"
+    { echo "include \"${bundle}\""; cat <<'BODY'; } > "$own.cyr"
+fn is_err(r, mask): i64 { return r & mask; }
+fn sys_write(level, p, n): i64 { if (level == 0) { return 0; } return n; }
+fn main(): i64 { return ganita_mat_print(ganita_mat_identity(2)) + is_err(1, 2); }
+var r = main();
+syscall(60, r);
+BODY
+    if out=$(cyrius build --no-deps "$own.cyr" "$own.bin" 2>&1) &&
+        ! echo "$out" | grep -Eq '(^|[[:space:]])warning:' && out=$("$own.bin") &&
+        [ "$out" = "$(printf '[ 100/100 0/100 ]\n[ 0/100 100/100 ]')" ]; then :; else
+        ok=0; problems="$problems
+a program with an is_err and a sys_write of its own:
+$out"
+    fi
+
     expected=0
     [ -n "$EXPECTED_FAIL" ] && echo " $EXPECTED_FAIL " | grep -q " $name " && expected=1
 

@@ -4,6 +4,60 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.3] — 2026-12-25 — ganita_mat_print says when the text did not go out; cyrius 6.8.3
+
+One defect: `ganita_mat_print` returned 0 whatever became of its text. Nothing else in ganita writes anything, and no
+result's bits change.
+- **Assertions:** **10,903** on Linux (was 10,886): 2,414 in `tests/ganita.tcyr`, 8,488 in `tests/crmath.tcyr` and 1
+  raw-include. `tests/ganita.tcyr` has 2,403 on macOS and 2,399 on Windows, where fewer of the new rows can run. Green
+  on x86_64 (plain, poison and bounds-checked), and on hardware on aarch64 Linux, riscv64 Linux (a first), macOS arm64,
+  macOS x86_64 and Windows.
+- **Public functions:** 151, unchanged, plus the 55 aliases (`cyrius coverage` 206/206). Word-boundary coverage
+  **310/310**: one new private helper, `_ganita_mat_write`, called by name.
+- **Bits:** none change. The fuzz digest is 1.5.2's on every target.
+- **Toolchain:** pin **6.8.0 → 6.8.3**, the latest release. No library change was needed for it.
+
+### Fixed
+
+- **`ganita_mat_print` answers the first failed write's errno.** It dropped what `write(2)` answered, so a matrix
+  printed onto a full disk, to a closed stdout or into a pipe that takes no more was reported as printed. It returns
+  that write's negative errno now: -28 on a full disk, -9 on a closed stdout, -11 (macOS -35) when a non-blocking one
+  takes no more, -1 for any failure on agnos, whose kernel gives no reason. It writes nothing after it; what went out
+  before it stays. `0` still means that all of it went out and `-2` still means a null matrix. cyrius's own print
+  helpers follow the same rule since 6.8.3. The alias `mat_print` answers the same.
+- **Text cut short by a signal, or by a write that took a part, is completed.** `ganita_mat_print` made each write once.
+  One that a signal the program handles ended before it wrote (-4) is made again, and one that took a part goes on
+  with the rest.
+
+### Changed
+
+- **A caller that tests the answer now sees lost text.** A test for `!= 0` or `< 0` that could only mean a null matrix
+  is also true for a failed write; a null matrix is `== -2`. A caller that ignores the answer sees one difference:
+  after a failed write the rest of the matrix is not tried.
+- **cyrius 6.8.0 → 6.8.3.** `lib/` is the 126-file 6.8.3 snapshot (87 files changed, 1 new) and `cyrius.lock` is
+  re-locked. 1.5.2's own source passed every suite on it. The bundle still compiles without a warning from cyrius
+  6.7.8 on, with the same library results.
+- **CI:** `actions/checkout` v4 → v7 and `softprops/action-gh-release` v2 → v3, their latest majors. Both run on
+  Node 24.
+
+### Added
+
+- **Tests.** 17 rows: a stdout that is closed, opened for reading only, `/dev/null` and `/dev/full`; a pipe with room
+  for `[ ` and not for the entry after it, where nothing more may go in; one with room for all but the last `]`; and a
+  waiting write that a signal ends, before it wrote and after a part. Seven of them are red on 1.5.2's source, where
+  the rows that name the new helper cannot compile. The rows for a full disk, the pipes and the signals run on Linux;
+  on Windows, which has no `dup`, a program with a closed stdout was run by hand: 0 on 1.5.2, -9 now.
+- **`scripts/consumer-check.sh` builds and runs one program more:** it includes the bundle alone and has an `is_err`
+  and a `sys_write` of its own. `ganita_mat_print` writes with a raw system call for the sake of such programs:
+  `sys_write` would have made `lib/syscalls.cyr` a fourth leaf, and a program's function named like one there then
+  stops the build or takes its place.
+
+### Documentation
+
+- [ADR 0001](docs/adr/0001-failure-vocabulary.md)'s 1.5.3 amendment: this function's negatives, but for -2, are the
+  system's codes and not the failure vocabulary's.
+- state.md's line counts per module are counted again (they were 1.5.0's), and riscv64's fuzz digest is recorded.
+
 ## [1.5.2] — 2026-12-22 — a watched solve keeps every term and every row's scale; cyrius 6.8.0
 
 Two defects in 1.4.1's watched substitution, found by a review of the code no audit had read. Each returned a **finite

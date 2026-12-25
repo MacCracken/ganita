@@ -516,14 +516,15 @@ fn system_free_memory(): i64 {
 # uniform across all targets (agnos routes euid→getuid). gettid is the one
 # identity verb with no portable floor wrapper, so it lives here.
 #
-# Thread id. agnos is single-threaded (no separate tid concept) → routes to
-# getpid; Linux issues SYS_GETTID. macOS (Darwin's thread-id is __thread_selfid,
+# Thread id. agnos answers thread_self#120, and getpid on a kernel before 1.58.0, where
+# a process is one thread (6.8.1); Linux issues SYS_GETTID. macOS (Darwin's thread-id is __thread_selfid,
 # NOT the Linux-numbered SYS_GETTID the macOS peer mis-copies) and Windows
 # (GetCurrentThreadId, no raw-syscall path) are not yet wired → -ENOSYS in the
 # host's numbering: -78 on macOS (Darwin's ENOSYS, as every macOS decline answers;
 # 38 is its ENOTSOCK), -38 on Windows and cx. CHANGELOG [6.7.16]
 fn sys_gettid(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (_agnos_threads() == 1) { return sys_thread_self(THS_TID, 0); }
     return sys_getpid();
     #endif
     #ifdef CYRIUS_TARGET_LINUX

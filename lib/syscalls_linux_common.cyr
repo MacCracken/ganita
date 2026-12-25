@@ -1,8 +1,8 @@
-# syscalls_linux_common.cyr — wrappers shared across x86_64 + aarch64
-# Linux peers. Body-identical wrappers extracted at v5.11.20 from the
+# syscalls_linux_common.cyr — wrappers shared across the x86_64, aarch64
+# and riscv64 Linux peers. Body-identical wrappers extracted at v5.11.20 from the
 # per-arch peer files (lib/syscalls_x86_64_linux.cyr + lib/syscalls_
-# aarch64_linux.cyr). Both peers `include "lib/syscalls_linux_common.cyr"`
-# after their own SysNr enum is defined; the wrappers below resolve
+# aarch64_linux.cyr). Each peer does `include "lib/syscalls_linux_common.cyr"`
+# after its own SysNr enum is defined; the wrappers below resolve
 # SYS_* to the per-arch enum value. ~46 wrappers, ~140 LOC of
 # duplication retired.
 #
@@ -34,12 +34,12 @@ var _args_sp0 = 0;
 # ================================================================
 # POSIX *at() family + at-flag / utimensat constants (v6.1.3)
 # ================================================================
-# Shared across x86_64 + aarch64 Linux (and macOS via EMACHO_SYSXLAT).
+# Shared across x86_64, aarch64 and riscv64 Linux (and macOS via EMACHO_SYSXLAT).
 # The *at() wrappers take an explicit dirfd; pass AT_FDCWD for the
 # rooted-at-cwd shape that matches the bare-name wrappers. The
 # bare-name peers (sys_link / sys_lstat / sys_rename) live in the
 # per-arch files: x86_64 + macOS use bare link/lstat/rename; aarch64
-# routes them through these at-family wrappers (it dropped the
+# and riscv64 route them through these at-family wrappers (they dropped the
 # bare-name syscalls). Linux convention: a return < 0 is -errno.
 # Proposal: docs/development/proposals/2026-05-17-syscalls-at-family-stdlib.md
 # Constants centralized here at v6.1.3 (were aarch64-peer-only before).
@@ -113,7 +113,9 @@ fn sys_unlinkat(dirfd, path, flags): i64 {
 fn sys_linkat(olddirfd, oldpath, newdirfd, newpath, flags): i64 {
     return syscall(SYS_LINKAT, olddirfd, oldpath, newdirfd, newpath, flags);
 }
-# renameat(olddirfd, oldpath, newdirfd, newpath) — rename across FD-rooted dirs.
+# renameat(olddirfd, oldpath, newdirfd, newpath) — rename across FD-rooted dirs. riscv64's kernel has
+# renameat2 alone: its peer's SYS_RENAMEAT is x86_64's 264, which the compiler turns into renameat2
+# with flags 0. CHANGELOG [6.8.1]
 fn sys_renameat(olddirfd, oldpath, newdirfd, newpath): i64 {
     return syscall(SYS_RENAMEAT, olddirfd, oldpath, newdirfd, newpath);
 }
@@ -260,7 +262,7 @@ fn sys_fchmod(fd, mode): i64 {
 # had to reach for bare `syscall()` — which reads like a violation of the no-raw-syscall rule
 # those repos audit against, and invited the shadowing bug darshana filed separately.
 #
-# ⚠ THE NUMBER IS PER-ARCH AND MUST STAY THE PEER'S NATIVE ONE: x86_64 16, aarch64 29,
+# ⚠ THE NUMBER IS PER-ARCH AND MUST STAY THE PEER'S NATIVE ONE: x86_64 16, aarch64 29, riscv64 1029 (1000 + its 29),
 # Darwin 29 (routed 29→54 by ESYSXLAT's Mach-O arm) — right because it depends on no x86-compat
 # ESYSXLAT row. Do NOT "normalise" these to the x86 value: on ELF-aarch64 a literal 16 reaches
 # ioctl only through the 16→29 compat row (v6.5.38), and a hardcoded x86 number that has NO row
@@ -435,15 +437,23 @@ fn sys_getgid(): i64 { return syscall(SYS_GETGID); }
 fn sys_geteuid(): i64 { return syscall(SYS_GETEUID); }
 # Get the calling process's effective group ID.
 fn sys_getegid(): i64 { return syscall(SYS_GETEGID); }
-# Set the calling process's real user ID. Requires CAP_SETUID.
+# The calls that change who the process is.
+# ⛔ On Linux each of the five changes the calling THREAD alone (libc's functions change every thread of the process): a
+# thread that is already running keeps its ids, root's included. Drop privilege before the first thread starts. On macOS
+# the first three change the whole process.
+# The order of a drop: sys_setgroups, sys_setresgid, sys_setresuid (once the user id is no longer root's the other two
+# are refused). Read each answer: a drop that failed leaves the program running with what it had.
+# Held by tests/tcyr/crossos/privilege_wrappers.tcyr. CHANGELOG [6.8.3]
+#
+# Set the user id: with CAP_SETUID the real, the effective and the saved one; without it the effective one alone, to
+# the real or the saved id, and any other is -1.
 fn sys_setuid(uid): i64 { return syscall(SYS_SETUID, uid); }
-# Set the calling process's real group ID. Requires CAP_SETGID.
+# Set the group id, by sys_setuid's rules (CAP_SETGID).
 fn sys_setgid(gid): i64 { return syscall(SYS_SETGID, gid); }
-# Set the calling process's supplementary group list.
+# Set the supplementary groups from `size` 32-bit ids (an i64 list: lib/grp.cyr's grp_setgroups). Needs CAP_SETGID.
 fn sys_setgroups(size, list): i64 { return syscall(SYS_SETGROUPS, size, list); }
-# Drop real / effective / saved UID atomically. Firecracker
-# jailer pattern: pre-execve, per-VM UID drop. Pairs with
-# sys_setresgid (gid first per Linux order-of-ops). Async-signal-safe.
+# Set the real, the effective and the saved user id in one call (-1 leaves that one as it is). With all three another
+# id than 0, root's capabilities are gone with them and no call brings them back. Async-signal-safe.
 fn sys_setresuid(ruid, euid, suid): i64 {
     #ifdef CYRIUS_TARGET_MACOS
     return 0 - 78;
@@ -452,8 +462,7 @@ fn sys_setresuid(ruid, euid, suid): i64 {
     return syscall(SYS_SETRESUID, ruid, euid, suid);
     #endif
 }
-# Drop real / effective / saved GID atomically. Pairs with
-# sys_setresuid. Async-signal-safe.
+# Set the real, the effective and the saved group id in one call, before sys_setresuid. Async-signal-safe.
 fn sys_setresgid(rgid, egid, sgid): i64 {
     #ifdef CYRIUS_TARGET_MACOS
     return 0 - 78;
@@ -665,8 +674,9 @@ fn sys_fsmount(fd, flags, attr_flags): i64 {
 # shakti and mirshi each wrote a number — and on aarch64 every number they could write ran a
 # DIFFERENT call, silently: x86 161 (chroot) was sethostname, 272 (unshare) kcmp, 155
 # (pivot_root) getpgid, 125/126 (capget/capset) sched_get_priority_max/min; the native 51/41
-# were unreachable behind the socket compat rows. Both peers now spell the x86 numbers and
-# ESYSXLAT renumbers them (src/backend/aarch64/emit.cyr).
+# were unreachable behind the socket compat rows. The x86_64 and aarch64 peers spell the x86
+# numbers, which ESYSXLAT renumbers on aarch64 (src/backend/common/syscall_rows.cyr); the
+# riscv64 peer spells 1000 + the native number.
 # ⚠ Darwin has none of these (its chroot is not offered: no consumer needs it on macOS), so
 # each declines with -78 (Darwin ENOSYS) and the number never reaches the Mach-O emit — the
 # sys_memfd_create shape. The PE and agnos peers carry -38 stubs. CHANGELOG [6.6.8]
@@ -1506,11 +1516,12 @@ fn fd_wait_ready(fd, want_write, timeout_ms): i64 {
 # nonzero revents, 0 on a timeout, or -errno. The multi-fd, caller-owned-array form of
 # fd_wait_ready above — the kernel call itself, with its own timespec, not poll's int ms.
 # x86_64 issues 271; aarch64 the peer's 1073, the private alias ESYSXLAT renumbers to native
-# 73 (the x86-compat flock row eats a native 73). Darwin has no ppoll and neither Mach-O
-# backend routes either number, so macOS declines with -78 (Darwin ENOSYS) and the number is
-# never compiled there; the default arm is cx's -38 (cxvm does not translate these pointer
-# arguments), and the Windows and agnos peers decline with -38 too. Asked by yukti, whose
-# `_yk_ppoll` spelled the one raw syscall itself. CHANGELOG [6.7.9]
+# 73 (the x86-compat flock row eats a native 73); riscv64 1073 too, as all its numbers are
+# 1000 + native. Darwin has no ppoll and neither Mach-O backend routes either number, so macOS
+# declines with -78 (Darwin ENOSYS) and the number is never compiled there; the default arm is
+# cx's -38 (cxvm does not translate these pointer arguments), and the Windows and agnos peers
+# decline with -38 too. Asked by yukti, whose `_yk_ppoll` spelled the one raw syscall itself.
+# CHANGELOG [6.7.9]
 fn sys_ppoll(fds, nfds, tsp, sigmask, sigsetsize): i64 {
     #ifdef CYRIUS_TARGET_MACOS
     return 0 - 78;

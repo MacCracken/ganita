@@ -555,13 +555,11 @@ fn sys_unlink(path): i64 {
 # with AT_FDCWD + 0 it gives chown, and with a real dirfd it gives the *at form —
 # so wrapping the legacy trio separately buys nothing. Returns 0, or -errno.
 #
-# NOT AVAILABLE ON aarch64 (Linux or macOS-arm64), by construction rather than
-# oversight: aarch64's native fchownat is 54, which the backend's setsockopt shim
-# (`54 -> 208`, src/backend/aarch64/emit.cyr:840) unconditionally rewrites, and that
-# shim is load-bearing for 51 ecosystem repos incl. consumer-authored source. The
-# usual house fallback (use the x86 number, 260) collides with aarch64's own
-# SYS_WAIT4 = 260. See the disproven-steps banner on roadmap.md's W1 item 1 — the
-# aarch64 arm needs a sentinel-number decision and stubs to -ENOSYS until then.
+# On aarch64 the native number, 54, is x86_64's setsockopt, which the backend
+# renumbers (54 -> 208, src/backend/common/syscall_rows.cyr), and the x86 number,
+# 260, is aarch64's wait4. So the aarch64 peer spells the private alias 1054, routed
+# to 54 on Linux and 468 on Darwin: see the comment above SYS_FCHOWNAT in
+# lib/syscalls_aarch64_linux.cyr.
 # CHANGELOG [6.5.7]
 fn sys_fchownat(dirfd, path, uid, gid, flags): i64 {
     return syscall(SYS_FCHOWNAT, dirfd, path, uid, gid, flags);

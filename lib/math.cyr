@@ -3,7 +3,7 @@
 # Includes: lib/cpuid.cyr (f64_fma's FMA3 test); the rest uses the f64 builtins directly
 #
 # Provides: the F64_* constants; the polyfills behind the f64_exp / f64_ln /
-#           f64_log2 / f64_exp2 / f64_atan builtins on aarch64 and behind
+#           f64_log2 / f64_exp2 / f64_atan builtins on aarch64 and riscv64, and behind
 #           f64_sin / f64_cos on EVERY target (6.6.9);
 #           f64_clamp, f64_min, f64_max, f64_lerp, f64_sign,
 #           f64_fract, f64_fmod, f64_rem_euclid, f32_fmod, f32_rem_euclid
@@ -86,9 +86,9 @@ var F32_NAN: f32          = 0x7FC0_0000;   # Rust's f32::NAN
 # ============================================================
 # The exp / ln family: f64_exp, f64_ln, f64_log2, f64_exp2.
 # ============================================================
-# x86 lowers these builtins to native x87 (fyl2x, f2xm1, fscale). aarch64 has no
-# such instructions, so its backend calls the `_f64_*_polyfill` fns below; they
-# compile on every target and the gates call them directly on x86 too.
+# x86 lowers these builtins to native x87 (fyl2x, f2xm1, fscale). aarch64 and
+# riscv64 have no such instructions, so their backends call the `_f64_*_polyfill`
+# fns below; they compile on every target and the gates call them directly on x86 too.
 #
 # The contract, on EVERY target (CHANGELOG [6.6.8]):
 #   * finite results are within 1 ulp of the correctly rounded value. NEITHER path is
@@ -417,14 +417,14 @@ fn _f64_log2_polyfill(x): i64 {
 }
 
 # ============================================================
-# sin / cos / atan: f64_sin, f64_cos (every target) and f64_atan (aarch64).
+# sin / cos / atan: f64_sin, f64_cos (every target) and f64_atan (aarch64, riscv64).
 # ============================================================
 # Every target lowers f64_sin / f64_cos to `_f64_sin_polyfill` / `_f64_cos_polyfill`:
-# aarch64 has no trig instructions, and x86 (Linux, PE, x86 Mach-O) stopped emitting
+# aarch64 and riscv64 have no trig instructions, and x86 (Linux, PE, x86 Mach-O) stopped emitting
 # the x87 fsin / fcos, which reduce with a 66-bit π — sin(π) came back 1.6e11 ulp
 # off, error grew from 2^10 up, and |x| ≥ 2^63 was returned UNCHANGED (sin(1e19)
 # = 1e19). f64_atan stays x87 fpatan on x86 (< 1 ulp) and calls
-# `_f64_atan_polyfill` on aarch64.
+# `_f64_atan_polyfill` on aarch64 and riscv64.
 #
 # The contract, on EVERY target (CHANGELOG [6.6.9]):
 #   * finite results are within 1 ulp of the correctly rounded value, for EVERY
@@ -810,7 +810,7 @@ fn _f64_cos_polyfill(x): i64 {
     return _f64_k_sin(load64(&y), load64(&y + 8), 1);
 }
 
-# atan(x) → [-π/2, π/2] — fdlibm s_atan.c. The builtin f64_atan on aarch64.
+# atan(x) → [-π/2, π/2] — fdlibm s_atan.c. The builtin f64_atan on aarch64 and riscv64.
 # |x| is folded onto one of four breakpoints c in {0.5, 1, 1.5, inf} as
 # atan(x) = atan(c) + atan((x - c)/(1 + x·c)), atan(c) carried as hi + lo; the
 # remainder goes through an 11-term Remez odd polynomial. atan(±1) is exactly
@@ -1040,9 +1040,10 @@ fn f32_rem_euclid(x, y): i64 {
 # a = 1 + 2^-30, b = 1 - 2^-30 and c = -1 it is 0, where the answer is -2^-60.
 # x86_64 runs FMA3's vfmadd231sd where the CPU has it AND the OS saves the AVX state (_simd_fma3,
 # lib/cpuid.cyr: the instruction is VEX-encoded, so the CPU bit alone can end in SIGILL); aarch64
-# runs fmadd, part of the base architecture; an x86_64 without FMA3 and cx run `_f64_fma_soft`. One
-# rounding leaves one answer, so every path gives the same bits. A NaN is the exception (x86 and
-# ARM disagree on its sign and payload), so every NaN result is 0xFFF8000000000000, f64_fmod's.
+# runs fmadd and riscv64 fmadd.d (CHANGELOG [6.8.2]), each part of the base architecture; an x86_64
+# without FMA3 and cx run `_f64_fma_soft`. One rounding leaves one answer, so every path gives the
+# same bits. A NaN is the exception (x86, ARM and RISC-V disagree on its sign and payload), so every
+# NaN result is 0xFFF8000000000000, f64_fmod's.
 
 # floor(log2 x) for an x in 1 .. 2^63-1: the exponent f64_from gives it. `x & ~(x >> 1)` keeps the
 # top bit and clears the one below, so the conversion cannot round up to the next power of two.
@@ -1207,9 +1208,25 @@ fn f64_fma(a: f64, b: f64, c: f64): f64 {
         0xA0; 0x03; 0x1E; 0xF8;        # stur x0, [x29, #-32]
     }
     #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # Frame: [s0-32] = r.
+        param_load(a0, 0);
+        param_load(a1, 1);
+        param_load(a2, 2);
+        0x53; 0x00; 0x05; 0xF2;        # fmv.d.x ft0, a0
+        0xD3; 0x80; 0x05; 0xF2;        # fmv.d.x ft1, a1
+        0x53; 0x01; 0x06; 0xF2;        # fmv.d.x ft2, a2
+        0x43; 0x70; 0x10; 0x12;        # fmadd.d ft0, ft0, ft1, ft2     ; ft0*ft1 + ft2
+        0x53; 0x05; 0x00; 0xE2;        # fmv.x.d a0, ft0
+        0x23; 0x30; 0xA4; 0xFE;        # sd a0, -32(s0)
+    }
+    #endif
     #ifndef CYRIUS_ARCH_X86
     #ifndef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_RISCV64
     return _f64_fma_soft(a, b, c);
+    #endif
     #endif
     #endif
     if (f64_is_nan(r) == 1) { return _F64M_DNAN; }

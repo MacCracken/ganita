@@ -14,7 +14,7 @@
 #                      async_with_timeout deadline sentinel and async_interval; Linux's timerfd
 #   child exit         EVFILT_PROC + NOTE_EXIT, keyed (pid, filter) — async_spawn_process;
 #                      Linux's pidfd
-#   async_timeout      fork + a pipe + a bounded kevent() wait
+#   async_timeout      fork + a pipe + a bounded poll() wait
 # kqueue keys a registration by (ident, filter), so two directions of one fd, a timer and a pid
 # never collide and need no union mask.
 #
@@ -35,6 +35,7 @@ include "lib/fnptr.cyr"
 include "lib/chrono.cyr"
 # `proc_kill_tree` — async_run_process's deadline ends the child's whole tree and reaps it.
 include "lib/process.cyr"
+include "lib/freelist.cyr"   # fork_safe (async_timeout)
 
 # Task states (mirror lib/async.cyr).
 var TASK_READY = 0;
@@ -89,11 +90,14 @@ var _KEV_PROC = 512;
 var RT_SIZE = 48;
 
 # Create a new async runtime backed by allocator `a`: the runtime and every task come from `a`,
-# and the runtime owns one kqueue. Returns 0 if the allocation is refused.
+# and the runtime owns one kqueue. Returns 0 if the allocation is refused, or no kqueue can be made (the
+# process has no fd left; until 6.8.3 its error was kept as the kqueue). CHANGELOG [6.8.3]
 fn async_new_in(a): i64 {
     var rt = alloc_via(a, RT_SIZE);
     if (rt == 0) { return 0; }
-    store64(rt, sys_kqueue());
+    var kq = sys_kqueue();
+    if (kq < 0) { free_via(a, rt); return 0; }
+    store64(rt, kq);
     store64(rt + 8, 0);
     store64(rt + 16, 0);
     store64(rt + 24, 0);
@@ -251,8 +255,19 @@ fn _async_deadline_ns(ms): i64 {
     return clock_now_ns() + ms * 1000000;
 }
 
+# The ms left until the monotonic deadline `until`: -1 when it is none (-1), 0 when it has passed, else
+# rounded up and capped at poll's int. Mirror of lib/async.cyr's.
+fn _async_ms_left(until): i64 {
+    if (until < 0) { return 0 - 1; }
+    var left = until - clock_now_ns();
+    if (left <= 0) { return 0; }
+    var ms = (left + 999999) / 1000000;
+    if (ms > 2147483647) { ms = 2147483647; }
+    return ms;
+}
+
 # How long the poll may block, in ms, for the soonest parked deadline: -1 when none (wait for an
-# event), 0 when one has passed, else the time left rounded up. Mirror of lib/async.cyr's. 6.7.21.
+# event), else what is left of it. Mirror of lib/async.cyr's. 6.7.21.
 fn _async_poll_ms(rt): i64 {
     var soon = 0 - 1;
     var t = load64(rt + 8);
@@ -265,12 +280,7 @@ fn _async_poll_ms(rt): i64 {
         }
         t = load64(t + 24);
     }
-    if (soon < 0) { return 0 - 1; }
-    var left = soon - clock_now_ns();
-    if (left <= 0) { return 0; }
-    var ms = (left + 999999) / 1000000;
-    if (ms > 2147483647) { ms = 2147483647; }
-    return ms;
+    return _async_ms_left(soon);
 }
 
 # End every park whose deadline has passed: the task READY with timed_out (@72) = 1, its wait
@@ -278,15 +288,23 @@ fn _async_poll_ms(rt): i64 {
 # it (kqueue keys by (ident, filter): deleting it would drop that waiter too). A filter already
 # delivered (EV_ONESHOT) answers -ENOENT, which is ignored. Returns how many it ended. 6.7.21.
 # CHANGELOG [6.7.21]
+# ⛔ The events already in the kqueue are collected first: one poll takes _KEV_BATCH, so of twelve sockets
+# ready when another task had kept the thread past the deadlines, four were reported timed out
+# (lib/async.cyr explains). Not by asking poll(2) about the fd, as the epoll arm does: Darwin's poll
+# calls a regular file readable at its end, where its EVFILT_READ waits, and that park never timed out.
+# The loop ends: a poll that answers 1 woke a parked task or used up a one-shot registration, and no task
+# runs here to park again or to add one. An event is given to its owner as a step's own poll gives it: a
+# deadline sentinel, an interval, a child's exit. CHANGELOG [6.8.2]
 fn _async_expire(rt): i64 {
-    var now = 0 - 1;
+    if (_async_poll_ms(rt) != 0) { return 0; }       # no parked deadline has passed
+    var now = clock_now_ns();
+    while (_async_kev_poll(rt, 0) == 1) { continue; }
     var n = 0;
     var t = load64(rt + 8);
     while (t != 0) {
         if (load64(t + 16) == TASK_WAITING) {
             var d = load64(t + 64);
             if (d >= 0) {
-                if (now < 0) { now = clock_now_ns(); }
                 if (now >= d) {
                     var ident = load64(t + 32);
                     var bits = load64(t + 56);
@@ -322,8 +340,11 @@ fn _async_kev_unregister(rt, ident, bits): i64 {
 # Collect up to _KEV_BATCH events from the runtime's kqueue — blocking until one arrives when `ms` is
 # negative, for at most `ms` milliseconds otherwise (0: return at once; 6.7.21: the soonest parked
 # deadline) — and wake whoever fired. kqueue reports ONE event per (ident, filter), so the
-# directions of one fd, a timer and a pid arrive as distinct events. Returns the number of events
-# taken.
+# directions of one fd, a timer and a pid arrive as distinct events. Returns 1 when one of them woke a
+# task, or was a registration's only one (EV_ONESHOT, which kevent gives back in the event's flags):
+# another poll may find what was queued behind them. Else 0: no event, or only periodic timers that
+# fired again before their tasks have run. Those never stop (2000 intervals of 1 ms refill the kqueue
+# faster than it is read), and they queue behind every event that was there before them.
 fn _async_kev_poll(rt, ms): i64 {
     var evb[_KEV_BATCH * _KEV_SIZE];
     var ts[16];
@@ -334,13 +355,15 @@ fn _async_kev_poll(rt, ms): i64 {
         store64(&ts + 8, (ms % 1000) * 1000000);
     }
     var nr = sys_kevent(load64(rt), 0, 0, &evb, _KEV_BATCH, tsp);
+    var used = 0;
     var ei = 0;
     while (ei < nr) {
         var eo = ei * _KEV_SIZE;
-        _async_kev_wake(rt, load64(&evb + eo), _async_kev_bit(load16(&evb + eo + 8)));
+        var woke = _async_kev_wake(rt, load64(&evb + eo), _async_kev_bit(load16(&evb + eo + 8)));
+        if (woke > 0 || (load16(&evb + eo + 10) & _EV_ONESHOT) != 0) { used = 1; }
         ei = ei + 1;
     }
-    return nr;
+    return used;
 }
 
 # Drive the reactor until either watched handle is DONE, or — both 0 — until idle.
@@ -379,7 +402,8 @@ fn async_join_all(rt, handles, n, results): i64 {
     return n;
 }
 
-# Await the first handle to complete; returns its index, or -1 if idle with none done.
+# Run the loop until one of the handles is done; returns the index of the first in the array that is, or -1
+# if idle with none done. Others may be done too; none is cancelled (lib/async.cyr).
 # v6.4.37 (P3).
 fn async_select(rt, handles, n): i64 {
     while (1 == 1) {
@@ -943,17 +967,30 @@ fn _asm_relay_unread(rfd, k): i64 {
     return 0;
 }
 
+# Wait until async_timeout's child has written its result, or has ended without one, for at most `ms`
+# milliseconds (< 0: no limit; 0: one look). 1: read it; 0: the time is over; else poll's error. A signal
+# does not end it: kevent's -EINTR read as "timed out", and the body was killed. Mirror of lib/async.cyr's.
+# CHANGELOG [6.8.3]
+fn _async_timeout_wait(rfd, ms): i64 {
+    var until = _async_deadline_ns(ms);
+    while (1 == 1) {
+        var left = _async_ms_left(until);
+        var r = fd_wait_ready(rfd, 0, left);
+        if (r != 0 && r != 0 - 4) { return r; }
+        if (left == 0) { return 0; }
+    }
+    return 0;
+}
+
 # Run `fp(arg)` in a forked child and wait at most `ms` milliseconds for its 8-byte result
 # (`ms < 0` waits without limit). Returns the result, or -1 if the deadline fired (the child is
 # SIGKILLed and reaped), the body did not deliver a whole result (it exited early or crashed), or
-# the pipe, kqueue or fork failed. ⚠ A body that legitimately returns -1 is indistinguishable
+# the pipe or fork failed. ⚠ A body that legitimately returns -1 is indistinguishable
 # from a failure — the same contract as the epoll backend.
 # ⛔ Until 6.6.10 this ran the body INLINE and ignored `ms` (the agnos no-fork rationale, on a
 # kernel with fork). The result is accepted only on an EXACT 8-byte read: a child that died before
 # writing wakes the wait with EOF, and taking whatever the buffer held then is the stale-result
-# defect the Linux arm had (CHANGELOG [6.6.10]). The registration is its own changelist-only
-# call: riding the waiting call, an error would come back as an EV_ERROR "event" and the read
-# after it would block. CHANGELOG [6.6.10]
+# defect the Linux arm had. CHANGELOG [6.6.10]
 fn async_timeout(fp, arg, ms): i64 {
     var pipefd[16];
     store64(&pipefd, 0);
@@ -961,10 +998,9 @@ fn async_timeout(fp, arg, ms): i64 {
     if (sys_pipe(&pipefd) < 0) { return 0 - 1; }
     var rfd = load32(&pipefd);
     var wfd = load32(&pipefd + 4);
-    var kq = sys_kqueue();
-    if (kq < 0) { sys_close(rfd); sys_close(wfd); return 0 - 1; }
-    var pid = sys_fork();
-    if (pid < 0) { sys_close(rfd); sys_close(wfd); sys_close(kq); return 0 - 1; }
+    # fork_safe: the body may allocate, and another thread may hold an allocator lock now. CHANGELOG [6.8.1]
+    var pid = fork_safe();
+    if (pid < 0) { sys_close(rfd); sys_close(wfd); return 0 - 1; }
     if (pid == 0) {
         sys_close(rfd);
         var out[8];
@@ -973,27 +1009,12 @@ fn async_timeout(fp, arg, ms): i64 {
         sys_exit(0);
     }
     sys_close(wfd);
-    var nr = _async_kev_change(kq, rfd, _KEVF_READ, _EV_ADD, 0, 0);
-    if (nr >= 0) {
-        var ev[_KEV_SIZE];
-        var ts[16];
-        store64(&ts, ms / 1000);
-        store64(&ts + 8, (ms % 1000) * 1000000);
-        var tsp = &ts;
-        if (ms < 0) { tsp = 0; }
-        nr = sys_kevent(kq, 0, 0, &ev, 1, tsp);
-    }
-    sys_close(kq);
-    if (nr > 0) {
-        var rbuf[8];
-        var got = sys_read(rfd, &rbuf, 8);
-        sys_close(rfd);
-        sys_waitpid(pid, 0, 0);
-        if (got == 8) { return load64(&rbuf); }
-        return 0 - 1;
-    }
-    sys_kill(pid, 9);
-    sys_waitpid(pid, 0, 0);
+    var got = 0 - 1;
+    var rbuf[8];
+    if (_async_timeout_wait(rfd, ms) == 1) { got = sys_read(rfd, &rbuf, 8); }
+    else { sys_kill(pid, 9); }
     sys_close(rfd);
+    _async_reap_code(pid);
+    if (got == 8) { return load64(&rbuf); }
     return 0 - 1;
 }

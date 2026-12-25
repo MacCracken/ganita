@@ -192,7 +192,7 @@ public fn str_replace_all(s, old, new_str): i64 {
 # ======================================================================
 #
 # Linear-time matching, no backtracking. Supports: literals + escapes
-# (\\ \. \n \r \t \0 \a \b \f \v \X for any other byte), . any-char,
+# (\\ \. \n \r \t \0 \a \f \v, \b in a class, \X for any other byte), . any-char,
 # anchors ^ $, char classes [abc] [^abc] [a-z], predefined classes
 # \d \D \w \W \s \S, quantifiers * + ? {n} {n,} {n,m} (greedy AND
 # lazy via trailing ?), alternation |, grouping (...) capturing and
@@ -493,6 +493,7 @@ fn _re_lit(st: *_ReC): i64 {
     if (e == 116) { return 9; }
     if (e == 48)  { return 0; }
     if (e == 97)  { return 7; }
+    if (e == 98)  { return 8; }      # in a class only: outside one it is a word boundary
     if (e == 102) { return 12; }
     if (e == 118) { return 11; }
     return e;
@@ -697,7 +698,7 @@ fn _re_quantify(st: *_ReC, g: *_ReG): i64 {
     if (c != 63 && g.empty == 1) { return _re_loop(st, g, c == 43, lazy); }
     var at = g.start;
     var k = st.n - at;
-    if (k == 0) { st.err = 1; return 0; }
+    if (k == 0) { return 0; }        # (?:)? : nothing, as (?:)* is
     if (c != 43) { g.empty = 1; }
     if (c == 43) {
         # a+ : body ; SPLIT back, on
@@ -745,12 +746,13 @@ fn _re_quantify_braces(st: *_ReC, g: *_ReG): i64 {
     var opt = hi - lo;
     if (opened == 1) { opt = 1; }
     var loop = opened == 1 && g.empty == 1;
-    if ((k == 0 && loop == 0) || opt < 0 || opt > _RE_MAX_SPLITS || hi > 1000) { st.err = 1; return 0; }
+    if (opt < 0 || opt > _RE_MAX_SPLITS || hi > 1000) { st.err = 1; return 0; }
     var more = lo + opt - 1;                  # copies made after the first
     if (lo == 0) { more = opt; }
     st.class_n = st.class_n + more * (st.class_n - g.classes);
     if (st.class_n > REGEX_MAX_CLASSES) { st.err = 1; return 0; }
     if (loop == 1) { return _re_loop(st, g, lo, lazy); }
+    if (k == 0) { return 0; }                 # (?:){2} : the same
     if (lo == 0) { g.empty = 1; }
     st.marks = g.marks + (lo + opt) * (st.marks - g.marks);
     var p = at + lo * k;
@@ -1270,7 +1272,7 @@ public fn regex_search_a(a, prog, s, len, from, caps): i64 {
 # regex_match_a — does `prog` match s[0 .. len) from offset 0? 1 (with the groups in `caps`, as
 # regex_search_a), 0, or -2 when Allocator a refuses the scratch memory. CHANGELOG [6.7.22]
 public fn regex_match_a(a, prog, s, len, caps): i64 {
-    if (prog == 0) { return 0; }
+    if (prog == 0 || len < 0) { return 0; }        # a `$` read the byte at s, and a* matched there
     var best: i64[REGEX_MAX_SAVES];
     var r = _re_run_a(a, prog, s, len, 0, 1, &best);
     if (r == 1 && caps != 0) { memcpy(caps, &best, REGEX_MAX_SAVES * 8); }

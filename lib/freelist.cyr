@@ -152,28 +152,26 @@ var _fl_lock = 0;
 #
 # ⚠ NO `atomic_fence()` here — a correction, not an omission. What orders the lock is
 # atomic_cas itself, as lib/sync.cyr's header puts it: on x86_64 `lock cmpxchg` is a full
-# barrier, and on aarch64 it is ldaxr / stlxr, acquire-release since the aarch64
-# atomics-barrier bug (v6.1.38). A fence after a winning CAS is pure cost: atomic_fence is an
+# barrier, and on aarch64 it is ldaxr / stlxr, acquire-release since the aarch64 atomics-barrier
+# bug (v6.1.38), as riscv64's is. A fence after a winning CAS is pure cost: atomic_fence is an
 # out-of-line call emitting `mfence` on x86, measured at ~22 ns, about 2× the whole CAS and
 # 83 % of the cost of the lock. Fenced both sides the alloc/free pair cost 142.6 ns against
 # 25.4 ns unlocked (5.6×); without the redundant fences, 49.3 ns (1.94×). lib/alloc.cyr's lock
-# lost its two x86 fences in 6.8.0 and keeps its aarch64 `dmb ish` pair. CHANGELOG [6.8.0]
+# lost its two x86 fences in 6.8.0 and keeps the pair on every other architecture. CHANGELOG [6.8.0]
+#
+# ⛔ The spin stands outside any arch ladder, as alloc.cyr's does: an arm for x86 and one for aarch64
+# (through 6.8.0) left a lock that locks nothing on every other architecture. CHANGELOG [6.8.1]
 fn _fl_lock_acquire(): i64 {
-    #ifdef CYRIUS_ARCH_X86
     while (atomic_cas(&_fl_lock, 0, 1) == 0) { }
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    while (atomic_cas(&_fl_lock, 0, 1) == 0) { }
-    #endif
     return 0;
 }
 
 # Release the freelist spinlock.
 #
-# ⚠ The store must be a RELEASE: aarch64's plain `str` carries no ordering at all, so
+# ⚠ The store must be a RELEASE: a plain store carries no ordering on aarch64 or riscv64, so
 # the critical section's `_fl_heads` / `_fl_arena_pos` writes could be observed AFTER
 # the lock drops and the next acquirer would splice a stale head. atomic_store_release
-# is `stlr` there (it was a full `dmb ish` + `str`) and a plain store on x86, whose TSO
+# is `stlr` on aarch64 (it was a full `dmb ish` + `str`) and a plain store on x86, whose TSO
 # model already makes every store a release (the Linux kernel's x86 `spin_unlock` is a
 # `mov`). CHANGELOG [6.7.20]
 fn _fl_lock_release(): i64 {

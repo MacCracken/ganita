@@ -1,0 +1,541 @@
+# syscalls_riscv64_linux.cyr — Linux riscv64 system calls: numbers, constants, struct layouts, wrappers
+# Usage: include "lib/syscalls.cyr", which picks the peer of the target; never this file directly.
+#
+# Numbers: the kernel's generic table as riscv64 takes it (tests/data/syscalls/riscv64.tbl, from Linux's own
+# scripts/syscall.tbl). ⭐ EVERY ONE IS 1000 + THE KERNEL'S. On riscv64 a number under 1000 is x86_64's, as it is
+# everywhere in cyrius source, and the compiler translates it; 1000 + N is riscv64's own N
+# (src/backend/riscv64/syscalls.cyr). So no name here can be taken for another call, which on aarch64 needed a
+# private alias number per clash. ⛔ A number the KERNEL reads (a seccomp filter compares seccomp_data.nr) is the name
+# less 1000.
+#
+# Three names keep x86_64's number, because the call has no like of its own here and the translation reshapes its
+# arguments: SYS_RENAMEAT (renameat2), SYS_POLL (ppoll) and SYS_EPOLL_WAIT (epoll_pwait).
+#
+# Like aarch64, riscv64 has no open, stat, mkdir, unlink, link, symlink, readlink, chmod, access, dup2, pipe, fork or
+# pause: the wrappers below make the *at call, dup3, pipe2, clone and ppoll of them. Unlike it, it has no renameat, and
+# the O_* values are the generic ones, x86_64's.
+#
+# What the kernel says is committed data, not this file's word: tests/gates/platform/syscall_peer_kernel_agreement.sh
+# holds the numbers to riscv64.tbl, and tests/gates/platform/riscv64_peer_calls.sh every constant and offset to
+# riscv64_abi.tbl and each wrapper to the call it should make. CHANGELOG [6.8.1]
+
+enum SysNr {
+    # Files
+    SYS_READ = 1063;
+    SYS_WRITE = 1064;
+    SYS_CLOSE = 1057;
+    SYS_LSEEK = 1062;
+    SYS_DUP = 1023;
+    SYS_DUP3 = 1024;
+    SYS_FCNTL = 1025;
+    SYS_IOCTL = 1029;
+    SYS_FLOCK = 1032;
+    SYS_FSYNC = 1082;
+    SYS_FDATASYNC = 1083;
+    SYS_TRUNCATE = 1045;
+    SYS_FTRUNCATE = 1046;
+    SYS_GETDENTS64 = 1061;
+    SYS_PIPE2 = 1059;
+
+    # Paths. A call the generic table keeps only in its *at form has no bare name here (open, stat, mkdir, unlink, ..)
+    SYS_OPENAT = 1056;
+    SYS_NEWFSTATAT = 1079;
+    SYS_FSTAT = 1080;
+    SYS_STATX = 1291;
+    SYS_MKDIRAT = 1034;
+    SYS_MKNODAT = 1033;
+    SYS_UNLINKAT = 1035;
+    SYS_SYMLINKAT = 1036;
+    SYS_READLINKAT = 1078;
+    SYS_LINKAT = 1037;
+    SYS_RENAMEAT = 264;   # x86_64's number: riscv64 has renameat2 alone, and gets it with flags 0
+    SYS_RENAMEAT2 = 1276;
+    SYS_FACCESSAT = 1048;
+    SYS_FCHMOD = 1052;
+    SYS_FCHMODAT = 1053;
+    SYS_FCHMODAT2 = 1452;
+    SYS_FCHOWN = 1055;
+    SYS_FCHOWNAT = 1054;
+    SYS_UTIMENSAT = 1088;
+    SYS_GETCWD = 1017;
+    SYS_CHDIR = 1049;
+    SYS_FCHDIR = 1050;
+    SYS_STATFS = 1043;
+    SYS_FSTATFS = 1044;
+
+    # Extended attributes
+    SYS_SETXATTR = 1005;
+    SYS_LSETXATTR = 1006;
+    SYS_FSETXATTR = 1007;
+    SYS_GETXATTR = 1008;
+    SYS_LGETXATTR = 1009;
+    SYS_FGETXATTR = 1010;
+    SYS_LISTXATTR = 1011;
+    SYS_LLISTXATTR = 1012;
+    SYS_FLISTXATTR = 1013;
+    SYS_REMOVEXATTR = 1014;
+    SYS_LREMOVEXATTR = 1015;
+    SYS_FREMOVEXATTR = 1016;
+
+    # Waiting for files
+    SYS_PPOLL = 1073;
+    SYS_POLL = 7;   # x86_64's number: ppoll, the milliseconds made a timespec
+    SYS_SIGNALFD4 = 1074;
+    SYS_EPOLL_CREATE1 = 1020;
+    SYS_EPOLL_CTL = 1021;
+    SYS_EPOLL_PWAIT = 1022;
+    SYS_EPOLL_WAIT = 232;   # x86_64's number: epoll_pwait with no signal mask
+    SYS_TIMERFD_CREATE = 1085;
+    SYS_TIMERFD_SETTIME = 1086;
+    SYS_INOTIFY_INIT1 = 1026;
+    SYS_INOTIFY_ADD_WATCH = 1027;
+    SYS_INOTIFY_RM_WATCH = 1028;
+
+    # Processes, ids and signals
+    SYS_CLONE = 1220;
+    SYS_EXECVE = 1221;
+    SYS_EXECVEAT = 1281;
+    SYS_EXIT = 1093;
+    SYS_EXIT_GROUP = 1094;
+    SYS_WAIT4 = 1260;
+    SYS_WAITID = 1095;
+    SYS_KILL = 1129;
+    SYS_GETPID = 1172;
+    SYS_GETPPID = 1173;
+    SYS_GETTID = 1178;
+    SYS_SETSID = 1157;
+    SYS_SET_TID_ADDRESS = 1096;
+    SYS_PIDFD_OPEN = 1434;
+    SYS_GETUID = 1174;
+    SYS_GETGID = 1176;
+    SYS_GETEUID = 1175;
+    SYS_GETEGID = 1177;
+    SYS_SETUID = 1146;
+    SYS_SETGID = 1144;
+    SYS_SETGROUPS = 1159;
+    SYS_SETRESUID = 1147;
+    SYS_SETRESGID = 1149;
+    SYS_RT_SIGPROCMASK = 1135;
+    SYS_FUTEX = 1098;
+    SYS_SCHED_YIELD = 1124;
+    SYS_PRCTL = 1167;
+    SYS_SECCOMP = 1277;
+    SYS_GETRLIMIT = 1163;
+
+    # Memory
+    SYS_BRK = 1214;
+    SYS_MMAP = 1222;
+    SYS_MUNMAP = 1215;
+    SYS_MEMFD_CREATE = 1279;
+    SYS_PROCESS_VM_READV = 1270;
+    SYS_PROCESS_VM_WRITEV = 1271;
+
+    # Time and randomness
+    SYS_CLOCK_GETTIME = 1113;
+    SYS_GETTIMEOFDAY = 1169;
+    SYS_NANOSLEEP = 1101;
+    SYS_GETRANDOM = 1278;
+
+    # Mounts, namespaces, capabilities, the system
+    SYS_MOUNT = 1040;
+    SYS_UMOUNT2 = 1039;
+    SYS_OPEN_TREE = 1428;
+    SYS_MOVE_MOUNT = 1429;
+    SYS_FSOPEN = 1430;
+    SYS_FSCONFIG = 1431;
+    SYS_FSMOUNT = 1432;
+    SYS_UNSHARE = 1097;
+    SYS_CHROOT = 1051;
+    SYS_PIVOT_ROOT = 1041;
+    SYS_CAPGET = 1090;
+    SYS_CAPSET = 1091;
+    SYS_LANDLOCK_CREATE_RULESET = 1444;
+    SYS_LANDLOCK_ADD_RULE = 1445;
+    SYS_LANDLOCK_RESTRICT_SELF = 1446;
+    SYS_SYNC = 1081;
+    SYS_REBOOT = 1142;
+    SYS_UNAME = 1160;
+    SYS_SYSINFO = 1179;
+
+    # Sockets
+    SYS_SOCKET = 1198;
+    SYS_SOCKETPAIR = 1199;
+    SYS_SETSOCKOPT = 1208;
+    SYS_BIND = 1200;
+    SYS_LISTEN = 1201;
+    SYS_GETSOCKNAME = 1204;
+    SYS_GETPEERNAME = 1205;
+    SYS_CONNECT = 1203;
+    SYS_ACCEPT4 = 1242;
+    SYS_RECVFROM = 1207;
+    SYS_RECVMSG = 1212;
+    SYS_SENDTO = 1206;
+    SYS_SENDMSG = 1211;
+}
+
+# ================================================================
+# Constants. Each is a VALUE the kernel reads as it is: nothing translates it, so it is this kernel's own.
+# ================================================================
+
+# The tag a seccomp filter checks `seccomp_data.arch` against FIRST: EM_RISCV (243) | __AUDIT_ARCH_64BIT |
+# __AUDIT_ARCH_LE.
+enum AuditArch {
+    AUDIT_ARCH_NATIVE = 0xC00000F3;
+}
+
+enum CloneFlag {
+    CLONE_VM = 256;
+    CLONE_FS = 512;
+    CLONE_FILES = 1024;
+    CLONE_SIGHAND = 2048;
+    CLONE_THREAD = 65536;
+    CLONE_SYSVSEM = 262144;
+    CLONE_SETTLS = 524288;
+    CLONE_PARENT_SETTID = 1048576;
+    CLONE_CHILD_CLEARTID = 2097152;
+}
+
+enum MmapConst {
+    PROT_READ = 1;
+    PROT_WRITE = 2;
+    PROT_EXEC = 4;
+    MAP_PRIVATE = 2;
+    MAP_ANONYMOUS = 32;
+    MAP_STACK = 131072;
+}
+
+enum FutexOp {
+    FUTEX_WAIT = 0;
+    FUTEX_WAKE = 1;
+    FUTEX_PRIVATE_FLAG = 128;
+}
+
+# asm-generic/fcntl.h's values, which x86_64 takes too. ⚠ Not aarch64's: there the last four trade places, so a value
+# copied from that peer follows the symlink O_NOFOLLOW was to refuse.
+enum OpenFlag {
+    O_RDONLY = 0;
+    O_WRONLY = 1;
+    O_RDWR = 2;
+    O_CREAT = 64;
+    O_EXCL = 128;
+    O_TRUNC = 512;
+    O_APPEND = 1024;
+    O_NONBLOCK = 2048;
+    O_CLOEXEC = 524288;
+    O_DIRECT = 16384;
+    O_LARGEFILE = 32768;
+    O_DIRECTORY = 65536;
+    O_NOFOLLOW = 131072;
+}
+
+enum Signal {
+    SIGHUP = 1;
+    SIGINT = 2;
+    SIGQUIT = 3;
+    SIGKILL = 9;
+    SIGUSR1 = 10;
+    SIGUSR2 = 12;
+    SIGTERM = 15;
+    SIGCHLD = 17;
+    SIGCONT = 18;
+    SIGSTOP = 19;
+    SIGPWR = 30;
+}
+
+enum SigAction {
+    SIG_BLOCK = 0;
+    SIG_UNBLOCK = 1;
+    SIG_SETMASK = 2;
+}
+
+enum MsFlag {
+    MS_RDONLY = 1;
+    MS_NOSUID = 2;
+    MS_NODEV = 4;
+    MS_NOEXEC = 8;
+    MS_REMOUNT = 32;
+    MS_BIND = 4096;
+    MS_MOVE = 8192;
+}
+
+enum EpollConst {
+    EPOLL_CLOEXEC = 524288;
+    EPOLL_CTL_ADD = 1;
+    EPOLL_CTL_DEL = 2;
+    EPOLL_CTL_MOD = 3;
+    EPOLLIN = 1;
+    EPOLLOUT = 4;
+    EPOLLERR = 8;
+    EPOLLHUP = 16;
+}
+
+enum TimerConst {
+    CLOCK_MONOTONIC = 1;
+    TFD_NONBLOCK = 2048;
+    TFD_CLOEXEC = 524288;
+}
+
+enum WaitFlag {
+    WNOHANG = 1;
+    WUNTRACED = 2;
+}
+
+enum SfdFlag {
+    SFD_NONBLOCK = 2048;
+    SFD_CLOEXEC = 524288;
+}
+
+enum RebootCmd {
+    RB_POWER_OFF = 0x4321FEDC;
+    RB_AUTOBOOT = 0x01234567;
+    RB_HALT_SYSTEM = 0xCDEF0123;
+}
+
+enum Errno {
+    EPERM = 1;
+    ENOENT = 2;
+    ESRCH = 3;
+    EINTR = 4;
+    EIO = 5;
+    ENXIO = 6;
+    ECHILD = 10;
+    EAGAIN = 11;
+    EACCES = 13;
+    EBUSY = 16;
+    EEXIST = 17;
+    ENOTDIR = 20;
+    EISDIR = 21;
+    EINVAL = 22;
+    ENFILE = 23;
+    EMFILE = 24;
+    ENOSPC = 28;
+}
+
+enum StdFd {
+    STDIN_FD = 0;
+    STDOUT_FD = 1;
+    STDERR_FD = 2;
+}
+
+# Reboot magic
+var LINUX_REBOOT_MAGIC1 = 0xFEE1DEAD;
+var LINUX_REBOOT_MAGIC2 = 672274793;
+
+# Offsets into struct stat (asm-generic/stat.h, 128 bytes: aarch64's layout, not x86_64's). STAT_BUFSZ is the 144 of
+# every peer, so a caller's buffer is one size on all of them.
+enum Stat {
+    STAT_MODE = 16;
+    STAT_NLINK = 20;
+    STAT_UID = 24;
+    STAT_GID = 28;
+    STAT_SIZE = 48;
+    STAT_MTIME = 88;
+    STAT_MTIME_NSEC = 96;
+    STAT_BUFSZ = 144;
+}
+
+# ================================================================
+# Wrappers: the ones whose body is this architecture's. The rest are lib/syscalls_linux_common.cyr's.
+# ================================================================
+
+include "lib/syscalls_linux_common.cyr"
+
+# Open the file at `path` (openat from the working directory). Returns the fd or -errno.
+fn sys_open(path, flags, mode): i64 {
+    return syscall(SYS_OPENAT, AT_FDCWD, path, flags, mode);
+}
+
+# Fill `buf` (STAT_BUFSZ bytes, read through STAT_*) with the status of the file at `path`, following a symlink.
+fn sys_stat(path, buf): i64 {
+    return syscall(SYS_NEWFSTATAT, AT_FDCWD, path, buf, 0);
+}
+
+# sys_stat of the symlink ITSELF rather than its target.
+fn sys_lstat(path, buf): i64 {
+    return sys_fstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
+}
+
+# Duplicate `oldfd` onto `newfd`, closing what `newfd` was. Returns `newfd` or -errno. dup3 refuses the same fd twice
+# (-EINVAL) where dup2 answers it when it is open and -EBADF when it is not, so that case asks fcntl(F_GETFD).
+fn sys_dup2(oldfd, newfd): i64 {
+    if (oldfd == newfd) {
+        if (sys_fcntl(oldfd, 1, 0) < 0) { return 0 - 9; }   # F_GETFD; EBADF: not open
+        return oldfd;
+    }
+    return syscall(SYS_DUP3, oldfd, newfd, 0);
+}
+
+# Create the directory `path` with permission bits `mode`.
+fn sys_mkdir(path, mode): i64 {
+    return syscall(SYS_MKDIRAT, AT_FDCWD, path, mode);
+}
+
+# Remove the empty directory `path`.
+fn sys_rmdir(path): i64 {
+    return syscall(SYS_UNLINKAT, AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+# Remove the name `path`.
+fn sys_unlink(path): i64 {
+    return syscall(SYS_UNLINKAT, AT_FDCWD, path, 0);
+}
+
+# Flush the file's data and metadata to its device. Returns 0 or -errno.
+fn sys_fsync(fd): i64 {
+    return syscall(SYS_FSYNC, fd);
+}
+
+# Flush the file's data, and only the metadata needed to read it back.
+fn sys_fdatasync(fd): i64 {
+    return syscall(SYS_FDATASYNC, fd);
+}
+
+# Change the owner and group of `path` relative to `dirfd`; -1 leaves one unchanged. With AT_SYMLINK_NOFOLLOW it is
+# lchown.
+fn sys_fchownat(dirfd, path, uid, gid, flags): i64 {
+    return syscall(SYS_FCHOWNAT, dirfd, path, uid, gid, flags);
+}
+
+# Make `linkpath` a symlink whose text is `target`.
+fn sys_symlink(target, linkpath): i64 {
+    return syscall(SYS_SYMLINKAT, target, AT_FDCWD, linkpath);
+}
+
+# Make `newpath` a second name of the file at `oldpath`; a symlink there is linked itself, not followed.
+fn sys_link(oldpath, newpath): i64 {
+    return sys_linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+}
+
+# Rename `oldpath` to `newpath`, replacing it, within one filesystem.
+fn sys_rename(oldpath, newpath): i64 {
+    return sys_renameat(AT_FDCWD, oldpath, AT_FDCWD, newpath);
+}
+
+# The text of the symlink `path` into `buf`: the bytes written, at most `bufsize`, with NO NUL after them, or -errno.
+fn sys_readlink(path, buf, bufsize): i64 {
+    return syscall(SYS_READLINKAT, AT_FDCWD, path, buf, bufsize);
+}
+
+# Set the permission bits of `path`, following a symlink.
+fn sys_chmod(path, mode): i64 {
+    return syscall(SYS_FCHMODAT, AT_FDCWD, path, mode);
+}
+
+# May the REAL uid and gid reach `path` as `mode` asks (R_OK 4, W_OK 2, X_OK 1, 0 for "does it exist")? 0 or -errno.
+fn sys_access(path, mode): i64 {
+    return syscall(SYS_FACCESSAT, AT_FDCWD, path, mode);
+}
+
+# Copy the process: 0 in the child, the child's pid in the parent, or -errno. clone with SIGCHLD alone is fork(2).
+fn sys_fork(): i64 {
+    return syscall(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+}
+
+# Create a pipe: two i32 fds at `fds`, the read end first.
+fn sys_pipe(fds): i64 {
+    return syscall(SYS_PIPE2, fds, 0);
+}
+
+# Sleep until a signal handler has run: -EINTR. ppoll on nothing, for ever, is pause(2).
+fn sys_pause(): i64 {
+    return syscall(SYS_PPOLL, 0, 0, 0, 0, 0);
+}
+
+# A new, empty signal set (8 bytes, bit signum - 1), or 0 when the allocation fails.
+fn sigset_new(): i64 {
+    var set = alloc(8);
+    if (set == 0) { return 0; }
+    store64(set, 0);
+    return set;
+}
+
+# Add `signum` to the set. Returns 0.
+fn sigset_add(set, signum): i64 {
+    store64(set, load64(set) | (1 << (signum - 1)));
+    return 0;
+}
+
+# 1 when `signum` is in the set, else 0.
+fn sigset_has(set, signum): i64 {
+    if ((load64(set) & (1 << (signum - 1))) != 0) { return 1; }
+    return 0;
+}
+
+# The size of one epoll_event, { u32 events, u64 data }: the stride of the array sys_epoll_wait fills. Only x86_64
+# packs it (12 bytes); here `data` is aligned, at 8.
+const EPOLL_EVENT_SIZE = 16;
+
+# Fill the epoll_event at `ev`, a buffer of EPOLL_EVENT_SIZE bytes the caller owns. Returns `ev`, for sys_epoll_ctl.
+fn epoll_event_set(ev, events, data): i64 {
+    store32(ev, events);
+    store64(ev + 8, data);
+    return ev;
+}
+
+# A new epoll_event, filled, or 0 when the allocation fails.
+fn epoll_event_new(events, data): i64 {
+    var ev = alloc(16);
+    if (ev == 0) { return 0; }
+    return epoll_event_set(ev, events, data);
+}
+
+# The events mask of the epoll_event at `ev`.
+fn epoll_event_events(ev): i64 { return load32(ev); }
+
+# The u64 data of the epoll_event at `ev`.
+fn epoll_event_data(ev): i64 { return load64(ev + 8); }
+
+# Wait up to `timeout` milliseconds (-1: for ever) for events on `epfd`, at most `maxevents` of them into `events`.
+# Returns how many, 0 on a timeout, or -errno.
+fn sys_epoll_wait(epfd, events, maxevents, timeout): i64 {
+    return syscall(SYS_EPOLL_WAIT, epfd, events, maxevents, timeout);
+}
+
+# A new itimerspec, { interval: {sec, nsec}, value: {sec, nsec} }, in whole seconds, or 0 when the allocation fails.
+fn timerspec_new(interval_sec, initial_sec): i64 {
+    var ts = alloc(32);
+    if (ts == 0) { return 0; }
+    store64(ts, interval_sec);
+    store64(ts + 8, 0);
+    store64(ts + 16, initial_sec);
+    store64(ts + 24, 0);
+    return ts;
+}
+
+# How often the timer fd has fired since it was last read, or 0.
+fn timerfd_drain(fd): i64 {
+    var buf[8];
+    var n = sys_read(fd, &buf, 8);
+    if (n == 8) { return load64(&buf); }
+    return 0;
+}
+
+# 1 when a system call's result is an error (-errno), else 0.
+fn is_err(ret): i64 {
+    if (ret < 0) { return 1; }
+    return 0;
+}
+
+# The errno of a failed call's result.
+fn err_code(ret): i64 {
+    return 0 - ret;
+}
+
+# What an inotify watch reports.
+enum InotifyEvent {
+    IN_MODIFY = 2;
+    IN_CREATE = 256;
+    IN_DELETE = 512;
+    IN_MOVED_FROM = 64;
+    IN_MOVED_TO = 128;
+    IN_CLOSE_WRITE = 8;
+}
+
+# A new inotify instance: its fd or -errno.
+fn sys_inotify_init(): i64 { return syscall(SYS_INOTIFY_INIT1, 0); }
+
+# Watch `path` for the IN_* events of `mask`. Returns the watch descriptor or -errno.
+fn sys_inotify_add_watch(fd, path, mask): i64 { return syscall(SYS_INOTIFY_ADD_WATCH, fd, path, mask); }
+
+# Drop the watch `wd`.
+fn sys_inotify_rm_watch(fd, wd): i64 { return syscall(SYS_INOTIFY_RM_WATCH, fd, wd); }

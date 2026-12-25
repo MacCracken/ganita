@@ -48,7 +48,9 @@ include "lib/string.cyr"
 # Builder convenience:
 #   var s: [u8] = 0;  slice_of(&s, &data, 5);   # same as slice_set
 
-# Initialize slice in-place. Returns 0.
+# Initialize slice in-place. Returns 0. It stores what it is given: a slice of negative length has no element, so
+# every index into it is a bounds violation (exit 134), and the helpers that read its length as a count of bytes
+# move nothing (slice_copy_bytes 0, slice_eq_bytes 0, sys_read_slice -22).
 fn slice_set(s, ptr, len): i64 {
     store64(s, ptr);
     store64(s + 8, len);
@@ -302,20 +304,27 @@ fn slice_unchecked_get_16(s_addr, idx): i64 {
 
 # Read up to s.len bytes from fd into s.data. Returns the
 # byte count read (or negative errno). Convenience wrapper
-# around sys_read for slice-typed buffers.
+# around sys_read for slice-typed buffers. A negative length is
+# -22 (EINVAL) with nothing read. A slice of 4 GiB or more reads at
+# most 1 GiB a call on Windows (its sys_read). CHANGELOG [6.8.3]
 fn sys_read_slice(fd, s): i64 {
-    return sys_read(fd, load64(s), load64(s + 8));
+    var n = load64(s + 8);
+    if (n < 0) { return 0 - 22; }
+    return sys_read(fd, load64(s), n);
 }
 
 # Copy min(dst.len, src.len) bytes from src.data to dst.data.
 # Returns the byte count copied. Truncates against the
 # shorter slice rather than overrunning (canonical memcpy(n)
 # can't enforce this — caller has to compute min upfront).
+# A negative length on either side copies nothing and answers 0
+# (it answered the length itself until 6.8.3).
 fn slice_copy_bytes(dst, src): i64 {
     var dn = load64(dst + 8);
     var sn = load64(src + 8);
     var n = dn;
     if (sn < n) { n = sn; }
+    if (n < 0) { return 0; }
     memcpy(load64(dst), load64(src), n);
     return n;
 }
@@ -323,9 +332,12 @@ fn slice_copy_bytes(dst, src): i64 {
 # Compare two slices' byte contents. Returns 1 on equal, 0
 # otherwise. Length-mismatched slices are unequal by
 # definition (no prefix-match semantics — use a different
-# helper if that's the intent).
+# helper if that's the intent), and a slice of negative length,
+# which has no bytes to compare, equals none, itself included
+# (two of -5 were equal until 6.8.3).
 fn slice_eq_bytes(a, b): i64 {
     var an = load64(a + 8);
     if (an != load64(b + 8)) { return 0; }
+    if (an < 0) { return 0; }
     return memeq(load64(a), load64(b), an);
 }

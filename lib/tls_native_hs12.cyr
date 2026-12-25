@@ -283,7 +283,10 @@ fn tls_native_12_verify_data(cipher, master48, label, label_len, handshake_hash,
 # signature_algorithms. NO supported_versions / key_share (those are
 # 1.3 — and the client's ECDHE share rides ClientKeyExchange, not the
 # hello). Buffers the message into CH_BUF/CH_LEN for the retroactive
-# transcript init. Returns the message length or a negative TLS_ERR_*.
+# transcript init. Returns the message length or a negative TLS_ERR_*:
+# TLS_ERR_BUFFER_FULL when `out` is too small, or when a long host name makes
+# the extensions more than the 65,535 bytes their length field can say
+# (6.8.3; it wrote the low 16 bits of that, as _tn_client_hello_write did).
 fn tls_native_12_build_client_hello(ctx, out, out_max): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (load64(ctx + TLS_CTX_OFF_ROLE) != TLS_ROLE_CLIENT) {
@@ -320,6 +323,7 @@ fn tls_native_12_build_client_hello(ctx, out, out_max): i64 {
     # certificate answered "no shared cipher". CHANGELOG [6.6.15]
     var sg_ext = 6 + 2 * _tn_groups_n(_tn_groups(ctx));
     var ext_block = sni_ext + sg_ext + 6 + 20 + 5 + 4 + alpn_ext;
+    if (ext_block > 0xFFFF) { return _tn_ctx_fail(ctx, TLS_ERR_BUFFER_FULL); }
     # cipher_suites = 2-byte len + six supported suites (12 bytes; .83 added RSA + AES-128)
     var body_len = 2 + 32 + 1 + 2 + 12 + 2 + 2 + ext_block;
     var total = _TLS_HANDSHAKE_HEADER_LEN + body_len;
@@ -628,33 +632,34 @@ fn _tn_build_certificate_12(ctx, out, out_max): i64 {
 }
 
 # Client: parse a TLS 1.2 Certificate body (header already stripped).
-# Explicit ordered bounds checks; rejects an empty certificate_list
-# (the server MUST authenticate) and a zero inner cert length; bounds
-# the cert against the list, not just the message. Parses the leaf via
-# sigil x509 and stores it at OFF_SERVER_CERT, and the certificates after it
-# (TLS order, up to 16; one that does not parse is skipped, as the TLS 1.3
-# client skips one) at OFF_SERVER_INTERS for _tn_verify_chain. Every entry
-# must be a non-empty ASN.1Cert inside the list. Returns TLS_OK or a
-# negative TLS_ERR_*.
+# The certificate_list fills the message and its entries, each a non-empty
+# ASN.1Cert with nothing after its DER, fill the list: anything else is decode_error
+# (6.8.1: bytes after the list, or after a certificate in its entry, were ignored,
+# and no refusal here told the server why). An empty list, or
+# an empty first entry, is TLS_ERR_CERT_INVALID: the server MUST authenticate.
+# Parses the leaf via sigil x509 and stores it at OFF_SERVER_CERT, and the
+# certificates after it (TLS order, up to 16; one that does not parse is skipped,
+# as the TLS 1.3 client skips one) at OFF_SERVER_INTERS for _tn_verify_chain.
+# Returns TLS_OK or a negative TLS_ERR_*. CHANGELOG [6.8.1]
 # ⛔ 6.7.18 — WHY the intermediates: this kept the leaf only, so a TLS 1.2 server
 # that sent its intermediate (most do) failed every verifying connect — no path
 # to a root — and no 1.2 chain ever met a CA's nameConstraints. CHANGELOG [6.7.18]
 fn _tn_parse_certificate_12(ctx, body, blen): i64 {
-    if (blen < 3) { return TLS_ERR_BAD_HANDSHAKE; }
+    if (blen < 3) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     var list_len = _tn_be24_r(body);
+    if (3 + list_len != blen) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     if (list_len == 0) { _tn_log_cert(ctx, _TN_PURPOSE_SERVER, "the peer sent none"); return TLS_ERR_CERT_INVALID; }
     var cp = 3;
-    if (cp + list_len > blen) { return TLS_ERR_BAD_HANDSHAKE; }
-    if (cp + 3 > blen) { return TLS_ERR_BAD_HANDSHAKE; }
+    if (cp + 3 > blen) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     var cert_len = _tn_be24_r(body + cp);
     cp = cp + 3;
     if (cert_len == 0) { _tn_log_cert(ctx, _TN_PURPOSE_SERVER, "the peer sent none"); return TLS_ERR_CERT_INVALID; }
-    if (cert_len > list_len - 3) { return TLS_ERR_BAD_HANDSHAKE; }
-    if (cp + cert_len > blen) { return TLS_ERR_BAD_HANDSHAKE; }
+    if (cert_len > list_len - 3) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     var leaf = x509_cert_alloc_into(_tn_arena(ctx));
     if (leaf == 0) { return TLS_ERR_OOM; }
     var lst = _x509_parse_st(body + cp, cert_len, leaf, _tn_arena(ctx));
     if (lst != 1) { _tn_log_unparsed(ctx, _TN_PURPOSE_SERVER, lst); return TLS_ERR_CERT_INVALID; }
+    if (load64(leaf + 8) != cert_len) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     store64(ctx + TLS_CTX_OFF_SERVER_CERT, leaf);
     var list_end = 3 + list_len;
     cp = cp + cert_len;
@@ -662,15 +667,17 @@ fn _tn_parse_certificate_12(ctx, body, blen): i64 {
     if (inters == 0) { return TLS_ERR_OOM; }
     var nint = 0;
     while (cp < list_end) {
-        if (cp + 3 > list_end) { return TLS_ERR_BAD_HANDSHAKE; }
+        if (cp + 3 > list_end) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
         var il = _tn_be24_r(body + cp);
         cp = cp + 3;
-        if (il == 0) { return TLS_ERR_BAD_HANDSHAKE; }                 # ASN.1Cert<1..2^24-1>
-        if (il > list_end - cp) { return TLS_ERR_BAD_HANDSHAKE; }
+        if (il == 0 || il > list_end - cp) {                           # ASN.1Cert<1..2^24-1>
+            return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE);
+        }
         if (nint < 16) {
             var ic = x509_cert_alloc_into(_tn_arena(ctx));
             if (ic == 0) { return TLS_ERR_OOM; }
             if (x509_parse_into(body + cp, il, ic, _tn_arena(ctx)) == 1) {
+                if (load64(ic + 8) != il) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
                 store64(inters + 8 + nint * 8, ic);
                 nint = nint + 1;
             }
@@ -1029,6 +1036,16 @@ fn _tn_hs_plain_records(msgs, n, out, out_max): i64 {
 # handshake record is TLS_ERR_ALERT), TLS_ERR_BAD_RECORD for an empty record, TLS_ERR_BAD_HANDSHAKE
 # for a flight past `hcap`.
 fn _tn_12_srv_next_msg(ctx, fd, rbuf, rcap, hb, hcap, hlenp, hposp): i64 {
+    return _tn_srv_next_msg(ctx, fd, rbuf, rcap, hb, hcap, hlenp, hposp, 0);
+}
+
+# _tn_12_srv_next_msg, and with `is13` 1 the same for the client's last TLS 1.3 flight, [Certificate,
+# CertificateVerify,] Finished: its records are opened under the client's handshake key, straight into `hb`
+# (TLS_ERR_BUFFER_FULL for one with more in it than `hb` has left), and the client's one CCS may come before any of
+# them. CHANGELOG [6.8.3]
+fn _tn_srv_next_msg(ctx, fd, rbuf, rcap, hb, hcap, hlenp, hposp, is13): i64 {
+    var policy = _TN_CCS_REFUSE;
+    if (is13 == 1) { policy = _TN_CCS_MAY; }
     var hl = load64(hlenp);
     var hp = load64(hposp);
     while (1 == 1) {
@@ -1040,14 +1057,23 @@ fn _tn_12_srv_next_msg(ctx, fd, rbuf, rcap, hb, hcap, hlenp, hposp): i64 {
             }
             if (hp + ml > hcap) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
         }
-        var rl = _tn_read_rec(ctx, fd, rbuf, rcap, _TN_CCS_REFUSE);
+        var rl = _tn_read_rec(ctx, fd, rbuf, rcap, policy);
         if (rl < 0) { return _tn_read_fail(ctx, rl); }
-        var hx = _tn_hs_expect_ct(ctx, load8(rbuf) & 0xFF, TLS_CT_HANDSHAKE);
-        if (hx != TLS_OK) { return hx; }
+        var ct = load8(rbuf) & 0xFF;
         var pl = rl - TLS_RECORD_HEADER_LEN;
+        if (is13 == 1) {
+            var pa = _tn_hs_plain_alert(ctx, rbuf, rl);
+            if (pa != TLS_OK) { return pa; }
+            pl = tls_native_server_open_handshake(ctx, rbuf, rl, hb + hl, hcap - hl, &ct);
+            if (pl < 0) { return _tn_ctx_fail(ctx, pl); }              # 6.6.14: an open error fails the ctx
+        }
+        var hx = _tn_hs_expect_ct(ctx, ct, TLS_CT_HANDSHAKE);
+        if (hx != TLS_OK) { return hx; }
         if (pl <= 0) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_RECORD); }
-        if (hl + pl > hcap) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
-        memcpy(hb + hl, rbuf + TLS_RECORD_HEADER_LEN, pl);
+        if (is13 == 0) {
+            if (hl + pl > hcap) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
+            memcpy(hb + hl, rbuf + TLS_RECORD_HEADER_LEN, pl);
+        }
         hl = hl + pl;
         store64(hlenp, hl);
     }
@@ -1362,6 +1388,9 @@ fn tls_native_12_open(ctx, record, record_len, out, out_max, out_ct): i64 {
 # read, so the server negotiated TLS 1.3 with a client whose supported_versions did not list it —
 # in a first ClientHello, and in the second one that answers a HelloRetryRequest, whose check
 # that it "must still offer TLS 1.3" therefore did not hold. CHANGELOG [6.6.15]
+# The list holds one or more 2-byte versions and fills its extension (RFC 8446 §4.2.1); anything else is malformed. The
+# version was read out of a list with half a version at its end or a byte behind it, and an empty one was TLS 1.2.
+# CHANGELOG [6.8.3]
 fn _tn_ch_is_tls13(ch_msg, ch_len): i64 {
     var ht = 0;
     var blen = 0;
@@ -1389,9 +1418,10 @@ fn _tn_ch_is_tls13(ch_msg, ch_len): i64 {
     var found = _tn_find_ext(body + pos, ext_total, TLS_EXT_SUPPORTED_VERSIONS, &dp, &dl);
     if (found == 0 - 1) { return 0 - 1; }
     if (found == 0) { return 0; }
-    if (dl < 1) { return 0 - 1; }
+    if (dl < 3) { return 0 - 1; }
     var n = load8(dp) & 0xFF;
-    if (1 + n > dl) { return 0 - 1; }
+    if (1 + n != dl) { return 0 - 1; }
+    if ((n & 1) != 0) { return 0 - 1; }
     var i = 0;
     while (i + 2 <= n) {
         if (_tn_be16_r(dp + 1 + i) == 0x0304) { return 1; }
@@ -1435,6 +1465,8 @@ fn _tn_12_parse_client_hello(ctx, body, blen): i64 {
     var cs_len = _tn_be16_r(body + pos);
     pos = pos + 2;
     if (pos + cs_len > blen) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
+    # cipher_suites holds 2-byte values: half a one was left unread. CHANGELOG [6.8.3]
+    if ((cs_len & 1) != 0) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     var chosen = 0;
     var j = 0;
     while (j + 2 <= cs_len) {
@@ -1490,10 +1522,15 @@ fn _tn_12_parse_client_hello(ctx, body, blen): i64 {
         var ep = 0;
         var el = 0;
         var got = _tn_find_ext(body + pos, ext_total, TLS_EXT_EXTENDED_MASTER_SECRET, &ep, &el);
+        # An extended_master_secret is empty (RFC 7627 §5.1): one with anything in it is decode_error, as the client
+        # answers one. It was taken. CHANGELOG [6.8.3]
+        if (got == 1 && el != 0) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
         if (got == 1) { store64(ctx + TLS_CTX_OFF_USE_EMS, 1); }
         # ALPN (RFC 7301): negotiate against the server's configured
-        # list; _tn_build_server_hello_12 emits the result. Lenient.
-        _tn_server_negotiate_alpn(ctx, body + pos, ext_total);
+        # list; _tn_build_server_hello_12 emits the result. A list that
+        # does not add up is decode_error. CHANGELOG [6.8.3]
+        var ar = _tn_server_negotiate_alpn(ctx, body + pos, ext_total);
+        if (ar != TLS_OK) { return ar; }
         var sgp = 0;
         var sgl = 0;
         if (_tn_find_ext(body + pos, ext_total, TLS_EXT_SUPPORTED_GROUPS, &sgp, &sgl) == 1) {
@@ -1684,6 +1721,7 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
     if (fbuf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
     var flen = 0;
     var fdone = 0;
+    var looked = 0;
     while (fdone == 0) {
         var rl = _tn_read_rec(ctx, sock_fd, inbuf, cap, _TN_CCS_REFUSE);
         if (rl < 0) { return _tn_read_fail(ctx, rl); }
@@ -1696,7 +1734,7 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
         if (flen + paylen > 65536) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
         memcpy(fbuf + flen, inbuf + TLS_RECORD_HEADER_LEN, paylen);
         flen = flen + paylen;
-        fdone = _tn_flight_complete(fbuf, flen, TLS_HS_SERVER_HELLO_DONE);
+        fdone = _tn_flight_complete(fbuf, flen, TLS_HS_SERVER_HELLO_DONE, &looked);
     }
     var cf = _tn_12_client_consume_flight(ctx, fbuf, flen);
     if (cf < 0) {
@@ -1861,7 +1899,7 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     # The client's flight before its CCS — [Certificate,] ClientKeyExchange [, CertificateVerify]
     # (RFC 5246 §7.3) — read one whole message at a time, however the client split its records.
     # The Certificate and CertificateVerify come only when we asked (6.6.14, CYRIUS-2026-0019): the three
-    # messages are bounded at 16 KiB (the 1.3 server reads a client Certificate of at most 8 KiB),
+    # messages are bounded at 16 KiB (the 1.3 server's three at 10,751 bytes, _tn_accept_hs),
     # which keeps an mTLS 1.2 handshake inside the 128 KiB arena an mTLS 1.3 one fits; without
     # client auth the flight is the 37-byte ClientKeyExchange alone.
     var mtls = 0;
@@ -1963,7 +2001,7 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     return _tn_server_connected(ctx);
 }
 
-# Server-side TLS 1.2 handshake driver: read the ClientHello record,
+# Server-side TLS 1.2 handshake driver: read the ClientHello (_tn_read_hello),
 # then drive the 1.2 server handshake. Public entry for a 1.2-only
 # server; tls_native_accept auto-routes here when the ClientHello does
 # not offer 1.3. Returns TLS_OK or a negative TLS_ERR_*.
@@ -1972,11 +2010,10 @@ fn tls_native_accept_12(ctx, sock_fd): i64 {
     var cap = TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN;
     var inbuf = _tn_alloc(ctx, cap);
     if (inbuf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-    var rl = _tn_read_rec(ctx, sock_fd, inbuf, cap, _TN_CCS_REFUSE);
-    if (rl < 0) { return _tn_read_fail(ctx, rl); }
-    var hx_rec = _tn_hs_expect_ct(ctx, load8(inbuf) & 0xFF, TLS_CT_HANDSHAKE);
-    if (hx_rec != TLS_OK) { return hx_rec; }
-    return _tn_12_server_drive(ctx, sock_fd, inbuf + TLS_RECORD_HEADER_LEN, rl - TLS_RECORD_HEADER_LEN);
+    var ch_msg = 0;
+    var ch_len = _tn_read_hello(ctx, sock_fd, inbuf, cap, _TN_CCS_REFUSE, TLS_HS_CLIENT_HELLO, &ch_msg);
+    if (ch_len < 0) { return ch_len; }
+    return _tn_12_server_drive(ctx, sock_fd, ch_msg, ch_len);
 }
 
 # Derive + install the server and client handshake-traffic key/IV from
@@ -1990,35 +2027,18 @@ fn tls_native_server_install_handshake_keys(ctx): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     var ks = load64(ctx + TLS_CTX_OFF_KEYSCHED);
     if (ks == 0) { return _tn_ctx_fail(ctx, TLS_ERR_PROTOCOL); }
-    var cipher = load64(ctx + TLS_CTX_OFF_CIPHER);
-    var hash_algo = tls_native_cipher_hash_algo(cipher);
-    var key_len = tls_native_cipher_key_len(cipher);
-    var iv_len = tls_native_cipher_iv_len(cipher);
-    var hlen = _tn_hash_len(hash_algo);
     var ss = &ss_b;
     if (tls_native_keysched_get_secret(ks, TLS_KS_SERVER_HANDSHAKE, ss) < 0) {
         return _tn_ctx_fail(ctx, TLS_ERR_PROTOCOL);
     }
-    var sk = _tn_alloc(ctx, key_len);
-    var siv = _tn_alloc(ctx, iv_len);
-    if (sk == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-    if (siv == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-    tls_native_derive_key(ss, hlen, hash_algo, sk, key_len);
-    tls_native_derive_iv(ss, hlen, hash_algo, siv, iv_len);
-    store64(ctx + TLS_CTX_OFF_SRV_HS_KEY, sk);
-    store64(ctx + TLS_CTX_OFF_SRV_HS_IV, siv);
+    var ssr = _tn_traffic_keys(ctx, ss, TLS_CTX_OFF_SRV_HS_KEY, TLS_CTX_OFF_SRV_HS_IV);
+    if (ssr != TLS_OK) { return _tn_ctx_fail(ctx, ssr); }
     var cs = &cs_b;
     if (tls_native_keysched_get_secret(ks, TLS_KS_CLIENT_HANDSHAKE, cs) < 0) {
         return _tn_ctx_fail(ctx, TLS_ERR_PROTOCOL);
     }
-    var ck = _tn_alloc(ctx, key_len);
-    var civ = _tn_alloc(ctx, iv_len);
-    if (ck == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-    if (civ == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-    tls_native_derive_key(cs, hlen, hash_algo, ck, key_len);
-    tls_native_derive_iv(cs, hlen, hash_algo, civ, iv_len);
-    store64(ctx + TLS_CTX_OFF_CLI_HS_KEY, ck);
-    store64(ctx + TLS_CTX_OFF_CLI_HS_IV, civ);
+    var csr = _tn_traffic_keys(ctx, cs, TLS_CTX_OFF_CLI_HS_KEY, TLS_CTX_OFF_CLI_HS_IV);
+    if (csr != TLS_OK) { return _tn_ctx_fail(ctx, csr); }
     tls_native_seq_init(ctx + TLS_CTX_OFF_SRV_SEQ);
     tls_native_seq_init(ctx + TLS_CTX_OFF_CLI_SEQ);
     return TLS_OK;
@@ -2132,19 +2152,27 @@ var TLS_CA_MAX_ROOTS = 300;
 # at the store. It also took a fixed 300-entry chain scratch (a bundle with more blocks failed
 # whole), a global x509_cert_alloc per block (failures included) and pem_decode_certs' global
 # pool. Issue 2026-09-30-tls-client-memory-and-alert-gaps (e); CHANGELOG [6.6.13].
+# The process-wide system set is built with arena 0 and `alc` = fl_allocator(): every byte it keeps is then on the
+# freelist, which neither alloc_reset() nor the reset of an alloc_push scope reaches (_tn_ca_keep_root), and a load
+# that fails gives back what it took. A root whose parse was refused MEMORY fails the whole set (OOM): it was
+# skipped like a malformed one, and the set stayed short of it. CHANGELOG [6.8.1]
 fn _tn_ca_parse_set(arena, alc, pem, len, is_der, out_skipped): i64 {
     store64(out_skipped, 0);
     if (pem == 0) { return TLS_ERR_INVALID_PARAM; }
     if (len <= 0) { return TLS_ERR_INVALID_PARAM; }
+    var spare = 0;                      # a cert struct no root used yet (_tn_ca_root)
     if (is_der != 0) {
-        var root = x509_cert_alloc_into(arena);
-        if (root == 0) { return TLS_ERR_OOM; }
-        if (x509_parse_into(pem, len, root, arena) != 1) {
+        var root = _tn_ca_root(arena, alc, pem, len, &spare);
+        if (root == TLS_ERR_OOM) { return TLS_ERR_OOM; }
+        if (root == 0) {
             store64(out_skipped, 1);
             return TLS_ERR_CERT_INVALID;
         }
         var set1 = _tn_alloc_a(alc, 16);
-        if (set1 == 0) { return TLS_ERR_OOM; }
+        if (set1 == 0) {
+            _tn_ca_drop(alc, root);
+            return TLS_ERR_OOM;
+        }
         store64(set1, 1);
         store64(set1 + 8, root);
         return set1;
@@ -2155,7 +2183,10 @@ fn _tn_ca_parse_set(arena, alc, pem, len, is_der, out_skipped): i64 {
     var chain = _tn_alloc_a(alc, blocks * 16);
     if (chain == 0) { return TLS_ERR_OOM; }
     var pool = _tn_alloc_a(alc, len);   # DER <= 3/4 of its base64; the bundle bounds the pool
-    if (pool == 0) { return TLS_ERR_OOM; }
+    if (pool == 0) {
+        _tn_ca_drop(alc, chain);
+        return TLS_ERR_OOM;
+    }
     # ⛔ 6.6.14 — the LENIENT decode: a malformed block (an unmatched BEGIN, bad base64) is
     # skipped and the rest decode. The strict pem_decode_certs_into failed the whole bundle on
     # one, so one corrupt block in an OS store installed ZERO roots. Sized as above, the decode
@@ -2163,29 +2194,123 @@ fn _tn_ca_parse_set(arena, alc, pem, len, is_der, out_skipped): i64 {
     # not needed (out_skipped 0): decoded + skipped == blocks, so blocks - stored below counts the
     # decode's skips and the parse's together. CHANGELOG [6.6.14] (sigil 3.13.7).
     var n = pem_decode_certs_lenient_into(pem, len, chain, blocks, pool, len, 0);
-    if (n < 1) {
-        store64(out_skipped, blocks);
-        return TLS_ERR_CERT_INVALID;
+    var set = TLS_ERR_CERT_INVALID;
+    var stored = 0;
+    if (n >= 1) {
+        set = _tn_alloc_a(alc, 8 + n * 8);
+        if (set == 0) { set = TLS_ERR_OOM; }
+        if (set > 0) { stored = _tn_ca_fill_set(arena, alc, set, chain, n, &spare); }
     }
-    var set = _tn_alloc_a(alc, 8 + n * 8);
-    if (set == 0) { return TLS_ERR_OOM; }
+    _tn_ca_drop(alc, chain);            # scratch; a root points into the pool, never into this
+    if (stored > 0) {
+        store64(out_skipped, blocks - stored);   # decode-skipped (bad) + parse-skipped (n - stored)
+        return set;
+    }
+    if (set > 0) {
+        _tn_ca_drop(alc, set);
+        set = TLS_ERR_CERT_INVALID;
+        if (stored < 0) { set = TLS_ERR_OOM; }
+    }
+    _tn_ca_drop(alc, pool);
+    if (set == TLS_ERR_CERT_INVALID) { store64(out_skipped, blocks); }
+    return set;
+}
+
+# Parse the `n` decoded certificates of `chain` (16-byte [der ptr][der len] entries) into `set`. How many were
+# usable (they follow the set's count word, which is written), or TLS_ERR_OOM with every root it kept given back.
+fn _tn_ca_fill_set(arena, alc, set, chain, n, spare): i64 {
     var i = 0;
     var stored = 0;
-    var r = 0;                          # the next cert: allocated only after a success used one
     while (i < n) {
-        if (r == 0) { r = x509_cert_alloc_into(arena); }
-        if (r == 0) { return TLS_ERR_OOM; }
-        if (x509_parse_into(load64(chain + i * 16), load64(chain + i * 16 + 8), r, arena) == 1) {
+        var r = _tn_ca_root(arena, alc, load64(chain + i * 16), load64(chain + i * 16 + 8), spare);
+        if (r == TLS_ERR_OOM) {
+            while (stored > 0) {
+                stored = stored - 1;
+                _tn_ca_drop(alc, load64(set + 8 + stored * 8));
+            }
+            return TLS_ERR_OOM;
+        }
+        if (r != 0) {
             store64(set + 8 + stored * 8, r);
             stored = stored + 1;
-            r = 0;
         }
         i = i + 1;
     }
-    store64(out_skipped, blocks - stored);   # decode-skipped (bad) + parse-skipped (n - stored)
-    if (stored < 1) { return TLS_ERR_CERT_INVALID; }
     store64(set, stored);
-    return set;
+    return stored;
+}
+
+# Give `p` back when the set is built on the freelist. An arena's bytes go with its reset, the global heap's stay.
+fn _tn_ca_drop(alc, p): i64 {
+    if (alc != fl_allocator()) { return 0; }
+    fl_free(p);
+    return 0;
+}
+
+# One root from der[0..dlen), which it keeps pointing into: the parsed certificate, 0 when sigil cannot read it, or
+# TLS_ERR_OOM. `spare` is a cell holding the cert struct an unreadable root left unused (0 = none), so a bundle
+# costs one struct per root it can use.
+fn _tn_ca_root(arena, alc, der, dlen, spare): i64 {
+    if (alc == fl_allocator()) { return _tn_ca_keep_root(der, dlen); }
+    var r = load64(spare);
+    if (r == 0) { r = x509_cert_alloc_into(arena); }
+    if (r == 0) { return TLS_ERR_OOM; }
+    store64(spare, r);
+    var st = _x509_parse_st(der, dlen, r, arena);
+    if (st < 0) { return TLS_ERR_OOM; }
+    if (st != 1) { return 0; }
+    store64(spare, 0);
+    return r;
+}
+
+# The side blocks sigil's parse takes beside the cert struct: an RSA key's 544 bytes (x509_cert_rsa_pubkey) and an
+# ECDSA signature's 96, with room for a third.
+enum TnCaKeep { _TN_RSA_BLOCK_LEN = 544; _TN_KEEP_SCRATCH = 1024; }
+
+# _tn_ca_root for a set that lives as long as the process: ONE freelist block holding the cert struct and its side
+# blocks. sigil's parse draws them from a raw arena, or from alloc() when it is given none, and there is no arena
+# over the freelist: so it parses into stack scratch, and the struct is copied with its two pointers out of the DER
+# (the RSA key, an ECDSA signature) moved to the copies.
+# ⚠ A pointer sigil adds to X509Cert must be moved here too: tls_native_caches_survive_alloc_reset.tcyr walks every
+# word of every kept root for one into the global heap or the stack. CHANGELOG [6.8.1]
+fn _tn_ca_keep_root(der, dlen): i64 {
+    var hdr[_AC_ARENA_HDR_BYTES];
+    var scratch[_TN_KEEP_SCRATCH];
+    var c[X509_CERT_SIZE];
+    var ar = _ac_arena_on(&hdr, &scratch, _TN_KEEP_SCRATCH);
+    if (ar == 0) { return TLS_ERR_OOM; }
+    var out = 0;
+    var st = _x509_parse_st(der, dlen, &c, ar);
+    if (st < 0) { out = TLS_ERR_OOM; }
+    if (st == 1) { out = _tn_ca_keep_copy(&c, der, dlen); }
+    arena_reset(ar);                    # CYRIUS_POISON: its blocks are dead before this frame is
+    return out;
+}
+
+# The freelist copy of the parsed certificate `c` and its side blocks (see above), or TLS_ERR_OOM.
+fn _tn_ca_keep_copy(c, der, dlen): i64 {
+    var rsa = x509_cert_rsa_pubkey(c);
+    var sig = load64(c + 200);                  # sigil's sig_off: a pointer, and sig_len after it
+    var slen = load64(c + 208);
+    if (sig >= der) {
+        if (sig < der + dlen) { slen = 0; }     # the signature stays in the DER
+    }
+    var n = X509_CERT_SIZE + slen;
+    if (rsa != 0) { n = n + _TN_RSA_BLOCK_LEN; }
+    var k = fl_alloc(n);
+    if (k == 0) { return TLS_ERR_OOM; }
+    memcpy(k, c, X509_CERT_SIZE);
+    var p = k + X509_CERT_SIZE;
+    if (rsa != 0) {
+        memcpy(p, rsa, _TN_RSA_BLOCK_LEN);
+        store64(k + 248, p);                    # sigil's rsa_pubkey slot; it has no setter
+        p = p + _TN_RSA_BLOCK_LEN;
+    }
+    if (slen > 0) {
+        memcpy(p, sig, slen);
+        _x509_set_sig(k, p, slen);
+    }
+    return k;
 }
 
 # Install the trust-root set from a PEM (or DER, is_der != 0) bundle — see the block above. Parsed
@@ -2262,12 +2387,19 @@ fn tls_native_ca_skipped(ctx): i64 {
 # ⛔ 6.6.13 — ONE ROOT SET PER PROCESS, SHARED BY EVERY CTX (`_tn_ca_sys_set`). The bytes were
 # cached but every ctx re-parsed them: 271,888 B of no-free heap per call on Arch's 121-block
 # store, and _tls_native_alloc made that call on EVERY native connect. The claim holder now parses
-# the bundle ONCE, onto the GLOBAL heap — never through a caller's allocator, because the set must
-# outlive any arena's reset_via — and publishes it with the bytes, under the same 0 -> 1 -> 2
-# state; tls_native_set_ca_system then stores the pointer and allocates nothing. The set is
-# IMMUTABLE: verify_chain and sigil's _x509_verify_link only read a root, and a later install
+# the bundle ONCE, onto the FREELIST — never through a caller's allocator, because the set must
+# outlive any arena's reset_via, and never with alloc() (below) — and publishes it with the bytes,
+# under the same 0 -> 1 -> 2 state; tls_native_set_ca_system then stores the pointer and allocates nothing. The set is
+# IMMUTABLE: verify_chain and sigil's link checks only read a root, and a later install
 # (set_ca_bundle, load_verify_locations) replaces the ctx's pointer, never the set it points at.
 # Issue 2026-09-30-tls-client-memory-and-alert-gaps (b); CHANGELOG [6.6.13].
+#
+# ⛔ 6.8.1 — NOTHING PUBLISHED HERE MAY COME FROM alloc(). The bytes, the set and the Windows policy were on the
+# global heap: alloc_reset() (and the reset of an alloc_push scope the first load ran in) handed that memory out
+# again while the state stayed 2, and the next connect under the default trust read the set out of whatever the
+# program had written there. All of it is from fl_alloc now, for both sets. A load that was refused memory at any
+# point, on Windows too, is rolled back and never published: the next caller tries again.
+# Issue 2026-12-22-native-tls-system-roots-do-not-survive-alloc-reset; CHANGELOG [6.8.1].
 var _tn_ca_state = 0;    # 0 = not loaded · 1 = one thread loading · 2 = published
 var _tn_ca_buf = 0;      # cached bundle bytes                              } valid only
 var _tn_ca_len = 0;      # >0 = bytes · -1 = looked, none readable (cached) } at state 2
@@ -2318,7 +2450,7 @@ fn _tn_ca_load_client(): i64 {
 # for `purpose`.
 # ⚠ Nothing between the claim and the publish may `return`: the state would stay 1 and every later
 # connect would spin forever. The build lives in `_tn_ca_read` and `_tn_ca_parse_set`; the only
-# exits here are the two OOM rollbacks, each of which releases the claim itself.
+# exits here are the two OOM rollbacks, each of which gives back what it took and releases the claim.
 fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
     # Acquire half: every load of the state is an acquire, so once one sees 2 the loads of the
     # bundle cells, the set and the bytes behind them that follow cannot be satisfied before it —
@@ -2329,7 +2461,7 @@ fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
         if (s == 0) {
             if (atomic_cas(st, 0, 1) == 1) {
                 var cap = 1048576;              # 1 MiB; system bundles are ~250 KB
-                var buf = alloc(cap);
+                var buf = fl_alloc(cap);
                 if (buf == 0) {
                     atomic_store(st, 0);
                     return TLS_ERR_OOM;
@@ -2338,13 +2470,13 @@ fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
                 var total = _tn_ca_read(buf, cap, pref, &pol, purpose);
                 var set = 0;
                 var skipped = 0;
-                if (total > 0) {
-                    # Global heap (arena 0, allocator 0): the set outlives every ctx that shares it.
-                    set = _tn_ca_parse_set(0, 0, buf, total, 0, &skipped);
-                    if (set == TLS_ERR_OOM) {
-                        atomic_store(st, 0);
-                        return TLS_ERR_OOM;
-                    }
+                # The freelist: the set outlives every ctx that shares it, and every reset.
+                if (total > 0) { set = _tn_ca_parse_set(0, fl_allocator(), buf, total, 0, &skipped); }
+                if (total == TLS_ERR_OOM || set == TLS_ERR_OOM) {
+                    _tn_pol_free(pol);
+                    fl_free(buf);
+                    atomic_store(st, 0);
+                    return TLS_ERR_OOM;
                 }
                 store64(pbuf, buf);
                 store64(plen, total);
@@ -2400,8 +2532,9 @@ fn _tn_ca_install(ctx, len, set, skipped, pol): i64 {
     return TLS_OK;
 }
 
-# Read the first readable system bundle into `buf` (`cap` bytes). Returns the byte count, or -1
-# when no candidate is readable (the caller caches that). Called only by the claim holder. `refused`
+# Read the first readable system bundle into `buf` (`cap` bytes). Returns the byte count, -1
+# when no candidate is readable (the caller caches that), or TLS_ERR_OOM (Windows: the store could not
+# be read for want of memory, which the caller does not cache). Called only by the claim holder. `refused`
 # receives the roots the store refused (Windows; 0 elsewhere), `ppol` the set's trust policy
 # (Windows; 0 elsewhere — a POSIX bundle is a list of roots and nothing more), `purpose` the
 # TlsChainPurpose the roots must be trusted for — a POSIX bundle has no per-root purpose, so it is
@@ -2752,7 +2885,8 @@ fn _tn_w_pem_put(buf, pos, cap, der, dlen): i64 {
 }
 
 # Append to the trust policy `pol` the issuance bound `bound` of the root der[0..dlen) (the DER is
-# copied: the store's context is released by the walk). 1, or 0 on OOM. The bound list grows by
+# copied, to the freelist as all of a policy is: the store's context is released by the walk). 1, or 0
+# on OOM. The bound list grows by
 # doubling from 8 entries — its capacity follows from its count.
 fn _tn_w_bound_add(pol, der, dlen, bound): i64 {
     var n = load64(pol + 32);
@@ -2763,18 +2897,19 @@ fn _tn_w_bound_add(pol, der, dlen, bound): i64 {
         if ((n & (n - 1)) == 0) { grow = n * 2; }
     }
     if (grow > 0) {
-        var nb = alloc(grow * 24);
+        var nb = fl_alloc(grow * 24);
         if (nb == 0) { return 0; }
         if (n > 0) { memcpy(nb, b, n * 24); }
+        store64(pol + 40, nb);
+        fl_free(b);
         b = nb;
     }
-    var cp = alloc(dlen);
+    var cp = fl_alloc(dlen);
     if (cp == 0) { return 0; }
     memcpy(cp, der, dlen);
     store64(b + n * 24, cp);
     store64(b + n * 24 + 8, dlen);
     store64(b + n * 24 + 16, bound);
-    store64(pol + 40, b);
     store64(pol + 32, n + 1);
     return 1;
 }
@@ -2783,13 +2918,15 @@ fn _tn_w_bound_add(pol, der, dlen, bound): i64 {
 # (the Disallowed store) nor the trust policy `pol` (its deny keys and certs; _tn_pol_new) distrusts —
 # into buf[0..cap) as PEM. A root taken with a NotBefore distrust gets its issuance bound appended to
 # `pol` (6.7.12). The byte count (0 when none qualified); the number refused (policy 2, a root whose key
-# cannot be read against the deny keys, a block that did not fit, or a bound that could not be recorded)
-# is stored at `refused`. Takes the store handles and the policy so the rules can be exercised on
+# cannot be read against the deny keys, a block that did not fit, or a bound with no policy to carry it)
+# is stored at `refused`. TLS_ERR_OOM when a bound could not be recorded for want of memory (6.8.1: that
+# root was refused for the life of the process). Takes the store handles and the policy so the rules can be exercised on
 # stores built in memory (tests/tcyr/crossos/tls_system_trust_store.tcyr). CHANGELOG [6.6.14], [6.7.12]
 fn _tn_w_export(fns, root, dis, buf, cap, refused, purpose, pol): i64 {
     var en = load64(fns + 8);
     var total = 0;
     var nref = 0;
+    var oom = 0;                        # the walk goes on: it releases the contexts
     var bd[16];                         # [has a bound][the bound] (_tn_w_policy)
     var c = callptr(en, root, 0);
     while (c != 0) {
@@ -2813,7 +2950,7 @@ fn _tn_w_export(fns, root, dis, buf, cap, refused, purpose, pol): i64 {
                 if (load64(&bd) == 1) {
                     if (pol == 0) { np = 0 - 1; }   # no policy to carry the bound: refused, never unbounded
                     if (np >= 0) {
-                        if (_tn_w_bound_add(pol, der, dlen, load64(&bd + 8)) == 0) { np = 0 - 1; }
+                        if (_tn_w_bound_add(pol, der, dlen, load64(&bd + 8)) == 0) { np = 0 - 1; oom = 1; }
                     }
                 }
             }
@@ -2823,6 +2960,7 @@ fn _tn_w_export(fns, root, dis, buf, cap, refused, purpose, pol): i64 {
         c = callptr(en, root, c);
     }
     store64(refused, nref);
+    if (oom == 1) { return TLS_ERR_OOM; }
     return total;
 }
 
@@ -2843,8 +2981,9 @@ fn _tn_w_widen(s, w, cap): i64 {
 # it has none) with their count at `pn`, and the other signature hashes go into the 64-byte table
 # `sig` — the policy's layout (_TN_POL_LEN): a {count, ptr} pair for each of the 20, 32, 48 and
 # 64-byte entries, in that order (ptr 0 when none). -1 when it is not a list of this kind (its
-# SubjectAlgorithm is not szOID_DISALLOWED_HASH) or a copy cannot be allocated. An entry of any other
-# length is not applied — see the store header. CHANGELOG [6.7.12], [6.7.14], [6.7.15], [6.7.16]
+# SubjectAlgorithm is not szOID_DISALLOWED_HASH), TLS_ERR_OOM when a copy cannot be allocated (the
+# caller frees what `sig` holds). An entry of any other length is not applied — see the store header.
+# CHANGELOG [6.7.12], [6.7.14], [6.7.15], [6.7.16]
 fn _tn_w_ctl_copy(ctl, pn, sig): i64 {
     store64(pn, 0);
     memset(sig, 0, 64);
@@ -2859,7 +2998,7 @@ fn _tn_w_ctl_copy(ctl, pn, sig): i64 {
     var k = 0;
     while (k < 4) {
         var h = _tn_w_ctl_take(ents, ne, _tn_sig_len_at(k), sig + k * 16);
-        if (h < 0) { return 0 - 1; }
+        if (h < 0) { return h; }
         store64(sig + k * 16 + 8, h);
         k = k + 1;
     }
@@ -2867,7 +3006,7 @@ fn _tn_w_ctl_copy(ctl, pn, sig): i64 {
 }
 
 # The `ne` CTL entries at `ents` whose SubjectIdentifier is exactly `len` bytes, copied back to back
-# into one allocation (returned; 0 when there are none) with their count at `pn`; -1 on OOM.
+# into one freelist block (returned; 0 when there are none) with their count at `pn`; TLS_ERR_OOM.
 fn _tn_w_ctl_take(ents, ne, len, pn): i64 {
     store64(pn, 0);
     var m = 0;
@@ -2877,8 +3016,8 @@ fn _tn_w_ctl_take(ents, ne, len, pn): i64 {
         i = i + 1;
     }
     if (m == 0) { return 0; }
-    var out = alloc(m * len);
-    if (out == 0) { return 0 - 1; }
+    var out = fl_alloc(m * len);
+    if (out == 0) { return TLS_ERR_OOM; }
     var k = 0;
     i = 0;
     while (i < ne) {
@@ -2898,7 +3037,8 @@ fn _tn_w_ctl_take(ents, ne, len, pn): i64 {
 # splits them: the copied 16-byte entries (public-key MD5s, and MD2 / MD5 signature hashes, 6.7.16)
 # with their count at `pn`, the other signature hashes in the 64-byte table `sig`. 0 (and no hashes)
 # when the value is absent (none listed — wine has none), -1 when it is present but cannot be read or
-# parsed: the caller then fails the whole store closed. CHANGELOG [6.7.12], [6.7.14], [6.7.15], [6.7.16]
+# parsed: the caller then fails the whole store closed. TLS_ERR_OOM when memory was refused.
+# CHANGELOG [6.7.12], [6.7.14], [6.7.15], [6.7.16]
 fn _tn_w_ctl_keys(pn, sig): i64 {
     store64(pn, 0);
     memset(sig, 0, 64);
@@ -2928,19 +3068,20 @@ fn _tn_w_ctl_keys(pn, sig): i64 {
     if (r != 0) { return 0 - 1; }
     var n = load32(&cb);
     if (n <= 0) { return 0 - 1; }
-    var raw = alloc(n);
-    if (raw == 0) { return 0 - 1; }
+    var raw = fl_alloc(n);                          # scratch: the context has a copy of its own
+    if (raw == 0) { return TLS_ERR_OOM; }
+    var ctl = 0;
     r = callptr(reg, _TN_W_HKLM, &ws, &wv, _TN_W_RRF_BINARY, 0, raw, &cb) & 0xFFFFFFFF;
-    if (r != 0) { return 0 - 1; }
-    var ctl = callptr(mk, _TN_W_ENC, raw, load32(&cb));
+    if (r == 0) { ctl = callptr(mk, _TN_W_ENC, raw, load32(&cb)); }
+    fl_free(raw);
     if (ctl == 0) { return 0 - 1; }
     var keys = _tn_w_ctl_copy(ctl, pn, sig);
     callptr(fr, ctl);
     return keys;
 }
 
-# Every certificate of the store `st`, copied as [der ptr][der len] pairs (16 B each), its count at
-# `pn`; 0 when it holds none, -1 on OOM.
+# Every certificate of the store `st`, copied to the freelist as [der ptr][der len] pairs (16 B each), its
+# count at `pn`; 0 when it holds none, TLS_ERR_OOM with nothing kept.
 fn _tn_w_store_ders(fns, st, pn): i64 {
     store64(pn, 0);
     var en = load64(fns + 8);
@@ -2951,15 +3092,15 @@ fn _tn_w_store_ders(fns, st, pn): i64 {
         c = callptr(en, st, c);
     }
     if (n == 0) { return 0; }
-    var list = alloc(n * 16);
-    if (list == 0) { return 0 - 1; }
+    var list = fl_alloc(n * 16);
+    if (list == 0) { return TLS_ERR_OOM; }
     var k = 0;
     var bad = 0;
     c = callptr(en, st, 0);
     while (c != 0) {
         if (k < n) {
             var l = load32(c + 16);
-            var cp = alloc(l);
+            var cp = fl_alloc(l);
             if (cp == 0) { bad = 1; }
             if (cp != 0) {
                 memcpy(cp, load64(c + 8), l);
@@ -2970,7 +3111,10 @@ fn _tn_w_store_ders(fns, st, pn): i64 {
         }
         c = callptr(en, st, c);
     }
-    if (bad == 1) { return 0 - 1; }
+    if (bad == 1) {
+        _tn_pol_free_ders(list, k, 16);
+        return TLS_ERR_OOM;
+    }
     store64(pn, k);
     return list;
 }
@@ -2978,30 +3122,37 @@ fn _tn_w_store_ders(fns, st, pn): i64 {
 # The trust policy Windows' explicit distrust gives the system set (_tn_pol_new): the disallowed CTL's
 # public-key entries and signature hashes (every length, 6.7.15), and the Disallowed store `dis`'s
 # certificates; bounds are added by the export. 0 when either cannot be read (the store then fails
-# closed).
+# closed), TLS_ERR_OOM when memory was refused.
 fn _tn_w_store_policy(fns, dis): i64 {
-    var nk = 0;
+    var pol = _tn_pol_new(0, 0, 0, 0, 0, 0);
+    if (pol == 0) { return TLS_ERR_OOM; }
     var sig[64];
-    var keys = _tn_w_ctl_keys(&nk, &sig);
-    if (keys < 0) { return 0; }
-    var nc = 0;
-    var certs = _tn_w_store_ders(fns, dis, &nc);
-    if (certs < 0) { return 0; }
-    var pol = _tn_pol_new(nk, keys, nc, certs, 0, 0);
-    if (pol == 0) { return 0; }
+    var keys = _tn_w_ctl_keys(pol, &sig);
     var k = 0;
-    while (k < 4) {
+    while (k < 4) {                                 # a failed read's lists too: the policy frees them
         _tn_pol_set_sighash(pol, _tn_sig_len_at(k), load64(&sig + k * 16), load64(&sig + k * 16 + 8));
         k = k + 1;
     }
-    return pol;
+    var bad = keys;
+    if (keys >= 0) {
+        store64(pol + 8, keys);
+        var certs = _tn_w_store_ders(fns, dis, pol + 16);
+        bad = certs;
+        if (certs >= 0) {
+            store64(pol + 24, certs);
+            return pol;
+        }
+    }
+    _tn_pol_free(pol);
+    if (bad == TLS_ERR_OOM) { return TLS_ERR_OOM; }
+    return 0;
 }
 
 # The Windows system store for _tn_ca_read: every root Windows trusts as an anchor for `purpose`, as
 # a PEM bundle in buf[0..cap), and the set's trust policy at `ppol`. The byte count, or -1 for no
 # store (crypt32 or a store would not open, the disallowed CTL or the Disallowed store could not be
-# read, or no root qualified) — the caller caches that as TLS_ERR_IO. Writes the refused count
-# through `refused`.
+# read, or no root qualified) — the caller caches that as TLS_ERR_IO — or TLS_ERR_OOM, which it does not
+# cache. Writes the refused count through `refused`.
 fn _tn_ca_read_win(buf, cap, refused, ppol, purpose): i64 {
     store64(refused, 0);
     store64(ppol, 0);
@@ -3017,22 +3168,64 @@ fn _tn_ca_read_win(buf, cap, refused, ppol, purpose): i64 {
     }
     var pol = _tn_w_store_policy(&fns, dis);
     var total = 0 - 1;
-    if (pol != 0) { total = _tn_w_export(&fns, root, dis, buf, cap, refused, purpose, pol); }
+    if (pol == TLS_ERR_OOM) { total = TLS_ERR_OOM; }
+    if (pol > 0) { total = _tn_w_export(&fns, root, dis, buf, cap, refused, purpose, pol); }
     callptr(cl, dis, 0);
     callptr(cl, root, 0);
-    if (total <= 0) { return 0 - 1; }
+    if (total <= 0) {
+        if (pol > 0) { _tn_pol_free(pol); }
+        if (total == TLS_ERR_OOM) { return TLS_ERR_OOM; }
+        return 0 - 1;
+    }
     store64(ppol, pol);
     return total;
 }
 #endif
+
+# One half of a client's credentials has just been loaded: its key (`is_key` = 1) or its certificate. TLS_OK with
+# CREDS_LOADED set when the other half is there and fits, TLS_OK when it is not there yet. Halves that do not
+# belong together:
+#   - completing a first pair, they are refused: TLS_ERR_KEY_MISMATCH, one WARN in sigil's log, and BOTH leave the
+#     ctx, so that a hook which ignores the answer presents no certificate (tls_native_client_finish
+#     sends whatever CERT_CHAIN holds);
+#   - put over a complete pair, the new half opens the next one: the old half it does not fit leaves, and the
+#     next call completes the pair or is refused. That is how a program replaces a pair, in either order.
+# Issue 2026-12-22-native-tls-loads-a-key-that-is-not-the-certificates; CHANGELOG [6.8.1]
+fn _tn_client_pair(ctx, is_key): i64 {
+    if (load64(ctx + TLS_CTX_OFF_KEY_MAT) == 0) { return TLS_OK; }
+    if (load64(ctx + TLS_CTX_OFF_LEAF_CERT) == 0) { return TLS_OK; }
+    var why = _tn_pair_why(ctx);
+    if (why == 0) {
+        store64(ctx + TLS_CTX_OFF_CREDS_LOADED, 1);
+        return TLS_OK;
+    }
+    var first = 1;
+    if (load64(ctx + TLS_CTX_OFF_CREDS_LOADED) == 1) { first = 0; }
+    store64(ctx + TLS_CTX_OFF_CREDS_LOADED, 0);
+    if (first == 1 || is_key == 1) {
+        store64(ctx + TLS_CTX_OFF_CERT_CHAIN, 0);
+        store64(ctx + TLS_CTX_OFF_CERT_LEN, 0);
+        store64(ctx + TLS_CTX_OFF_LEAF_CERT, 0);
+    }
+    if (first == 1 || is_key == 0) {
+        store64(ctx + TLS_CTX_OFF_KEY, 0);
+        store64(ctx + TLS_CTX_OFF_KEY_LEN, 0);
+        _tn_key_drop(ctx);
+    }
+    if (first == 0) { return TLS_OK; }
+    _sigil_log_warn("tls_native client credentials", why, load64(ctx + TLS_CTX_OFF_HOST));
+    return TLS_ERR_KEY_MISMATCH;
+}
 
 # v6.2.8: mTLS client-auth — install the CLIENT's own certificate so it can
 # present it when a server sends a CertificateRequest. The wire Certificate
 # message sends raw DER (`_tn_build_certificate` reads CERT_CHAIN), so a PEM
 # input (is_der==0) is decoded to its leaf DER via `pem_decode_certs_into` first;
 # DER input (is_der==1) is stored verbatim. Parses the leaf via `_tn_load_cert`.
-# Pair with `tls_native_set_client_key`; CREDS_LOADED is set once both halves
-# are in. CLIENT role only. Returns TLS_OK / negative TLS_ERR_*. See issue
+# Pair with `tls_native_set_client_key`, in either order; CREDS_LOADED is set once both halves
+# are in, and TLS_ERR_KEY_MISMATCH refuses two that do not belong together (_tn_client_pair, 6.8.1).
+# A certificate that is refused for itself leaves the ctx as it was. CLIENT role only.
+# Returns TLS_OK / negative TLS_ERR_*. See issue
 # 2026-05-22-cyrius-native-tls-in-6.0.x.md (the mTLS half of the residual).
 fn tls_native_set_client_cert(ctx, cert, cert_len, is_der): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
@@ -3060,12 +3253,19 @@ fn tls_native_set_client_cert(ctx, cert, cert_len, is_der): i64 {
         der = load64(chain);
         dlen = load64(chain + 8);
     }
+    # ⛔ 6.8.1: put back on a refusal. The refused bytes stayed in CERT_CHAIN, and a client whose key was in
+    # sent them as its certificate over TLS 1.3. CHANGELOG [6.8.1]
+    var old = load64(ctx + TLS_CTX_OFF_CERT_CHAIN);
+    var old_len = load64(ctx + TLS_CTX_OFF_CERT_LEN);
     store64(ctx + TLS_CTX_OFF_CERT_CHAIN, der);
     store64(ctx + TLS_CTX_OFF_CERT_LEN, dlen);
     var cr = _tn_load_cert(ctx);
-    if (cr != TLS_OK) { return cr; }
-    if (load64(ctx + TLS_CTX_OFF_KEY_MAT) != 0) { store64(ctx + TLS_CTX_OFF_CREDS_LOADED, 1); }
-    return TLS_OK;
+    if (cr != TLS_OK) {
+        store64(ctx + TLS_CTX_OFF_CERT_CHAIN, old);
+        store64(ctx + TLS_CTX_OFF_CERT_LEN, old_len);
+        return cr;
+    }
+    return _tn_client_pair(ctx, 0);
 }
 
 # v6.2.8: mTLS client-auth — install the CLIENT's own private key (the signer
@@ -3073,18 +3273,25 @@ fn tls_native_set_client_cert(ctx, cert, cert_len, is_der): i64 {
 # vs DER and the algorithm (Ed25519 / ECDSA P-256 / P-384). An RSA key is refused,
 # TLS_ERR_KEY_UNSUPPORTED: sigil ships the RSA signers, the TLS signer does not take
 # them (issues/2026-10-08-native-tls-capability-limits.md, item 1). CLIENT role only.
-# Pair with `tls_native_set_client_cert`. Returns TLS_OK / negative TLS_ERR_*.
+# Pair with `tls_native_set_client_cert`, in either order: TLS_ERR_KEY_MISMATCH refuses a key that is not that
+# certificate's (_tn_client_pair, 6.8.1). A key that is refused for itself leaves the ctx as it was.
+# Returns TLS_OK / negative TLS_ERR_*.
 fn tls_native_set_client_key(ctx, key, key_len): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (load64(ctx + TLS_CTX_OFF_ROLE) != TLS_ROLE_CLIENT) { return TLS_ERR_PROTOCOL; }
     if (key == 0) { return TLS_ERR_INVALID_PARAM; }
     if (key_len <= 0) { return TLS_ERR_INVALID_PARAM; }
+    var old = load64(ctx + TLS_CTX_OFF_KEY);
+    var old_len = load64(ctx + TLS_CTX_OFF_KEY_LEN);
     store64(ctx + TLS_CTX_OFF_KEY, key);
     store64(ctx + TLS_CTX_OFF_KEY_LEN, key_len);
     var kr = _tn_load_privkey(ctx);
-    if (kr != TLS_OK) { return kr; }
-    if (load64(ctx + TLS_CTX_OFF_LEAF_CERT) != 0) { store64(ctx + TLS_CTX_OFF_CREDS_LOADED, 1); }
-    return TLS_OK;
+    if (kr != TLS_OK) {
+        store64(ctx + TLS_CTX_OFF_KEY, old);
+        store64(ctx + TLS_CTX_OFF_KEY_LEN, old_len);
+        return kr;
+    }
+    return _tn_client_pair(ctx, 1);
 }
 
 # CYRIUS-2026-0002 (v6.1.36): a CA that signs the next link down must, if it carries a
@@ -3126,91 +3333,21 @@ enum TlsChainPurpose {
     _TN_PURPOSE_CLIENT = 1;
 }
 
-# 1 if the DER cert's extendedKeyUsage lists id-kp-clientAuth (1.3.6.1.5.5.7.3.2) or
-# anyExtendedKeyUsage (2.5.29.37.0), else 0 (an absent extension included: the caller asks only
-# when sigil reported one). sigil records the serverAuth bit only, so the client purpose reads
-# the extension itself. CHANGELOG [6.6.14]
-fn _tn_cert_eku_client_auth(der, der_len): i64 {
-    var cp = 0;
-    var cl = 0;
-    if (_tn_der_hdr(der, der_len, 0, &cp, &cl) != 0x30) { return 0; }      # Certificate
-    var tp = 0;
-    var tl = 0;
-    if (_tn_der_hdr(der, der_len, cp, &tp, &tl) != 0x30) { return 0; }     # tbsCertificate
-    var pos = tp;
-    var tbs_end = tp + tl;
-    var ext_cp = 0 - 1;
-    while (pos < tbs_end) {
-        var ecp = 0;
-        var ecl = 0;
-        var tag = _tn_der_hdr(der, der_len, pos, &ecp, &ecl);
-        if (tag < 0) { return 0; }
-        if (tag == 0xA3) { ext_cp = ecp; pos = tbs_end; }
-        else { pos = ecp + ecl; }
-    }
-    if (ext_cp < 0) { return 0; }
-    var sp = 0;
-    var sl = 0;
-    if (_tn_der_hdr(der, der_len, ext_cp, &sp, &sl) != 0x30) { return 0; }  # SEQUENCE OF Extension
-    var ep = sp;
-    var ext_end = sp + sl;
-    while (ep < ext_end) {
-        var xcp = 0;
-        var xcl = 0;
-        if (_tn_der_hdr(der, der_len, ep, &xcp, &xcl) != 0x30) { return 0; }
-        var op = 0;
-        var ol = 0;
-        if (_tn_der_hdr(der, der_len, xcp, &op, &ol) == 0x06) {
-            if (ol == 3) {
-                if (memeq(der + op, "\x55\x1d\x25", 3) == 1) {                 # 2.5.29.37
-                    var vp = op + ol;
-                    var vcp = 0;
-                    var vcl = 0;
-                    var vtag = _tn_der_hdr(der, der_len, vp, &vcp, &vcl);
-                    if (vtag == 0x01) {                                     # critical BOOLEAN
-                        vp = vcp + vcl;
-                        vtag = _tn_der_hdr(der, der_len, vp, &vcp, &vcl);
-                    }
-                    if (vtag != 0x04) { return 0; }
-                    var qp = 0;
-                    var ql = 0;
-                    if (_tn_der_hdr(der, der_len, vcp, &qp, &ql) != 0x30) { return 0; }
-                    var kp = qp;
-                    var kend = qp + ql;
-                    while (kp < kend) {
-                        var kcp = 0;
-                        var kcl = 0;
-                        if (_tn_der_hdr(der, der_len, kp, &kcp, &kcl) != 0x06) { return 0; }
-                        if (kcl == 8) {
-                            if (memeq(der + kcp, "\x2b\x06\x01\x05\x05\x07\x03\x02", 8) == 1) { return 1; }
-                        }
-                        if (kcl == 4) {
-                            if (memeq(der + kcp, "\x55\x1d\x25\x00", 4) == 1) { return 1; }
-                        }
-                        kp = kcp + kcl;
-                    }
-                    return 0;
-                }
-            }
-        }
-        ep = xcp + xcl;
-    }
-    return 0;
-}
-
 # 1 if `cert`'s extendedKeyUsage permits `purpose` (see TlsChainPurpose), else 0 — the ONE EKU
 # rule, applied at every depth: the leaf (_tn_leaf_purpose_ok) and every CA, intermediate or trust
 # anchor (_tn_ca_signer_ok). An absent extension imposes no restriction (RFC 5280 §4.2.1.12).
 # anyExtendedKeyUsage satisfies either purpose at every depth, as RFC 5280 reads it and as the leaf
 # rule always did; OpenSSL 3.6.5 honours it at NO depth (measured) — going strict is this one
-# function, and it moves the leaf rule too. `cert`'s DER (load64(cert)) must be live: sigil
-# records the serverAuth bit only, so the client purpose reads the extension from the DER.
-# CHANGELOG [6.6.16]
+# function, and it moves the leaf rule too. CHANGELOG [6.6.16]
+# 6.8.1: both purposes are sigil's reading (3.16.0 records every one); until then the client's was
+# read here a second time, with lengths checked against the certificate's end. CHANGELOG [6.8.1]
 fn _tn_eku_purpose_ok(cert, purpose): i64 {
-    var eku = x509_cert_eku(cert);
+    var eku = x509_cert_eku_purposes(cert);
     if (eku == 0) { return 1; }
-    if (purpose == _TN_PURPOSE_SERVER) { return eku & 0x01; }
-    return _tn_cert_eku_client_auth(load64(cert), load64(cert + 8));
+    var want = X509_EKU_SERVER_AUTH;
+    if (purpose == _TN_PURPOSE_CLIENT) { want = X509_EKU_CLIENT_AUTH; }
+    if ((eku & (want | X509_EKU_ANY)) != 0) { return 1; }
+    return 0;
 }
 
 # 1 if `leaf`'s keyUsage and extendedKeyUsage permit `purpose` (see TlsChainPurpose), else 0.
@@ -3268,9 +3405,9 @@ fn _tn_leaf_purpose_ok(leaf, purpose): i64 {
 var _TN_POL_LEN = 112;
 
 # A policy from its three lists (counts and pointers as in the layout above), with no signature hashes
-# (_tn_pol_set_sighash adds them); 0 on OOM.
+# (_tn_pol_set_sighash adds them); 0 on OOM. On the freelist: the system sets' policies outlive every reset.
 fn _tn_pol_new(nkeys, keys, ncerts, certs, nbounds, bounds): i64 {
-    var p = alloc(_TN_POL_LEN);
+    var p = fl_alloc(_TN_POL_LEN);
     if (p == 0) { return 0; }
     memset(p, 0, _TN_POL_LEN);
     store64(p, nkeys);
@@ -3280,6 +3417,31 @@ fn _tn_pol_new(nkeys, keys, ncerts, certs, nbounds, bounds): i64 {
     store64(p + 32, nbounds);
     store64(p + 40, bounds);
     return p;
+}
+
+# Free a list of `n` entries of `step` bytes, each starting with a pointer to a freelist block.
+fn _tn_pol_free_ders(list, n, step): i64 {
+    while (n > 0) {
+        n = n - 1;
+        fl_free(load64(list + n * step));
+    }
+    fl_free(list);
+    return 0;
+}
+
+# Free a policy whose every list came from the freelist (a system store's that was not published). 0 is allowed.
+fn _tn_pol_free(pol): i64 {
+    if (pol == 0) { return 0; }
+    fl_free(load64(pol + 8));
+    _tn_pol_free_ders(load64(pol + 24), load64(pol + 16), 16);
+    _tn_pol_free_ders(load64(pol + 40), load64(pol + 32), 24);
+    var k = 0;
+    while (k < 4) {
+        fl_free(load64(pol + _tn_pol_sig_off(_tn_sig_len_at(k)) + 8));
+        k = k + 1;
+    }
+    fl_free(pol);
+    return 0;
 }
 
 # The signature-hash lengths the policy keeps, by index: 20, 32, 48, 64.
@@ -3515,7 +3677,7 @@ fn _tn_spki_md5(der, dlen, out): i64 {
     if (_tn_der_hdr(der, dlen, 0, &cp, &cl) != 0x30) { return 0; }      # Certificate
     var tp = 0;
     var tl = 0;
-    if (_tn_der_hdr(der, dlen, cp, &tp, &tl) != 0x30) { return 0; }     # tbsCertificate
+    if (_tn_der_hdr(der, cp + cl, cp, &tp, &tl) != 0x30) { return 0; }  # tbsCertificate
     var end = tp + tl;
     var pos = tp;
     var xp = 0;
@@ -3860,7 +4022,7 @@ fn _tn_pol_anchor_ok(pol, r, leaf): i64 {
 const _TN_CHAIN_PATH_MAX = 18;
 
 # The work one chain search may do on certificates the peer chose, all of it before the peer is
-# authenticated: _TN_CHAIN_SIG_MAX of signature work (_tn_sig_cost: every _x509_verify_link, root
+# authenticated: _TN_CHAIN_SIG_MAX of signature work (_tn_sig_cost: every _x509_link_sig_ok, root
 # and intermediate arms alike) and _TN_CHAIN_NC_MAX of nameConstraints work (_tn_nc_cost). The
 # search charges a step BEFORE it runs it, and a step the budget cannot pay for ends the search:
 # TLS_ERR_CERT_INVALID. Unbudgeted, the greedy walk tries every issuer-matching intermediate (16)
@@ -3868,9 +4030,11 @@ const _TN_CHAIN_PATH_MAX = 18;
 # (~8.6 s at RSA-4096 with a 128-bit exponent, the costliest key sigil parses) and ~3,000 checks of
 # up to sigil's per-check cap. A real chain is at most 4 deep, with a few candidates a depth and
 # one or two constrained CAs. The signature budget is 64 P-256 verifies (~0.25 s on the
-# development host); 2^20 units is 16 checks at sigil's X509_NC_CHECK_MAX — what one depth's 16
-# candidates can spend — ~0.11 s. Both are numbers of their own, so a later raise of sigil's
-# per-check cap does not raise the total. The issue
+# development host); 2^20 units is ~0.11 s: two checks at sigil's X509_NC_CHECK_MAX (2^19 since
+# 3.16.0, 2^16 before it), three of the heaviest real leaf known (275,831 units). Both are numbers
+# of their own: 3.16.0's raise of the per-check cap did not raise the total. (sigil's
+# x509_verify_chain has the same total for its own walk, X509_NC_TOTAL_MAX; the single checks this
+# search calls have none.) The issue
 # 2026-12-10-sigil-tls-path-builder-has-no-total-work-limit; CHANGELOG [6.7.19]
 const _TN_CHAIN_SIG_MAX = 64;
 const _TN_CHAIN_NC_MAX = 1048576;
@@ -3895,21 +4059,28 @@ fn _tn_sig_cost(ca): i64 {
 }
 
 # The units one nameConstraints check of the CA `ca` over `cert` costs: 0 when `ca` has none, else
-# sigil's own measure of the check — the names it compares (_x509_nc_name_count) times the CA's
-# subtree weight (_x509_nc_units) — and X509_NC_CHECK_MAX for a check past that cap (sigil refuses
-# it uncompared; it is charged as the largest check). CHANGELOG [6.7.19]
+# sigil's own measure of the comparing — the names it compares (_x509_nc_name_count) times the CA's
+# subtree weight (_x509_nc_units) — and 0 for a check past X509_NC_CHECK_MAX: sigil refuses it
+# without comparing a name. CHANGELOG [6.7.19]
+# ⛔ 6.8.1 — WHY 0. Such a check was charged as the largest one, a sixteenth of _TN_CHAIN_NC_MAX until
+# sigil 3.16.0 made it half: two over-limit CAs sent before the right one then used up the search, and
+# a valid chain was refused. 0 buys a peer nothing: the check refuses its candidate, so there is at
+# most one for each signature, and those have a budget of their own. CHANGELOG [6.8.1]
+# sigil also counts the length of a commonName it reads as a host name (3.16.0). That is not charged:
+# the leaf's is read once a signature at most, so 64 times what a flight holds (64 KB), a byte at a time.
 fn _tn_nc_cost(ca, cert): i64 {
     if (x509_cert_has_name_constraints(ca) == 0) { return 0; }
     var u = _x509_nc_units(ca);
     if (u < 1) { u = 1; }                   # x509_parse refuses an empty extension; never divide by 0
     var n = _x509_nc_name_count(cert);
-    if (n > X509_NC_CHECK_MAX / u) { return X509_NC_CHECK_MAX; }
+    if (n > X509_NC_CHECK_MAX / u) { return 0; }
     return n * u;
 }
 
-# The units _x509_verify_link(child, ca) may spend on `ca`'s nameConstraints: the child's check, as
-# the link runs it — none for a self-issued CA child, which sigil exempts (RFC 5280 §6.1.3(b)).
-# Charged before the link, so a child whose signature fails pays for a check it never reaches.
+# The units _x509_link_nc_ok(child, ca) may spend on `ca`'s nameConstraints: the child's check, as
+# it runs it — none for a self-issued CA child, which sigil exempts (RFC 5280 §6.1.3(b)).
+# Charged before the signature is checked, so a child whose signature fails pays for a check it never
+# reaches.
 fn _tn_link_nc_cost(child, ca): i64 {
     if (x509_cert_is_ca(child) == 1) {
         if (_x509_self_issued(child) == 1) { return 0; }
@@ -3936,13 +4107,14 @@ fn _tn_chain_spend(spent, sigs, units): i64 {
 # x509_name_constraints_check for the leaf and x509_name_constraints_check_ca for an intermediate
 # (dNSName and iPAddress subtrees permitted and excluded, directoryName permitted, the LEAF's
 # subject CN as a dNSName when it has none — a CA's CN names the CA, as OpenSSL reads it at depth 0
-# only; any other constrained form refuses a cert carrying it); 0 when they do not; -1 when the
-# search's `spent` cannot pay for a check (_tn_chain_spend). CYRIUS-2026-0042, CHANGELOG [6.7.18]
-# path[link_k] is the certificate _x509_verify_link has just checked against `ca`, and it is not
+# only; any other constrained form refuses a cert carrying it); 0 when they do not, the reason in
+# *why (_tn_why_nc); -1 when the search's `spent` cannot pay for a check (_tn_chain_spend).
+# CYRIUS-2026-0042, CHANGELOG [6.7.18]
+# path[link_k] is the certificate _tn_chain_try has just checked against `ca` (_x509_link_nc_ok), and it is not
 # checked twice: the link checks a CA child as a CA and any other child as the leaf, so the two
 # are one check — except for a CA-flagged leaf, which the link checks as a CA (its commonName
 # unread; nothing at all when it is self-issued) and this checks as the leaf. CHANGELOG [6.7.19]
-fn _tn_nc_below_ok(ca, path, n, link_k, spent): i64 {
+fn _tn_nc_below_ok(ca, path, n, link_k, spent, why): i64 {
     if (x509_cert_has_name_constraints(ca) == 0) { return 1; }
     var k = 0;
     while (k < n) {
@@ -3954,13 +4126,13 @@ fn _tn_nc_below_ok(ca, path, n, link_k, spent): i64 {
             }
             if (linked == 0) {
                 if (_tn_chain_spend(spent, 0, _tn_nc_cost(ca, c)) == 0) { return 0 - 1; }
-                if (x509_name_constraints_check(ca, c) == 0) { return 0; }
+                if (x509_name_constraints_check(ca, c) == 0) { return _tn_why_nc(why, ca, c); }
             }
         } else {
             if (k != link_k) {
                 if (_x509_self_issued(c) == 0) {
                     if (_tn_chain_spend(spent, 0, _tn_nc_cost(ca, c)) == 0) { return 0 - 1; }
-                    if (x509_name_constraints_check_ca(ca, c) == 0) { return 0; }
+                    if (x509_name_constraints_check_ca(ca, c) == 0) { return _tn_why_nc(why, ca, c); }
                 }
             }
         }
@@ -4048,10 +4220,10 @@ fn _tn_chain_refuse(ctx, purpose, reason): i64 {
 # (_tn_nc_below_ok) inside the conjunction that SELECTS it: one that does not is skipped, as a
 # wrongly purposed CA is. CHANGELOG [6.7.18]
 # ⛔ 6.7.19 — WHY `spent`: every step of this search runs on certificates the peer chose, before it
-# is authenticated, and nothing bounded their sum (sigil bounds one nameConstraints check): ~300
+# is authenticated, and nothing bounded their sum (sigil bounds each nameConstraints check): ~300
 # signatures and ~3,000 constraint checks for one Certificate message. One budget per search
 # (_TN_CHAIN_SIG_MAX / _TN_CHAIN_NC_MAX, above _tn_nc_cost) pays for each step before it runs, and
-# the pair _x509_verify_link has just checked is not checked again. CHANGELOG [6.7.19]
+# the pair the link check (_tn_chain_try) has just checked is not checked again. CHANGELOG [6.7.19]
 fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
     var spent: i64[2];
     return _tn_chain_search(ctx, leaf, inters, now_unix, purpose, &spent);
@@ -4059,7 +4231,12 @@ fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
 
 # _tn_verify_chain's search, recording what it spent in `spent` ([0] the signature work, in P-256
 # verifies, [1] the nameConstraints units; zeroed here) — the tests read it. CHANGELOG [6.7.19]
+# `now_unix` 0 is cyrius's word for "check no dates" (tls_native_set_time_unchecked, and a caller of
+# tls_native_client_verify_chain). It is translated here, at the one entry: sigil refuses 0 since 3.16.0,
+# as what a failed clock reads, and takes X509_TIME_UNCHECKED for it. A clock's own 0 never gets here
+# (_tn_verify_now). CHANGELOG [6.8.1]
 fn _tn_chain_search(ctx, leaf, inters, now_unix, purpose, spent): i64 {
+    if (now_unix == 0) { now_unix = X509_TIME_UNCHECKED; }
     store64(spent, 0);
     store64(spent + 8, 0);
     var path: i64[_TN_CHAIN_PATH_MAX];      # path[0] the leaf, path[k] the CA selected at depth k - 1
@@ -4128,6 +4305,11 @@ fn _tn_chain_search(ctx, leaf, inters, now_unix, purpose, spent): i64 {
 # keyUsage) and honouring pathLen for `depth`; 6.6.16: its EKU must permit `purpose`; 6.7.12: the
 # policy `pol` must let a root anchor the leaf, and must not distrust an intermediate; 6.7.18: its
 # nameConstraints must allow the whole path below it. CHANGELOG [6.7.19]: one function for both arms.
+# ⛔ 6.8.1 — WHY the link's two halves, the signature and then the CA's own nameConstraints, are asked one by one:
+# sigil's _x509_verify_link answers 0 for either, and the reason was found by asking the second again. A
+# certificate the constrained CA never signed was logged as one it may not issue, and with the log on its
+# names were compared once more than the search had paid for. Issue
+# 2026-12-22-native-tls-log-blames-nameconstraints-for-a-bad-signature; CHANGELOG [6.8.1]
 fn _tn_chain_try(ca, anchor, path, depth, now_unix, purpose, pol, spent, why): i64 {
     var cur = load64(path + depth * 8);
     if (_x509_issuer_matches(cur, ca) != 1) { return 0; }
@@ -4136,7 +4318,8 @@ fn _tn_chain_try(ca, anchor, path, depth, now_unix, purpose, pol, spent, why): i
     }
     if (x509_cert_is_ca(ca) != 1) { return _sigil_why(why, "a certificate of its chain is not a CA's"); }
     if (_tn_chain_spend(spent, _tn_sig_cost(ca), _tn_link_nc_cost(cur, ca)) == 0) { return _tn_why_budget(why); }
-    if (_x509_verify_link(cur, ca) != 1) { return _tn_why_link(why, cur, ca); }
+    if (_x509_link_sig_ok(cur, ca) != 1) { return _sigil_why(why, "a signature of its chain does not verify"); }
+    if (_x509_link_nc_ok(cur, ca) != 1) { return _tn_why_nc(why, ca, cur); }
     if (_tn_ca_signer_ok(ca, depth, purpose) != 1) {
         return _sigil_why(why, "a CA's keyUsage, extendedKeyUsage or pathLenConstraint does not allow its chain");
     }
@@ -4149,9 +4332,8 @@ fn _tn_chain_try(ca, anchor, path, depth, now_unix, purpose, pol, spent, why): i
             return _sigil_why(why, "the trust policy of the roots distrusts a CA of its chain");
         }
     }
-    var below = _tn_nc_below_ok(ca, path, depth + 1, depth, spent);
+    var below = _tn_nc_below_ok(ca, path, depth + 1, depth, spent, why);
     if (below < 0) { return _tn_why_budget(why); }
-    if (below == 0) { return _sigil_why(why, "a name is outside a CA's nameConstraints"); }
     return below;
 }
 
@@ -4161,13 +4343,17 @@ fn _tn_why_budget(why): i64 {
     return 0 - 1;
 }
 
-# Why _x509_verify_link refused `ca` as the issuer of `cur`, in *why; returns 0. It is the signature
-# and then `ca`'s own nameConstraints, so the second is asked again here, and only with the log on.
-fn _tn_why_link(why, cur, ca): i64 {
+# Why the nameConstraints of `ca` refused `cert`, in *why; returns 0. sigil answers 0 both for a name
+# outside them and for a check over its limit, which compares none (_tn_nc_cost: 0 there, and at least 1
+# for any it runs), so the two are told apart here, in sigil's own words, and only with the log on.
+# CHANGELOG [6.8.1]
+fn _tn_why_nc(why, ca, cert): i64 {
     if (sigil_observability_is_enabled()) {
-        if (_x509_link_nc_ok(cur, ca) == 0) { return _sigil_why(why, "a name is outside a CA's nameConstraints"); }
+        if (_tn_nc_cost(ca, cert) == 0) {
+            return _sigil_why(why, "checking a CA's nameConstraints would take too many comparisons");
+        }
     }
-    return _sigil_why(why, "a signature of its chain does not verify");
+    return _sigil_why(why, "a name is outside a CA's nameConstraints");
 }
 
 # Client: verify the server's certificate chain — its leaf and the intermediates it sent, as a TLS

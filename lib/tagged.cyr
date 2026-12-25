@@ -150,16 +150,14 @@ fn is_right(t): i64 {
 # Print helpers
 # ================================================================
 
-# Print an Option value as "None" or "Some(n)". Takes both halves.
+# Print an Option value as "None" or "Some(n)". Takes both halves. 0, or a negative errno when a write failed
+# (_out_all, lib/string.cyr). CHANGELOG [6.8.3]
 fn option_print(t, v): i64 {
-    if (is_none(t) == 1) {
-        syscall(1, 1, "None", 4);
-    } else {
-        syscall(1, 1, "Some(", 5);
-        fmt_int(v);
-        syscall(1, 1, ")", 1);
-    }
-    return 0;
+    if (is_none(t) == 1) { return _out_all(1, "None", 4); }
+    var e = _out_all(1, "Some(", 5);
+    if (e == 0) { e = fmt_int(v); }
+    if (e == 0) { e = _out_all(1, ")", 1); }
+    return e;
 }
 
 # result_print: see lib/result.cyr (v5.8.28 carve-out).

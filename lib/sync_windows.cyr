@@ -5,7 +5,7 @@
 # lock / unlock is one CAS each and no call at all. MUTEX_SIZE (8) comes from the parent
 # lib/sync.cyr and a zeroed cell is a free lock, as SRWLOCK_INIT was.
 #
-# ⚠ NO atomic_fence HERE (the Linux and macOS arms keep theirs on aarch64 only, 6.8.0). PE is
+# ⚠ NO atomic_fence HERE (the Linux and macOS arms keep theirs on every architecture but x86). PE is
 # x86_64 only, where atomic_cas is `lock cmpxchg` — a full barrier, so the CAS that takes the lock
 # is its acquire and the CAS (or the plain store, a release under x86's TSO) that frees it is its
 # release. Each fence is an `mfence`: with them the uncontended lock / unlock pair measured

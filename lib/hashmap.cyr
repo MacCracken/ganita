@@ -500,29 +500,36 @@ fn map_delete(m, key): i64 {
     return 1;
 }
 
-# Get all keys as a vec
+# Get all keys as a vec, or 0 when the vec, or its growth, is refused. (map_values too. Until 6.8.3 both wrote
+# through address 0 when it was refused, and ended the program when it could not grow.)
 fn map_keys(m): i64 {
     var result = vec_new();
+    if (result == 0) { return 0; }
     var entries = load64(m);
     var cap = load64(m + 8);
     var ki = 0;
     while (ki < cap) {
         var ep = entries + ki * 24;
-        if (load64(ep + 16) == 1) { vec_push(result, load64(ep)); }
+        if (load64(ep + 16) == 1) {
+            if (vec_push_a(default_alloc(), result, load64(ep)) < 0) { return 0; }
+        }
         ki = ki + 1;
     }
     return result;
 }
 
-# Get all values as a vec
+# Get all values as a vec, in map_keys's order, or 0 when the vec, or its growth, is refused.
 fn map_values(m): i64 {
     var result = vec_new();
+    if (result == 0) { return 0; }
     var entries = load64(m);
     var cap = load64(m + 8);
     var vi = 0;
     while (vi < cap) {
         var ep = entries + vi * 24;
-        if (load64(ep + 16) == 1) { vec_push(result, load64(ep + 8)); }
+        if (load64(ep + 16) == 1) {
+            if (vec_push_a(default_alloc(), result, load64(ep + 8)) < 0) { return 0; }
+        }
         vi = vi + 1;
     }
     return result;
@@ -910,29 +917,29 @@ fn map_u64_clear(m): i64 {
 # Print map contents as {key: value, ...}.
 # Key rendering branches on the map's key_type: cstr uses strlen,
 # Str uses str_data + str_len.
+# 0, or a negative errno when a write failed (_out_all, lib/string.cyr); nothing is written after it. CHANGELOG [6.8.3]
 fn map_print(m): i64 {
     var entries = load64(m);
     var cap = load64(m + 8);
     var is_str = load64(m + 24);
-    syscall(1, 1, "{", 1);
+    var e = _out_all(1, "{", 1);
     var first = 1;
     var pi = 0;
-    while (pi < cap) {
+    while (pi < cap && e == 0) {
         var ep = entries + pi * 24;
         if (load64(ep + 16) == 1) {
-            if (first == 0) { syscall(1, 1, ", ", 2); }
+            if (first == 0) { e = _out_all(1, ", ", 2); }
             var pk = load64(ep);
-            if (is_str == KeyTypeStr) {
-                syscall(1, 1, str_data(pk), str_len(pk));
-            } else {
-                syscall(1, 1, pk, strlen(pk));
-            }
-            syscall(1, 1, ": ", 2);
-            fmt_int(load64(ep + 8));
+            var kp = pk;
+            var kn = 0;
+            if (is_str == KeyTypeStr) { kp = str_data(pk); kn = str_len(pk); } else { kn = strlen(pk); }
+            if (e == 0) { e = _out_all(1, kp, kn); }
+            if (e == 0) { e = _out_all(1, ": ", 2); }
+            if (e == 0) { e = fmt_int(load64(ep + 8)); }
             first = 0;
         }
         pi = pi + 1;
     }
-    syscall(1, 1, "}", 1);
-    return 0;
+    if (e == 0) { e = _out_all(1, "}", 1); }
+    return e;
 }

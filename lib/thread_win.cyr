@@ -86,9 +86,13 @@ fn thread_create(fp, arg): i64 {
 
 # Join: WaitForSingleObject(handle, INFINITE) then CloseHandle. Mirrors
 # thread.cyr's returns (-1 on a null handle, 0 on success). INFINITE = 0xFFFFFFFF.
+# -1 as well when the handle could not be waited on (WAIT_FAILED: it is closed already, or lacks the right).
+# The thread may still run then: what it uses must not be freed, and the handle is left open, for nothing
+# consumed it. Until 6.8.3 such a join closed the handle and answered 0, "the thread is done". The wait's
+# answer is a DWORD: the upper half of rax is not part of it. CHANGELOG [6.8.3]
 fn thread_join(t): i64 {
     if (t == 0) { return 0 - 1; }
-    syscall(61441, t, 4294967295);   # WaitForSingleObject(t, INFINITE)
+    if ((syscall(61441, t, 4294967295) & 0xFFFFFFFF) != 0) { return 0 - 1; }   # WaitForSingleObject(t, INFINITE)
     syscall(3, t);                    # CloseHandle(t)
     return 0;
 }

@@ -18,6 +18,11 @@
 #                                     unlinkat / pipe2 / clone(SIGCHLD)),
 #                                     `include/uapi/asm-generic/stat.h`
 #                                     struct layout (st_mode @ 16).
+#   lib/syscalls_riscv64_linux.cyr  — riscv64 (6.8.1): every SYS_* is
+#                                     1000 + the kernel's number, the
+#                                     at-family wrappers and struct
+#                                     layouts of aarch64, the O_* values
+#                                     of x86_64.
 #
 # Splitting from the v5.4.10 monolith fixes the yukti aarch64
 # regression filed 2026-04-19 (yukti/docs/development/issues/
@@ -38,9 +43,17 @@ include "lib/syscalls_windows.cyr"
 #ifdef CYRIUS_TARGET_LINUX
 #ifdef CYRIUS_ARCH_X86
 include "lib/syscalls_x86_64_linux.cyr"
-#endif
+#else
 #ifdef CYRIUS_ARCH_AARCH64
 include "lib/syscalls_aarch64_linux.cyr"
+#else
+#ifdef CYRIUS_ARCH_RISCV64
+include "lib/syscalls_riscv64_linux.cyr"
+#else
+# No table: every wrapper would be missing. CHANGELOG [6.8.1]
+#assert 0 == 1, "lib/syscalls.cyr has no arm for this architecture";
+#endif
+#endif
 #endif
 #endif
 # macOS (Mach-O). x86_64 uses the BSD-numbered syscalls_macos.cyr.
@@ -109,6 +122,10 @@ var _sys_agnos_ms40 = 0;   # 1 once #95 has answered < 0: the latch sys_clock_mo
 # DIFFERENCE of two reads means anything. It never goes backwards. This is the one clock read a
 # timeout needs, here so a program that includes only this leaf has it on every target; until 6.7.22
 # the only portable read was lib/chrono.cyr's clock_now_ns, which is this fn now.
+#
+# 0: this host's clock cannot be read (a seccomp filter that refuses clock_gettime). A loop that waits
+# for a deadline by this read alone never sees it pass there: bound such a loop by a count as well. Until
+# 6.8.3 the answer was dropped, and the read was whatever the stack held. CHANGELOG [6.8.3]
 #
 # ⛔ v6.6.1 — AGNOS NOW READS #95 (uptime_us, rdtsc), NOT #40 (uptime_ms, timer_ticks).
 # A foreground `run` program on AGNOS executes with IF CLEARED — only /bin/agnsh gets IF=1 —
@@ -185,7 +202,7 @@ fn sys_clock_monotonic_ns(): i64 {
     return syscall(SYS_CLOCK_GETTIME, 4, &ts);
     #endif
     #ifndef CYRIUS_TARGET_MACOS
-    sys_clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (sys_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { return 0; }    # `ts` holds no time then
     return load64(&ts) * 1000000000 + load64(&ts + 8);
     #endif
     #endif
@@ -200,7 +217,7 @@ fn sys_clock_monotonic_ns(): i64 {
 # `sock_send` was a flagless `sys_write`, one reset peer away from an
 # unauthenticated kill). A raw write(2) to a socket, or any write to a pipe,
 # still does. See issue 2026-07-11-sandhi-signal-ignore-stdlib-gap.md.
-# Portable: Linux rt_sigaction (x86 #13 / aarch64 #134), macOS BSD sigaction
+# Portable: Linux rt_sigaction (x86 #13 / aarch64 #134 / riscv64 1134), macOS BSD sigaction
 # (the Mach-O ESYSXLAT renumbers 13/134 → BSD 46), Windows/agnos no-op (no
 # SIGPIPE there). The 32-byte {sa_handler=SIG_IGN, 0,0,0} struct is valid for
 # BOTH the Linux rt_sigaction and BSD sigaction ABIs (macOS reads sa_handler
@@ -221,9 +238,16 @@ fn signal_ignore(signum): i64 {
     store64(ap, 1);   # sa_handler = SIG_IGN (1)
     #ifdef CYRIUS_ARCH_X86
     return syscall(13, signum, ap, 0, 8);    # rt_sigaction(sig, act, oldact=0, sigsetsize=8)
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     return syscall(134, signum, ap, 0, 8);   # rt_sigaction (aarch64 #134)
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    return syscall(1134, signum, ap, 0, 8);  # 1000 + riscv64's own number; the struct ends at 24 (no sa_restorer)
+    #else
+    #assert 0 == 1, "signal_ignore has no arm for this architecture";
+    #endif
+    #endif
     #endif
     #endif
     #ifdef CYRIUS_TARGET_MACOS
@@ -278,9 +302,16 @@ fn signal_default(signum): i64 {
     store64(ap, 0);   # sa_handler = SIG_DFL (0)
     #ifdef CYRIUS_ARCH_X86
     return syscall(13, signum, ap, 0, 8);    # rt_sigaction(sig, act, oldact=0, sigsetsize=8)
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     return syscall(134, signum, ap, 0, 8);   # rt_sigaction (aarch64 #134)
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    return syscall(1134, signum, ap, 0, 8);  # 1000 + riscv64's own number; the struct ends at 24 (no sa_restorer)
+    #else
+    #assert 0 == 1, "signal_default has no arm for this architecture";
+    #endif
+    #endif
     #endif
     #endif
     #ifdef CYRIUS_TARGET_MACOS

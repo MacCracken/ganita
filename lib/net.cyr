@@ -1275,8 +1275,9 @@ const _NET_WAIT_MS_MAX = 1000000000000;
 # one look, no wait; < 0 or above _NET_WAIT_MS_MAX: no limit). Returns 1 ready (an error or a
 # hang-up included: the call that follows reports it), 0 when the time passed, or the wait's own
 # negative error (agnos: -38 on a kernel before 1.57.18). An interrupted (-EINTR) or early wake waits
-# again for what is left of `ms`, measured on the monotonic clock. The one wait under it is
-# fd_wait_ready: poll on Linux and macOS, WSAPoll on Windows. On agnos it is what fd_wait_ready is
+# again for what is left of `ms`, measured on the monotonic clock; where that clock cannot be read (it
+# answers 0, 6.8.3) a wait that ran out is the end, and an interrupted one goes on for half its time. The
+# one wait under it is fd_wait_ready: poll on Linux and macOS, WSAPoll on Windows. On agnos it is what fd_wait_ready is
 # built on, epoll_wait#21, and "ready" is its event mask (> 0), from which net_connect_nb tells a
 # connect that was refused: agnos has no SO_ERROR to ask. CHANGELOG [6.7.22]
 # ⛔ 6.7.19 (issues/archived/2026-12-08-native-tls-io-and-nb-connect-fail-on-eintr.md) — WHY. poll(2) is
@@ -1303,7 +1304,14 @@ fn _net_wait_ms(fd, want_write, ms): i64 {
         if (lim == 0) {
             if (r == 0) { return 0; }
         } elif (lim > 0) {
-            var rem = dl - clock_now_ns();
+            var now = clock_now_ns();
+            if (now == 0) {                         # no clock to read
+                if (r == 0) { return 0; }           # the wait ran its whole time
+                left = left / 2;                    # interrupted: signals that keep coming must not hold it for ever
+                if (left == 0) { return 0; }
+                continue;
+            }
+            var rem = dl - now;
             if (rem <= 0) { return 0; }
             left = (rem + 999999) / 1000000;
         }
@@ -1335,7 +1343,7 @@ fn net_connect_nb(fd, addr, port, timeout_ms): i64 {
     if (_agnos_sock_in_use(fd) == 1) { return _NET_CONN_NB_ERR; }   # EISCONN: connected or listening
     var nb = _agnos_has_1718();
     var aconn = 0 - 1;
-    if (nb == 1 && _agnos_ep_inst() < 0) {
+    if (nb == 1 && _agnos_ep_can() == 0) {
         var own = timeout_ms;
         if (own == 0) { own = 1; }
         var at0 = clock_now_ms();
@@ -1686,7 +1694,8 @@ fn net_is_localhost(host): bool {
     return _net_name_ieq(host, n, "localhost", 9) || (n > 10 && _net_name_ieq(host + n - 10, 10, ".localhost", 10));
 }
 
-# net_is_localhost's private name until 6.7.22, kept while a vendored sandhi calls it.
+# net_is_localhost's private name until 6.7.22, kept for a program that carries a sandhi of its own from
+# before 1.14.11 (lib/sandhi.cyr calls the public name since). CHANGELOG [6.8.1]
 fn _net_is_localhost(host): bool {
     return net_is_localhost(host);
 }
@@ -1800,7 +1809,9 @@ fn _net_conf_scan_fam(path, want, out16, out_scope): i64 {
         var n = file_read(fd, &chunk, 1024);
         if (n <= 0) {
             go = 0;
-            if (ll > 0 && over == 0) { found = _net_conf_line_fam(&line, ll, want, out16, out_scope); }
+            # What the file ends with is a line, newline or not. What a FAILED read (n < 0) leaves in hand
+            # is part of one: "10.1.1.1 host" of "10.1.1.1 host-b" answered for `host`. CHANGELOG [6.8.3]
+            if (n == 0 && ll > 0 && over == 0) { found = _net_conf_line_fam(&line, ll, want, out16, out_scope); }
         } else {
             var i = 0;
             while (i < n && found == 0 - 1) {
@@ -1825,7 +1836,7 @@ fn _net_conf_scan_fam(path, want, out16, out_scope): i64 {
 }
 
 # net_hosts_ipv4 / net_nameserver_ipv4 as one private fn until 6.7.22 (`want` == 0: the nameserver
-# scan), kept while a vendored sandhi calls it.
+# scan), kept as `_net_is_localhost` is.
 fn _net_conf_scan(path, want): i64 {
     return _net_conf_scan_fam(path, want, 0, 0);
 }

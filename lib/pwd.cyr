@@ -28,55 +28,52 @@
 # Return values (same for all lookups):
 #     1  — found; pwrec + strbuf populated
 #     0  — not found
-#    -1  — /etc/passwd not readable (always on Windows: no database there, 6.7.20)
+#    -1  — /etc/passwd not readable (always on Windows: no database there, 6.7.20), or over PWD_BUF_MAX bytes
 #    -2  — strbuf too small for this record
 #
-# Module-internal: we buffer /etc/passwd into a scratch heap
-# region so repeated calls in a loop don't re-read the file. Most
+# Module-internal: we buffer /etc/passwd into a block of the module's
+# own so repeated calls in a loop don't re-read the file. Most
 # consumers (shakti, sysadmin tools) call once; the cache is a
 # nice-to-have, not a correctness requirement.
 
 include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/syscalls.cyr"
-include "lib/io.cyr"      # file_read_all (6.6.9 — it was called, never included)
+include "lib/io.cyr"      # _io_keep_file and its slot
 
-# Max bytes we'll buffer from /etc/passwd. 128 KB covers > 1500
-# typical records; kernel/LDAP-mirror setups exceed this but they
-# wouldn't be using `files` NSS anyway.
-var PWD_BUF_MAX = 0x20000;
+# The largest /etc/passwd that is read. A longer one is "not readable" (-1 from every lookup), never the
+# first part of it: that answered "no such user" for an account past the cut. CHANGELOG [6.8.3]
+var PWD_BUF_MAX = 0x1000000;
 
-# Cached buffer (lazy alloc on first call). _pwd_buf_len is the
-# bytes-read count; 0 means "not loaded yet or read failed".
-var _pwd_buf = 0;
-var _pwd_buf_len = 0;
+# The file's text, read whole on the first call: { block, its size, the text's length, resets }, the slot
+# lib/io.cyr's `_io_keep_file` fills.
+# ⛔ 6.8.1 — `_io_keep`, never alloc(): the buffer is kept for the life of the process, so after
+# alloc_reset(), or the reset of the scope the first lookup ran in, every lookup parsed the program's
+# own data as /etc/passwd (a line of it could be root's), and the next read of the file was written
+# over that data. The same in lib/grp.cyr and lib/shadow.cyr. CHANGELOG [6.8.1]
+var _pwd_slot: i64[4];
 
 # Force a re-read of /etc/passwd on the next call. Caller can
 # invoke this after they know the file changed (useshell edits
 # /etc/passwd, e.g.). NSS cache-invalidation trio — see
 # grp_invalidate_cache for full rationale + revisit window.
-fn pwd_invalidate_cache(): i64 {
-    _pwd_buf_len = 0;
-    return 0;
-}
+# ⚠ Not while another thread looks something up here: the text it is reading becomes 0. Lookups from several threads at
+# once are fine, the first ones too: one thread reads the file and the others wait for it. CHANGELOG [6.8.3]
+fn pwd_invalidate_cache(): i64 { return _io_keep_drop(&_pwd_slot); }
 
-# Returns pointer to buffered /etc/passwd content, and writes the
-# byte count to *out_len. Returns 0 on read failure.
+# The buffered /etc/passwd, all of it (its length is the slot's), or 0 when it cannot be read or is over
+# PWD_BUF_MAX bytes.
 # ⛔ CYRIUS-2026-0056: never on Windows. There "/etc/passwd" is DRIVE-RELATIVE (C:\etc\passwd), and any
 # local user may create C:\etc, so another user's plant became this program's user database (measured
 # on cass: pwd_getpwnam("root") answered the plant's home). A PE build has no database: 0 here, -1 from
 # every lookup — what a missing /etc/passwd answers on Linux. Accounts there are SIDs. CHANGELOG [6.7.20]
 fn _pwd_load(): i64 {
-    if (_pwd_buf_len > 0) { return _pwd_buf; }
+    if (_io_kept_len(&_pwd_slot) > 0) { return load64(&_pwd_slot); }
     #ifdef CYRIUS_TARGET_WIN
     return 0;
     #else
-    if (_pwd_buf == 0) { _pwd_buf = alloc(PWD_BUF_MAX); }
-    if (_pwd_buf == 0) { return 0; }
-    var n = file_read_all("/etc/passwd", _pwd_buf, PWD_BUF_MAX);
-    if (n <= 0) { return 0; }
-    _pwd_buf_len = n;
-    return _pwd_buf;
+    if (_io_keep_file("/etc/passwd", &_pwd_slot, PWD_BUF_MAX) <= 0) { return 0; }
+    return load64(&_pwd_slot);
     #endif
 }
 
@@ -87,6 +84,9 @@ fn _pwd_load(): i64 {
 # first record `nobody:*:-2:-2:…` parsed as uid 0 gid 0 and answered `pwd_getpwuid(0)` on both
 # Macs; nobody keeps its own -2 now (`id -u nobody` there). The value travels through `out`: the
 # old packed `(v << 32) | span` return could not carry a negative value. CHANGELOG [6.7.12]
+# ⛔ 6.8.3 — a number that is no id is no field either: an id is 0 .. 4294967295, or down to -2147483648 in the signed
+# form. 18446744073709551616 (2^64) wrapped to 0, so the user of such a line was who pwd_getpwuid(0) answered, and
+# 4294967296 is what a 32-bit id of 0 reads as. CHANGELOG [6.8.3]
 fn _pwd_id_field(p, end, out): i64 {
     var i = 0;
     var neg = 0;
@@ -100,11 +100,15 @@ fn _pwd_id_field(p, end, out): i64 {
         if (c < 48) { return 0; }                   # '0'
         if (c > 57) { return 0; }                   # '9'
         v = v * 10 + (c - 48);
+        if (v > 4294967295) { return 0; }
         nd = nd + 1;
         i = i + 1;
     }
     if (nd == 0) { return 0; }
-    if (neg == 1) { v = 0 - v; }
+    if (neg == 1) {
+        if (v > 2147483648) { return 0; }
+        v = 0 - v;
+    }
     store64(out, v);
     return 1;
 }
@@ -125,10 +129,10 @@ fn _pwd_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
 
 # Parse one /etc/passwd line starting at `line_start` (inclusive),
 # ending at `line_end` (exclusive — usually the '\n' or EOF).
-# On success, writes the 7 fields into pwrec and the strings into
-# strbuf. Returns 1 on parse success, 0 on malformed line, -2 on
-# strbuf overflow.
-fn _pwd_parse_line(line_start, line_end, pwrec, strbuf, strbufsz): i64 {
+# Returns 1 when it is the record `matcher` takes, with the 7 fields
+# in pwrec and the strings in strbuf; 0 on another record or a malformed
+# line, with neither touched; -2 when strbuf is too small for the record.
+fn _pwd_parse_line(line_start, line_end, matcher, ctx, pwrec, strbuf, strbufsz): i64 {
     var soff_store[8];
     store64(&soff_store, 0);
     var soff_ptr = &soff_store;
@@ -172,6 +176,9 @@ fn _pwd_parse_line(line_start, line_end, pwrec, strbuf, strbufsz): i64 {
     if (_pwd_id_field(f2_s, f2_e, &uid) == 0) { return 0; }
     if (_pwd_id_field(f3_s, f3_e, &gid) == 0) { return 0; }
 
+    # Another user's record is not copied: a long one before the one asked for was -2 (6.8.3)
+    if (fncall4(matcher, f0_s, f0_e - f0_s, uid, ctx) != 1) { return 0; }
+
     # Stash strings
     var name_p  = _pwd_stash(f0_s, f0_e - f0_s, strbuf, soff_ptr, strbufsz);
     if (name_p < 0) { return 0 - 2; }
@@ -195,28 +202,22 @@ fn _pwd_parse_line(line_start, line_end, pwrec, strbuf, strbufsz): i64 {
     return 1;
 }
 
-# Iterate every record in /etc/passwd, calling the provided matcher
-# on each parse. The matcher is a function pointer: it receives
-# (pwrec, ctx) and returns 1 if the record matches. Returns 1 when
-# a match is found (pwrec + strbuf populated), 0 if no match, -1
-# if /etc/passwd can't be read, -2 if strbuf is too small for any
-# record along the way.
+# The first record of /etc/passwd that `matcher` takes. Returns 1 when
+# there is one (pwrec + strbuf populated), 0 if none, -1 if /etc/passwd
+# can't be read, -2 if strbuf is too small for that record. On 0 and -1
+# pwrec and strbuf are as they were.
 #
 # Caller-provided:
-#   matcher  — fn(pwrec, ctx) -> 1 if hit, else 0
+#   matcher  — fn(name, n, uid, ctx) -> 1 if hit, else 0; the name is the
+#              `n` bytes at `name`, in the file's text (no NUL after it)
 #   ctx      — opaque, passed to matcher
 #   pwrec    — 56 B buffer (layout above)
-#   strbuf   — scratch for string fields (≥ 512 B recommended)
+#   strbuf   — where the record's strings go (≥ 512 B recommended)
 #   strbufsz — size of strbuf in bytes
-#
-# Implementation note: we parse into pwrec/strbuf per line; on a
-# miss we reset strbuf's high-water mark by overwriting pwrec on
-# the next iteration. Memory cost = one record's worth of strings
-# at peak, not the whole file.
 fn _pwd_find(matcher, ctx, pwrec, strbuf, strbufsz): i64 {
     var buf = _pwd_load();
     if (buf == 0) { return 0 - 1; }
-    var end = buf + _pwd_buf_len;
+    var end = buf + load64(&_pwd_slot + 16);
     var p = buf;
     while (p < end) {
         # Find end-of-line
@@ -228,13 +229,8 @@ fn _pwd_find(matcher, ctx, pwrec, strbuf, strbufsz): i64 {
         # Skip blank + comment lines
         if (line_end > p) {
             if (load8(p) != 35) {                  # '#'
-                var rc = _pwd_parse_line(p, line_end, pwrec, strbuf, strbufsz);
-                if (rc < 0) { return rc; }
-                if (rc == 1) {
-                    if (fncall2(matcher, pwrec, ctx) == 1) {
-                        return 1;
-                    }
-                }
+                var rc = _pwd_parse_line(p, line_end, matcher, ctx, pwrec, strbuf, strbufsz);
+                if (rc != 0) { return rc; }
             }
         }
         p = line_end + 1;
@@ -242,23 +238,12 @@ fn _pwd_find(matcher, ctx, pwrec, strbuf, strbufsz): i64 {
     return 0;
 }
 
-fn _pwd_match_uid(pwrec, ctx): i64 {
-    if (load64(pwrec) == ctx) { return 1; }
+fn _pwd_match_uid(name, n, uid, ctx): i64 {
+    if (uid == ctx) { return 1; }
     return 0;
 }
 
-fn _pwd_match_name(pwrec, ctx): i64 {
-    var name = load64(pwrec + 16);
-    var i = 0;
-    while (1 == 1) {
-        var a = load8(name + i);
-        var b = load8(ctx + i);
-        if (a != b) { return 0; }
-        if (a == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
+fn _pwd_match_name(name, n, uid, ctx): i64 { return _io_span_is(name, n, ctx); }
 
 # Look up a record by numeric uid.
 fn pwd_getpwuid(uid, pwrec, strbuf, strbufsz): i64 {

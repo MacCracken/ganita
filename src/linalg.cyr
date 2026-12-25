@@ -27,6 +27,8 @@
 #                                    -2  contract violation (shape, dimension,
 #                                        index, or a documented precondition)
 #                                    -3  algorithmic non-convergence
+#     matrix.cyr's ganita_mat_print has no such failure but the null matrix's -2: any
+#     other negative of its is the errno of the write(2) that failed (1.5.3).
 #
 # FOUR EXCEPTIONS, whose failure is 0, not a negative:
 #   ganita_mat_lu — its successful returns are the permutation sign +1 and -1,

@@ -19,6 +19,7 @@ include "lib/string.cyr"
 # `_env_load` keeps the environment block in a private anonymous mapping (mmap_anon /
 # cyr_munmap), off the heap alloc_reset() rewinds. CHANGELOG [6.7.19]
 include "lib/mmap.cyr"
+include "lib/atomic.cyr"      # _io_keep_file's lock, and a kept text's length
 # agnos has no /proc/self/environ, so `getenv` below delegates to args_agnos.cyr's
 # `_agnos_getenv` (it reads the r15-parked init stack). That was a bare forward reference —
 # fine when a program happened to include lib/args.cyr, `warning: undefined function
@@ -564,6 +565,8 @@ fn xlseek(fd, off, whence): i64 {
 # the same number on both Macs — so the per-target dispatch is centralized here and a caller
 # using xflock can never hand-roll a Linux #73 that traps off-Linux (the agnos-ABI footgun
 # this wrapper set exists to end). Windows has no flock: its arm is _xflock_win below.
+# agnos: the lock belongs to the PROCESS (the kernel keys #59 on the pid), so two handles of one process never
+# contend, from two of its threads either; order threads with a mutex. CHANGELOG [6.8.1]
 fn xflock(fd, op): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return sys_flock(fd, op);                  # agnos kernel #59 (inode-keyed advisory)
@@ -802,10 +805,15 @@ fn file_read_all(path, buf, maxlen): i64 {
 # file_write_all(p, buf, 4096) returned 1024 and left a 1024-byte file. Anything promising
 # "all" loops HERE; the fd-level file_write / file_write_r keep the raw one-shot semantics
 # and say so. CHANGELOG [6.6.6] Each request is at most 1 GiB (_io_rw_chunk). CHANGELOG [6.7.19]
+# A negative `len` is -EINVAL: it was the answer itself, so -1 read as "not permitted". CHANGELOG [6.8.3]
+# ⛔ 6.8.3 — a write a handled signal interrupts (-EINTR) has written nothing and is made again: the rest of the text
+# was lost to a signal that came while a pipe was full. CHANGELOG [6.8.3]
 fn _io_write_full(fd, buf, len): i64 {
+    if (len < 0) { return 0 - 22; }
     var off = 0;
     while (off < len) {
         var w = file_write(fd, buf + off, _io_rw_chunk(len - off));
+        if (w == 0 - 4) { continue; }    # -EINTR: a signal came first; write it again
         if (w < 0) { return w; }         # negative errno from the kernel
         if (w == 0) { return -5; }       # no forward progress → -EIO
         off += w;
@@ -813,16 +821,25 @@ fn _io_write_full(fd, buf, len): i64 {
     return len;
 }
 
+# Close `fd` after a write that answered `n`. Returns `n`, or the close's error when only the close failed:
+# a filesystem that stores the bytes at the close says there that it could not (NFS, a full quota; agnos's
+# FAT, whose second writer past the 4096 bytes is refused at #6). The writers dropped that answer and
+# returned `len` for bytes that were gone. CHANGELOG [6.8.1]
+fn _io_close_written(fd, n): i64 {
+    var c = file_close(fd);
+    if (n >= 0 && c < 0) { return c; }
+    return n;
+}
+
 # Write buffer to file. Returns `len` on success, or a negative errno — a SHORT write is an
-# error, never a partial success (see _io_write_full). NOT crash-safe: O_TRUNC empties the
-# target at open, so a failure leaves it truncated — use file_write_atomic /
-# file_replace_atomic for a file someone else owns. CHANGELOG [6.6.6]
+# error, never a partial success (see _io_write_full), and so is a failed close
+# (_io_close_written). NOT crash-safe: O_TRUNC empties the target at open, so a failure leaves
+# it truncated — use file_write_atomic / file_replace_atomic for a file someone else owns.
+# CHANGELOG [6.6.6]
 fn file_write_all(path, buf, len): i64 {
     var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
     if (fd < 0) { return fd; }
-    var written = _io_write_full(fd, buf, len);
-    file_close(fd);
-    return written;
+    return _io_close_written(fd, _io_write_full(fd, buf, len));
 }
 
 # Read the WHOLE file into a fresh heap buffer, NUL-terminated. Returns the buffer and writes
@@ -1668,12 +1685,10 @@ fn _io_name_exists(path): i64 {
 # ud2/SIGILL stubs on agnos + macOS, AND wrong-numbered on aarch64-Linux. That
 # trapped descent's persist_init at boot on agnos (libro FileStore →
 # file_append_locked). Routing through xflock fixes all four targets at once.
-# NOTE on agnos: flock there is advisory + NON-blocking (a contended LOCK_EX
-# returns -1, no kernel wait); single-process consumers see no contention, and a
-# blocking poll-spin is the caller's job if it ever runs multi-process.
-# (issue 2026-06-21-agnos-io-flock-helpers.md.)
+# NOTE on agnos: a contended lock waits there since agnos 1.57.7; an older kernel answers -1 at once.
+# Whose the lock is: xflock above. (issue 2026-06-21-agnos-io-flock-helpers.md.) CHANGELOG [6.8.1]
 
-# Exclusive file lock (blocking on Linux, macOS and Windows; non-blocking on agnos — see note).
+# Exclusive file lock: waits until it has it.
 fn file_lock(fd): i64 {
     return xflock(fd, LOCK_EX);
 }
@@ -1694,30 +1709,69 @@ fn file_lock_shared(fd): i64 {
     return xflock(fd, LOCK_SH);
 }
 
-# Append data to a file under an exclusive lock. Linux/macOS use kernel-atomic
-# O_APPEND (robust even against non-cooperating writers); agnos's kernel does NOT
-# honor AO_APPEND yet (agnos syscall.cyr:614 "AO_APPEND TODO"), so there the
-# LOCK_EX hold makes an explicit SEEK_END (xlseek #58) + write atomic instead.
+# Append data to a file under an exclusive lock. Returns `len`, or a negative errno. The open is O_APPEND
+# on every target, so the kernel puts each write at the end the file has at that moment, whoever else is
+# appending: a program that takes no lock, or on agnos a second thread, which the lock does not hold back
+# (it is the process's). A kernel before agnos 1.58.0 ignores AO_APPEND: _io_append_seek. CHANGELOG [6.8.1]
 fn file_append_locked(path, buf, len): i64 {
-    var flags = O_WRONLY | O_CREAT;
-    #ifndef CYRIUS_TARGET_AGNOS
-    flags |= O_APPEND;
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_agnos_threads() == 0) { return _io_append_seek(path, buf, len); }
     #endif
-    var fd = file_open(path, flags, 0x1A4);
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_APPEND, 0x1A4);
     if (fd < 0) { return fd; }
     file_lock(fd);
-    #ifdef CYRIUS_TARGET_AGNOS
-    xlseek(fd, 0, 2);                  # SEEK_END — agnos AO_APPEND is a kernel TODO
-    #endif
     # v6.6.6: loops until the whole record lands — one write could append a PREFIX of the
     # record and return that count as success, so a caller testing `< 0` logged a torn line
     # and called it written. The lock is held across the loop, so the record stays contiguous.
     # CHANGELOG [6.6.6]
     var n = _io_write_full(fd, buf, len);
     file_unlock(fd);
-    file_close(fd);
-    return n;
+    return _io_close_written(fd, n);
 }
+
+#ifdef CYRIUS_TARGET_AGNOS
+# file_append_locked on a kernel before agnos 1.58.0, which writes an AO_APPEND open from the start: a seek
+# to the end, under the lock. ⛔ On an fd opened AFTER the lock was taken: that kernel's SEEK_END answers the
+# size the file had at the open, so of two processes each wrote over the records the other had added while
+# it waited (176 of 400 lost, agnos 1.57.20). ⛔ And a FAT / exFAT file does not seek there: a write fd holds
+# at most 4096 bytes, which REPLACE the file at its close. So what the file has is written first, and an
+# append that would pass the 4096 is -27 (EFBIG) with the file as it was. ⚠ Such a file has no lock there
+# either (flock#59 is -1 off ext2), so only ONE process may append to it at a time: of four, each close
+# replaces what the others wrote, and every call answers `len`. CHANGELOG [6.8.1]
+fn _io_append_seek(path, buf, len): i64 {
+    if (len < 0) { return 0 - 22; }        # _io_write_full's answer: it was `len` itself here. CHANGELOG [6.8.3]
+    var old[4096];
+    var k = 0;
+    var rd = file_open(path, O_RDONLY, 0);
+    if (rd >= 0) {
+        if (xlseek(rd, 0, 2) < 0) {
+            # Nothing to add: never open it for writing, for the close would replace a longer file by its first
+            # 4096 bytes, which the test below takes for the whole of it.
+            if (len <= 0) { file_close(rd); return len; }
+            k = file_read(rd, &old, 4096);
+            if (k + len > 4096) { k = 0 - 27; }
+        }
+        file_close(rd);
+        if (k < 0) { return k; }
+    }
+    var fd = file_open(path, O_WRONLY | O_CREAT, 0x1A4);
+    if (fd < 0) { return fd; }
+    file_lock(fd);
+    var w = fd;
+    if (k == 0) {
+        if (xlseek(fd, 0, 2) >= 0) { w = file_open(path, O_WRONLY, 0); }
+    }
+    var n = w;
+    if (w >= 0) {
+        if (w != fd) { xlseek(w, 0, 2); }
+        n = _io_write_full(w, &old, k);
+        if (n >= 0) { n = _io_write_full(w, buf, len); }
+        if (w != fd) { n = _io_close_written(w, n); }
+    }
+    file_unlock(fd);
+    return _io_close_written(fd, n);
+}
+#endif
 
 # Check if file exists (try to open read-only). A DIRECTORY exists too, on every target (6.7.21's a13,
 # the agent's default, 6.7.16's D95 shape): Windows opens a directory only with
@@ -1734,15 +1788,22 @@ fn file_exists(path): i64 {
     return 1;
 }
 
-# Write string to stdout
+# Write the `len` bytes at `msg` to stdout, all of them. Returns 0 when every byte went out, else a negative errno:
+# -28 on a full disk, -32 on a pipe nobody reads (SIGPIPE ends the program first unless it ignores it), -9 on a closed
+# stdout, -11 (macOS -35) when a non-blocking one takes no more. Some of the bytes may have gone out before it. A
+# signal the program handles is no failure: the write goes on after it.
+# ⛔ 6.8.3 — it made one write and answered 0 whatever came back, so output that was lost, or cut short, read as
+# written. CHANGELOG [6.8.3]
 fn print(msg, len): i64 {
-    file_write(STDOUT, msg, len);
+    var n = _io_write_full(STDOUT, msg, len);
+    if (n < 0) { return n; }
     return 0;
 }
 
-# Write string to stderr
+# Write the `len` bytes at `msg` to stderr: `print`'s contract.
 fn eprint(msg, len): i64 {
-    file_write(STDERR, msg, len);
+    var n = _io_write_full(STDERR, msg, len);
+    if (n < 0) { return n; }
     return 0;
 }
 
@@ -1831,15 +1892,14 @@ fn file_read_all_r(path, buf, maxlen): Result {
 
 # Result variant of file_write_all. Opens with O_WRONLY|O_CREAT|
 # O_TRUNC, writes ALL `len` bytes, closes. Open failure → Err; write
-# failure → Err with errno mapping. v6.6.6: a short write is an Err,
+# failure or failed close → Err with errno mapping. v6.6.6: a short write is an Err,
 # not Ok(partial) — it used to make ONE sys_write and return its count
 # as Ok, so `ulimit -f 2` gave Ok(1024) for a 4096-byte write over a
 # file it had already truncated. CHANGELOG [6.6.6]
 fn file_write_all_r(path, buf, len): Result {
     var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);   # via the agnos bridge
     if (fd < 0) { return Err(_io_errno_to_iorr(0 - fd)); }
-    var n = _io_write_full(fd, buf, len);
-    sys_close(fd);
+    var n = _io_close_written(fd, _io_write_full(fd, buf, len));
     if (n < 0) { return Err(_io_errno_to_iorr(0 - n)); }
     return Ok(n);
 }
@@ -1886,25 +1946,179 @@ var _env_len = 0 - 1;  # cached length; -1 = not loaded, 0 = loaded-but-empty/un
 var _env_resets = 0;   # cx: the heap's alloc_reset() count when the block was read
 #endif
 
-# `n` bytes for the environment block: a private anonymous mapping, which alloc_reset() never
-# rewinds; 0 when refused (each caller's failure path leaves the cache unset, so a later call
-# retries). The heap's single-allocation bound, ALLOC_MAX, still applies, as it did when the
-# block was alloc()'d — and so does lowering it to refuse every allocation (io_refused_alloc.tcyr).
-# cx answers from the heap: cyr_mmap refuses there, and `_env_load` re-reads the block after a
-# reset instead. On cx it is the GLOBAL heap (`_alloc_unscoped`): a first getenv inside an
-# alloc_push scope put the block in the scope, whose reset no `_cx_heap_resets` count sees, and
-# getenv then read the scope's next owner's bytes. CHANGELOG [6.7.19]
-fn _env_map(n): i64 {
+# `n` bytes a module keeps for the life of the process (the environment block; the files lib/pwd.cyr,
+# grp.cyr and shadow.cyr read): a private anonymous mapping, which alloc_reset() never rewinds; 0
+# when refused (each caller's failure path leaves its cache unset, so a later call retries). The
+# heap's single-allocation bound, ALLOC_MAX, still applies, as it did when the block was
+# alloc()'d — and so does lowering it to refuse every allocation (io_refused_alloc.tcyr).
+# cx and agnos answer from the heap: cyr_mmap refuses there, and the module takes the block again
+# once `_io_keep_resets` has moved. It is the GLOBAL heap (`_alloc_unscoped`): a first getenv inside
+# an alloc_push scope put the block in the scope, whose reset no count sees, and getenv then read
+# the scope's next owner's bytes. CHANGELOG [6.7.19] [6.8.1]
+fn _io_keep(n): i64 {
     #ifdef CYRIUS_TARGET_CX
     return _alloc_unscoped(n);
     #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _alloc_unscoped(n);
+    #endif
     #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
     if (n > ALLOC_MAX) { return 0; }
     return mmap_anon(n);
     #endif
+    #endif
 }
 
-# Give back a block `_env_map(n)` answered (the growth path's outgrown buffer, a failed load's).
+# How many times alloc_reset() has taken back what `_io_keep` answered: cx's and agnos's count, and 0
+# where the blocks are mappings. CHANGELOG [6.8.1]
+fn _io_keep_resets(): i64 {
+    #ifdef CYRIUS_TARGET_CX
+    return _cx_heap_resets;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _agnos_heap_resets;
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    #ifndef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    #endif
+}
+
+# ── The files a module keeps: /etc/passwd, /etc/group and /etc/shadow (lib/pwd.cyr, grp.cyr, shadow.cyr) ──
+# Each module has one `slot`, four i64 that start at 0:
+#   +0   the block the text is in, from `_io_keep` (0: none yet)
+#   +8   the block's size
+#   +16  the text's length (0: not read yet, or dropped)
+#   +24  `_io_keep_resets` when the block was last known good
+# The text is the WHOLE file or nothing. Each module read at most 128 KiB with file_read_all, which answers the first
+# 128 KiB of a longer file as if they were all of it: the group a user was listed in past the cut was gone, and a line
+# cut inside a name was another user's. And the bytes a slot no longer holds as text are 0: /etc/shadow's are password
+# hashes. CHANGELOG [6.8.3]
+
+# The length of the text in `slot`, 0 when it has none (a reset that took the block back took the text too). It writes
+# nothing and takes no lock. A thread that sees a length sees the block and all of the text: `_io_keep_read` stores the
+# length last.
+fn _io_kept_len(slot): i64 {
+    if (load64(slot + 24) != _io_keep_resets()) { return 0; }
+    return atomic_load_acquire(slot + 16);
+}
+
+# One thread at a time reads a file into a slot, or drops one: 1 while it does. Two first lookups at the same time each
+# took a block, and one cleared and unmapped the block the other was reading into. The wait lasts as long as one read of
+# a file. It is a lock like alloc()'s: no signal handler may take it, nor the child of a fork made while another thread
+# held it. CHANGELOG [6.8.3]
+var _io_keep_lock = 0;
+
+fn _io_keep_enter(): i64 {
+    while (atomic_cas(&_io_keep_lock, 0, 1) == 0) { sys_sched_yield(); }
+    return 0;
+}
+
+fn _io_keep_leave(): i64 { return atomic_store_release(&_io_keep_lock, 0); }
+
+# Where a reset took the block back (cx, agnos) the memory is the program's again: the slot forgets it. The count is
+# stored last: `_io_kept_len` reads the length only once it matches. The caller holds the lock.
+fn _io_keep_forget(slot): i64 {
+    var resets = _io_keep_resets();
+    if (load64(slot + 24) == resets) { return 0; }
+    store64(slot, 0);
+    store64(slot + 8, 0);
+    store64(slot + 16, 0);
+    store64(slot + 24, resets);
+    return 0;
+}
+
+# Drop the text: its bytes are 0 and the next `_io_keep_file` reads the file again. The block stays the slot's.
+# ⚠ Not while another thread looks something up in this slot: the text it is reading becomes 0.
+fn _io_keep_drop(slot): i64 {
+    _io_keep_enter();
+    _io_keep_forget(slot);
+    var n = load64(slot + 16);
+    if (n > 0) { memset(load64(slot), 0, n); }
+    store64(slot + 16, 0);
+    _io_keep_leave();
+    return 0;
+}
+
+# Give `slot` a block of `cap` bytes, holding what its full old one held. The old one is cleared before it is given
+# back: cx and agnos keep it on the heap. 0, or -12 with the slot as it was.
+fn _io_keep_grow(slot, cap): i64 {
+    var nb = _io_keep(cap);
+    if (nb == 0) { return 0 - 12; }
+    var old = load64(slot);
+    if (old != 0) {
+        var n = load64(slot + 8);
+        memcpy(nb, old, n);
+        memset(old, 0, n);
+        _env_unmap(old, n);
+    }
+    store64(slot, nb);
+    store64(slot + 8, cap);
+    return 0;
+}
+
+# The whole file at `path`, read into `slot` unless its text is there already. Returns the text's length (0: an empty
+# file), or a negative errno with the slot holding no text: -27 for a file over `max` bytes, -12 without memory, or the
+# open's / read's own. The block starts at 128 KiB (`max` + 1 when that is less) and grows to the size the open file
+# reports, so 16 MiB are never asked of a cx heap for a file of 2 KiB. It never passes `max` + 1 bytes: that one byte
+# more is what tells a file of `max` bytes from a longer one. Threads may call it at the same time: one reads the file,
+# and the others wait and find the text. CHANGELOG [6.8.3]
+fn _io_keep_file(path, slot, max): i64 {
+    _io_keep_enter();
+    var n = _io_keep_read(path, slot, max);
+    _io_keep_leave();
+    return n;
+}
+
+# `_io_keep_file`'s work, with the lock held. A failed read's bytes are cleared; its length was never stored.
+fn _io_keep_read(path, slot, max): i64 {
+    _io_keep_forget(slot);
+    var n = load64(slot + 16);
+    if (n > 0) { return n; }
+    if (load64(slot) == 0) {
+        var cap = 131072;
+        if (cap > max) { cap = max + 1; }
+        n = _io_keep_grow(slot, cap);
+        if (n < 0) { return n; }
+    }
+    var fd = file_open(path, 0, 0);
+    if (fd < 0) { return fd; }
+    var left = _io_size_left(fd);
+    if (left < 0) { return _io_rw_fail(fd, left); }
+    var total = 0;
+    loop {
+        if (total > max) { n = 0 - 27; break; }                          # -EFBIG
+        if (total == load64(slot + 8)) {
+            n = _io_keep_grow(slot, _io_grow_cap(total, left, max + 1));
+            if (n < 0) { break; }
+        }
+        n = file_read(fd, load64(slot) + total, _io_rw_chunk(load64(slot + 8) - total));
+        if (n <= 0) { break; }
+        total += n;
+    }
+    file_close(fd);
+    if (n < 0) { memset(load64(slot), 0, total); return n; }
+    atomic_store_release(slot + 16, total);                              # last: who sees it may read the text
+    return total;
+}
+
+# 1 when the `n` bytes at `p`, one field of such a file, are the C string `s`. It stops at the first byte that
+# differs and at `s`'s end, so it reads no byte past either: a NUL inside the field ends nothing. CHANGELOG [6.8.3]
+fn _io_span_is(p, n, s): i64 {
+    for (var i = 0; i < n; i += 1) {
+        var c = load8(s + i);
+        if (c == 0 || c != load8(p + i)) { return 0; }
+    }
+    if (load8(s + n) != 0) { return 0; }
+    return 1;
+}
+
+# `n` bytes for the environment block.
+fn _env_map(n): i64 { return _io_keep(n); }
+
+# Give back a block `_io_keep(n)` answered (the growth path's outgrown buffer, a failed load's).
 # On cx it is heap, which the bump allocator never frees one block of. CHANGELOG [6.7.19]
 fn _env_unmap(p, n): i64 {
     #ifndef CYRIUS_TARGET_CX

@@ -1,7 +1,7 @@
 # args.cyr — command-line argument access
 # Usage: include "lib/args.cyr"
 # Call args_init() before argc() / argv() (Linux and Windows copy the arguments there; macOS,
-# agnos and cx answer 0 and read nothing).
+# agnos and cx read them in place and answer 0).
 #
 # On Linux (x86_64 and aarch64) at entry the kernel's initial stack holds:
 #   [sp]     = argc
@@ -109,24 +109,36 @@ include "lib/string.cyr"
 include "lib/args_agnos.cyr"
 #endif
 
-#ifdef CYRIUS_TARGET_CX
-# A cx guest has no command line: cxvm reads the program from stdin and hands it no arguments
-# (`cyrius run prog.cyx` refuses them). No arm named cx until 6.7.19, so a program calling argv()
-# did not compile for cx ("undefined function(s) called (cx backend)"). 6.7.19's a8. CHANGELOG [6.7.19]
+# A cx guest's arguments are the ones cxvm puts into its memory before it starts (`cxvm prog.cyx a b`, `cyrius run
+# prog.cyx a b`, `cyrius run --target=cx prog.cyr a b`): argv(0) is the .cyx's path. Two cx host calls answer them, at
+# cyrius-private numbers beside the environment's (lib/io.cyr); programs/cxvm.cyr serves them and includes this file, so
+# both sides read one definition:
+#   _CX_SYS_ARGC ()   -> how many there are: 0 for a program cxvm read from its standard input
+#   _CX_SYS_ARGV (n)  -> the address of argument n, NUL-terminated, or 0 when there is none
+# A cxvm older than 6.8.2 answers both -38, and there a guest has no arguments, as every guest had until 6.8.2.
+# CHANGELOG [6.8.2]
+const _CX_SYS_ARGC = 0x10002;
+const _CX_SYS_ARGV = 0x10003;
 
-# Nothing to read on cx: 0, the count of bytes read (a negative errno is a failure elsewhere).
+#ifdef CYRIUS_TARGET_CX
+# Nothing to copy on cx: 0, as on macOS and agnos (a negative errno is a failure elsewhere).
 fn args_init() {
     return 0;
 }
 
-# The number of command-line arguments: 0 on cx (cxvm passes none).
+# The number of command-line arguments, argv(0) included; 0 for a program cxvm read from its standard input.
 fn argc() {
-    return 0;
+    var n = syscall(_CX_SYS_ARGC);
+    if (n < 0) { return 0; }
+    return n;
 }
 
-# The nth command-line argument: 0 on cx for every n — argv's out-of-range answer on every target.
+# The nth command-line argument, or 0 when n is negative or not below argc(). It is outside the heap: no alloc_reset()
+# takes it back.
 fn argv(n) {
-    return 0;
+    var p = syscall(_CX_SYS_ARGV, n);
+    if (p < 0) { return 0; }
+    return p;
 }
 #endif
 

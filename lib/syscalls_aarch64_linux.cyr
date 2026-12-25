@@ -53,7 +53,8 @@ enum SysNr {
     # (the _TARGET_MACHO arm's 82→128 row); the ELF-aarch64 row is 82→38. Same slip in
     # src/backend/aarch64/emit.cyr's own fsync comment, corrected in the same patch.
     # would call rename(fd,…) and return -EFAULT, not fsync. See feedback on the
-    # aarch64 ESYSXLAT collision class + emit.cyr's 74→82/75→83 entries.
+    # aarch64 ESYSXLAT collision class + the 74→82 / 75→83 rows of
+    # src/backend/common/syscall_rows.cyr.
     SYS_FSYNC = 74;
     SYS_FDATASYNC = 75;
     # v6.6.4: flock — the x86 number, renumbered 73→32 by ESYSXLAT (the same intended-x86-

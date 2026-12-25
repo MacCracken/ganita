@@ -5,6 +5,9 @@
 include "lib/syscalls.cyr"
 include "lib/fnptr.cyr"
 include "lib/vec.cyr"
+#ifndef CYRIUS_TARGET_AGNOS
+include "lib/freelist.cyr"   # fork_safe (fork_with_pre_exec, which agnos does not have)
+#endif
 #
 # Cyrius doesn't have closures. This library provides callback patterns
 # that replace common closure uses: for_each, filter, map, pre_exec.
@@ -100,6 +103,8 @@ fn vec_find_by(v, fp): i64 {
 # Pre-exec pattern: fork, run callback in child, then exec
 # cb_fn(cb_data) is called in the child process before exec.
 # Returns pid of child to parent, or -1 on fork error.
+# The callback may allocate: the fork holds every allocator lock (fork_safe), so none that another
+# thread had is left held in the child. CHANGELOG [6.8.1]
 #
 # v6.3.24: guarded out on agnos. agnos has fork#96 (1.56.55) but NO execve: a process cannot
 # replace its own image, and a program is started from disk only by the PARENT, through
@@ -114,7 +119,7 @@ fn vec_find_by(v, fp): i64 {
 # See issues/archived/2026-07-01-callback-fork-with-pre-exec-unguarded-agnos.md.
 #ifndef CYRIUS_TARGET_AGNOS
 fn fork_with_pre_exec(cmd, argv, envp, cb_fn, cb_data): i64 {
-    var pid = sys_fork();
+    var pid = fork_safe();
     if (pid < 0) { return pid; }
     if (pid == 0) {
         # Child: run pre_exec callback

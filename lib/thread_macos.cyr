@@ -213,7 +213,11 @@ fn _thr_spawn(fp, arg, detached): i64 {
     var msize = _THR_STACK + _THR_GUARD;
     var base = syscall(SYS_MMAP, 0, msize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
     if (base < 0) { return 0; }
-    cyr_mprotect(base, _THR_GUARD, PROT_NONE);
+    # No thread without its guard page (lib/thread.cyr's mmap_stack). CHANGELOG [6.8.3]
+    if (cyr_mprotect(base, _THR_GUARD, PROT_NONE) < 0) {
+        syscall(SYS_MUNMAP, base, msize);
+        return 0;
+    }
     var hdr = base + msize - _THR_HDR;
     store64(hdr, hdr + 8);          # word 0 = this thread's slot base
     var top = hdr;                  # the stack grows down from here, 16-aligned

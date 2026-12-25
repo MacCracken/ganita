@@ -5,8 +5,8 @@
 # iso8601_parse's -1 error is also 1969-12-31T23:59:59Z, so iso8601_parse_ok carries a flag.
 # Includes its own definers (6.6.9): syscalls.cyr (clock_gettime; the agnos uptime/sleep
 # wrappers), alloc.cyr + string.cyr (the formatters), atomic.cyr (the init fence), str.cyr (the
-# string builder rfc3339_fmt appends to, 6.7.22).
-# v6.5.39: atomic.cyr, for the aarch64 release fence on the lazy-init publish below.
+# string builder rfc3339_fmt appends to, 6.7.22), overflow.cyr (`+|` and `*|`, 6.8.3).
+# v6.5.39: atomic.cyr, for the release fence (every architecture but x86) on the lazy-init publish below.
 # ⚠ MEASURED ZERO COST: alloc.cyr already pulls atomic.cyr and includes are once-only, so
 # adding this changed NOTHING — A/B on tests/tcyr/stdlib/chrono.tcyr is byte-identical on
 # x86-linux, PE and the bare-metal kernel fixture. The proposal listed the include cost as
@@ -18,6 +18,7 @@ include "lib/syscalls.cyr"
 include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/str.cyr"
+include "lib/overflow.cyr"
 
 var CLOCK_REALTIME = 0;
 var CLOCK_MONOTONIC = 1;
@@ -37,18 +38,19 @@ fn clock_now_ms(): i64 {
     return clock_now_ns() / 1000000;
 }
 
-# Get current epoch seconds (wall clock). v6.2.3: agnos now has a real
-# wall clock via time_unix(#46, RTC-derived) — returns whole Unix seconds
-# (no sub-second), or 0 if the RTC is mid-update/unreadable (callers treat
-# 0 as "unknown", not epoch). ⚠ Never hand that 0 to a certificate check as the
-# time: to sigil's _x509_in_window it means "do not check the dates". Native TLS
-# reads the same sources itself (_tn_now_unix) and fails a verifying handshake
-# TLS_ERR_CLOCK on a 0. CHANGELOG [6.7.22]
+# Get current epoch seconds (wall clock), or 0: this host's clock cannot be read (a refused
+# clock_gettime on Linux and cx; on agnos the RTC, mid-update or absent). 0 is "unknown", never the
+# year 1970: check it before a date is made of it. Until 6.8.3 a refused clock answered whatever the
+# stack held. Handed to a certificate check as the time, that 0 is no time: sigil refuses it (since
+# 3.16.0; before, 0 skipped the dates), and only X509_TIME_UNCHECKED skips them. Native TLS reads the
+# same sources itself (_tn_now_unix) and fails a verifying handshake TLS_ERR_CLOCK on a 0. v6.2.3:
+# agnos has a real wall clock, time_unix(#46, RTC-derived): whole Unix seconds. CHANGELOG [6.7.22] [6.8.3]
 #
 # Linux reads CLOCK_REALTIME_COARSE: the wall time the kernel cached at its last tick (1 - 10 ms ago),
 # so the call never reads the clocksource, which costs about a microsecond on an HPET host. A whole
 # second cannot show the difference but at its edge: for up to one tick after a second begins this can
-# answer one second less than clock_epoch_ns() / 1000000000, which reads the exact clock.
+# answer one second less than clock_epoch_ns() / 1000000000, which reads the exact clock. Where the
+# coarse clock is refused, the exact one is asked. CHANGELOG [6.8.3]
 # cx keeps CLOCK_REALTIME: a cxvm before 6.7.22 serves every id but 0 from the MONOTONIC clock, so a
 # guest asking it for id 5 would get its host's uptime. CHANGELOG [6.7.22]
 fn clock_epoch_secs(): i64 {
@@ -71,21 +73,24 @@ fn clock_epoch_secs(): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     #ifndef CYRIUS_TARGET_WIN
+    var rc = 0;
     #ifdef CYRIUS_TARGET_CX
-    syscall(228, CLOCK_REALTIME, &ts);
+    rc = syscall(228, CLOCK_REALTIME, &ts);
     #endif
     #ifndef CYRIUS_TARGET_CX
-    syscall(228, CLOCK_REALTIME_COARSE, &ts);
+    rc = syscall(228, CLOCK_REALTIME_COARSE, &ts);
+    if (rc != 0) { rc = syscall(228, CLOCK_REALTIME, &ts); }
     #endif
+    if (rc != 0) { return 0; }      # a failed call fills nothing
     return load64(&ts);
     #endif
     #endif
     #endif
 }
 
-# Get current epoch nanoseconds (wall clock). v6.2.3: agnos derives ns from
-# the whole-second time_unix(#46) — sub-second resolution is unavailable
-# (RTC granularity), so the low 9 digits are always zero. 0 stays "unknown".
+# Get current epoch nanoseconds (wall clock), or 0: this host's clock cannot be read, as
+# clock_epoch_secs (6.8.3). v6.2.3: agnos derives ns from the whole-second time_unix(#46) —
+# sub-second resolution is unavailable (RTC granularity), so the low 9 digits are always zero.
 fn clock_epoch_ns(): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return sys_time_unix() * 1000000000;
@@ -105,11 +110,76 @@ fn clock_epoch_ns(): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     #ifndef CYRIUS_TARGET_WIN
-    syscall(228, CLOCK_REALTIME, &ts);
+    if (syscall(228, CLOCK_REALTIME, &ts) != 0) { return 0; }      # a failed call fills nothing
     return load64(&ts) * 1000000000 + load64(&ts + 8);
     #endif
     #endif
     #endif
+}
+
+# ⛔ 6.8.3 — TIME ARITHMETIC THAT DOES NOT FIT STOPS AT THE END; WHAT FITS IS EXACT. The products and
+# sums below wrapped: dur_days(200000000000000) was -1166744073709551616 s, dt_from_epoch_secs of a date
+# in 2286 one in 1702, and dur_add went through nanoseconds, where an i64 holds 106,751 days, so 150,000
+# days twice made 86,496. They saturate now, as `+|` and `*|` do (the user's D3), and a Duration's
+# seconds and nanoseconds are added apart. An answer that was right is the same bit for bit, also where a
+# step on the way had wrapped and come back (1700-01-01 plus 110,000 days). CHANGELOG [6.8.3]
+
+# secs * per + sub, a Duration or a DateTime as one number, or the end of i64 it passes. `sub` is brought
+# under one `per` and given the sign of `secs` first, so a product just past the end that a `sub` of the
+# other sign brings back gives the exact sum.
+fn _chrono_total(secs, per, sub): i64 {
+    var s = secs +| (sub / per);
+    var r = sub % per;
+    if (s > 0 && r < 0) { s = s - 1; r = r + per; }
+    if (s < 0 && r > 0) { s = s + 1; r = r - per; }
+    return (s *| per) +| r;
+}
+
+# Add x to the sum at `acc`: its low 64 bits there, and at acc + 8 how often it has passed the last i64
+# (+1) or the first (-1). A sum that comes back is exact.
+fn _chrono_acc(acc, x): i64 {
+    var a = load64(acc);
+    var t = a + x;
+    store64(acc, t);
+    if (a >= 0 && x >= 0 && t < 0) { store64(acc + 8, load64(acc + 8) + 1); }
+    if (a < 0 && x < 0 && t >= 0) { store64(acc + 8, load64(acc + 8) - 1); }
+    return 0;
+}
+
+# The pair (as, an) of seconds and nanoseconds plus the pair (bs, bn), or less it when `less` is 1, into
+# the pair at `out`: both parts carry the sum's sign, the nanoseconds under one second. Past the end it is
+# the longest pair, 999999999 ns included.
+fn _chrono_sum(out, as, an, bs, bn, less): i64 {
+    var acc[16];
+    store64(&acc, as);
+    store64(&acc + 8, 0);
+    var c = bn / 1000000000;
+    var r = bn % 1000000000;
+    var b = bs;
+    if (less == 1) {                      # -bs is (-1 - bs) + 1: the first i64 has no negative
+        b = 0 - 1 - bs;
+        c = 1 - c;
+        r = 0 - r;
+    }
+    r = r + an % 1000000000;
+    c = c + an / 1000000000 + r / 1000000000;
+    r = r % 1000000000;
+    _chrono_acc(&acc, b);
+    _chrono_acc(&acc, c);
+    var over = load64(&acc + 8);
+    if (r < 0 && (over > 0 || (over == 0 && load64(&acc) > 0))) {
+        _chrono_acc(&acc, 0 - 1);
+        r = r + 1000000000;
+    } elif (r > 0 && (over < 0 || (over == 0 && load64(&acc) < 0))) {
+        _chrono_acc(&acc, 1);
+        r = r - 1000000000;
+    }
+    over = load64(&acc + 8);
+    store64(out, load64(&acc));
+    store64(out + 8, r);
+    if (over > 0) { store64(out, 0x7FFFFFFFFFFFFFFF); store64(out + 8, 999999999); }
+    if (over < 0) { store64(out, 0 - 0x7FFFFFFFFFFFFFFF - 1); store64(out + 8, 0 - 999999999); }
+    return out;
 }
 
 # Duration struct: {secs: i64, nsecs: i64} = 16 bytes
@@ -126,20 +196,19 @@ fn dur_secs(d): i64 { return load64(d); }
 # Get nanoseconds component of a duration
 fn dur_nsecs(d): i64 { return load64(d + 8); }
 
-# Convert duration to total milliseconds
+# Convert duration to total milliseconds, or the i64 end it passes (6.8.3)
 fn dur_to_ms(d): i64 {
-    return load64(d) * 1000 + load64(d + 8) / 1000000;
+    return _chrono_total(load64(d), 1000, load64(d + 8) / 1000000);
 }
 
-# Convert duration to total nanoseconds
+# Convert duration to total nanoseconds, or the i64 end it passes: 106,751 days fit (6.8.3)
 fn dur_to_ns(d): i64 {
-    return load64(d) * 1000000000 + load64(d + 8);
+    return _chrono_total(load64(d), 1000000000, load64(d + 8));
 }
 
 # Measure elapsed time between two ns timestamps
 fn dur_between(start_ns, end_ns): i64 {
-    var diff = end_ns - start_ns;
-    return dur_new(diff / 1000000000, diff % 1000000000);
+    return dt_diff(end_ns, start_ns);
 }
 
 # Sleep for ms milliseconds (blocking). Portable across targets — v6.0.65
@@ -254,7 +323,8 @@ fn _chrono_init_mdays(): i64 {
     # thread can observe `_chrono_mdays` non-null before the twelve `store64`s that filled
     # it — the same month-13 bug, one level down.
     #
-    # ⚠ AARCH64 ONLY, and the precedent matters. The proposal said to copy
+    # ⚠ EVERYWHERE BUT x86 (named for aarch64, it was missing on any other architecture:
+    # CHANGELOG [6.8.1]), and the precedent matters. The proposal said to copy
     # `lib/alloc.cyr:89-98`, which fences on BOTH arches. That is the OLD shape: x86-TSO
     # already orders store-store, so the fence there is pure tax — measured ~22 ns, 83 % of
     # the lock cost — and the project deliberately removed it in `lib/freelist.cyr:128-134`
@@ -263,9 +333,9 @@ fn _chrono_init_mdays(): i64 {
     #
     # ⚠ The reader is safe with a writer-side fence ONLY because it has an address
     # dependency on the published pointer (it loads `_chrono_mdays`, then loads through
-    # it), which aarch64 honours. A flag publish with no such dependency needs an acquire
+    # it), which aarch64 honours (RISC-V too). A flag publish with no such dependency needs an acquire
     # on the reader too.
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     atomic_fence();
     #endif
     _chrono_mdays = t;    # publish only once the table is complete
@@ -446,7 +516,8 @@ fn iso8601(epoch): i64 {
     return buf;
 }
 
-# Format current time as ISO-8601
+# Format current time as ISO-8601. Where the clock cannot be read (clock_epoch_secs answers 0) it is
+# "1970-01-01T00:00:00Z": a program that must tell asks clock_epoch_secs first.
 fn iso8601_now(): i64 {
     return iso8601(clock_epoch_secs());
 }
@@ -706,10 +777,11 @@ fn iso8601_parse(s): i64 {
 # ================================================================
 
 # --- DateTime: a wall-clock instant (epoch nanoseconds) ---
-# Current wall-clock instant (Utc::now()).
+# Current wall-clock instant (Utc::now()); 0 where the clock cannot be read (clock_epoch_ns).
 fn dt_now(): i64 { return clock_epoch_ns(); }
-# Build a DateTime from epoch seconds.
-fn dt_from_epoch_secs(s): i64 { return s * 1000000000; }
+# Build a DateTime from epoch seconds. A second outside 1677-09-21T00:12:44Z - 2262-04-11T23:47:16Z gives
+# the first or the last DateTime (6.8.3).
+fn dt_from_epoch_secs(s): i64 { return s *| 1000000000; }
 # Build a DateTime from epoch nanoseconds.
 fn dt_from_epoch_ns(ns): i64 { return ns; }
 # The dt_* calendar fields and dt_format take floor(dt / 1e9), so a DateTime of -1 ns is
@@ -754,16 +826,17 @@ fn dt_minute(dt): i64 { return _dt_field(dt, 32); }
 fn dt_second(dt): i64 { return _dt_field(dt, 40); }
 
 # --- Duration: Rust-chrono-style unit constructors (reuse the {secs,nsecs} dur_new) ---
+# A number of units past the last second of an i64 is that second (6.8.3).
 # Duration of n seconds (Duration::seconds).
 fn dur_seconds(n): i64 { return dur_new(n, 0); }
 # Duration of n minutes (Duration::minutes).
-fn dur_minutes(n): i64 { return dur_new(n * 60, 0); }
+fn dur_minutes(n): i64 { return dur_new(n *| 60, 0); }
 # Duration of n hours (Duration::hours).
-fn dur_hours(n): i64   { return dur_new(n * 3600, 0); }
+fn dur_hours(n): i64   { return dur_new(n *| 3600, 0); }
 # Duration of n days (Duration::days).
-fn dur_days(n): i64    { return dur_new(n * 86400, 0); }
+fn dur_days(n): i64    { return dur_new(n *| 86400, 0); }
 # Duration of n weeks.
-fn dur_weeks(n): i64   { return dur_new(n * 604800, 0); }
+fn dur_weeks(n): i64   { return dur_new(n *| 604800, 0); }
 # Duration of n milliseconds.
 fn dur_millis(n): i64  { return dur_new(n / 1000, (n % 1000) * 1000000); }
 # Duration of n nanoseconds.
@@ -782,18 +855,34 @@ fn dur_num_millis(d): i64  { return dur_to_ms(d); }
 # Total nanoseconds in a Duration.
 fn dur_num_nanos(d): i64   { return dur_to_ns(d); }
 
-# Sum of two Durations.
-fn dur_add(a, b): i64 { return dur_nanos(dur_to_ns(a) + dur_to_ns(b)); }
-# Difference of two Durations (a - b).
-fn dur_sub(a, b): i64 { return dur_nanos(dur_to_ns(a) - dur_to_ns(b)); }
+# The Durations a and b added, or a less b when `less` is 1.
+fn _dur_sum(a, b, less): i64 {
+    var r[16];
+    _chrono_sum(&r, load64(a), load64(a + 8), load64(b), load64(b + 8), less);
+    return dur_new(load64(&r), load64(&r + 8));
+}
+# Sum of two Durations: exact as long as its seconds fit an i64, else the longest Duration (6.8.3).
+fn dur_add(a, b): i64 { return _dur_sum(a, b, 0); }
+# Difference of two Durations (a - b), as dur_add.
+fn dur_sub(a, b): i64 { return _dur_sum(a, b, 1); }
 
 # --- DateTime +/- Duration ---
-# DateTime shifted forward by a Duration.
-fn dt_add(dt, dur): i64 { return dt + dur_to_ns(dur); }
-# DateTime shifted backward by a Duration.
-fn dt_sub(dt, dur): i64 { return dt - dur_to_ns(dur); }
-# Duration between two DateTimes (a - b).
-fn dt_diff(a, b): i64   { return dur_nanos(a - b); }
+# The DateTime dt moved by a Duration: forward, or backward when `less` is 1.
+fn _dt_shift(dt, dur, less): i64 {
+    var r[16];
+    _chrono_sum(&r, dt / 1000000000, dt % 1000000000, load64(dur), load64(dur + 8), less);
+    return _chrono_total(load64(&r), 1000000000, load64(&r + 8));
+}
+# DateTime shifted forward by a Duration, or the end of the DateTimes it passes (6.8.3).
+fn dt_add(dt, dur): i64 { return _dt_shift(dt, dur, 0); }
+# DateTime shifted backward by a Duration, as dt_add.
+fn dt_sub(dt, dur): i64 { return _dt_shift(dt, dur, 1); }
+# Duration between two DateTimes (a - b): exact for any two (6.8.3).
+fn dt_diff(a, b): i64 {
+    var r[16];
+    _chrono_sum(&r, a / 1000000000, a % 1000000000, b / 1000000000, b % 1000000000, 1);
+    return dur_new(load64(&r), load64(&r + 8));
+}
 
 # --- strftime-style format() ---
 

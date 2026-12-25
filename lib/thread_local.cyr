@@ -3,9 +3,9 @@
 # Includes its own definers (6.6.9): syscalls.cyr, alloc.cyr, atomic.cyr, mmap.cyr (6.7.19).
 #
 # Each thread gets its own 4KB block addressed via the CPU's
-# thread-pointer register: `%fs` on x86_64, `TPIDR_EL0` on aarch64.
-# The block is installed via `arch_prctl(ARCH_SET_FS, tls)` (x86)
-# or `msr TPIDR_EL0, x0` (aarch64) by `thread_local_init`, and by
+# thread-pointer register: `%fs` on x86_64, `TPIDR_EL0` on aarch64, `tp` on riscv64.
+# The block is installed via `arch_prctl(ARCH_SET_FS, tls)` (x86),
+# `msr TPIDR_EL0, x0` (aarch64) or `mv tp, a0` (riscv64) by `thread_local_init`, and by
 # `CLONE_SETTLS` in `_thread_spawn` for worker threads so each
 # thread automatically inherits a fresh block on creation.
 # No block is on the bump heap, so every slot survives `alloc_reset()` (6.7.19): the
@@ -16,8 +16,8 @@
 #   thread_local_get(slot)          → i64 at slot
 #   thread_local_set(slot, val)     → void
 #
-# Slot range: 0 .. _TLOCAL_MAX_SLOTS-1 (128 slots x 8B). No bounds
-# check in the hot path — caller is trusted.
+# Slot range: 0 .. _TLOCAL_MAX_SLOTS-1 (128 slots x 8B), on every target. Any other slot
+# ends the program by name: one line on stderr, exit 70 (6.8.3; `_tlocal_bad_slot`).
 #
 # === SLOT NAMESPACE + ALLOCATOR (v6.3.25 registry; v6.4.65 allocator) ===
 # A SHARED integer slot space addressed by thread_local_get/set. Two libs
@@ -59,8 +59,8 @@
 # x86_64 during its own TLS setup. Programs that use both MUST call
 # `thread_local_init` AFTER any `fdlopen_init_full` completes (or
 # re-invoke `thread_local_init` after foreign-dlopen returns). On
-# aarch64 the two are disjoint (fdlopen's x86 pattern doesn't
-# translate), so ordering is free.
+# every other architecture `fdlopen_init_full` declines (-6), so the
+# ordering is free.
 
 var TLOCAL_BLOCK_SIZE = 4096;
 # v6.4.65: 16 -> 128. Slots 0-15 are the frozen app/legacy range; the
@@ -97,13 +97,26 @@ include "lib/alloc.cyr"
 # The Linux and Windows slot blocks are private anonymous mappings (mmap_anon). CHANGELOG [6.7.19]
 include "lib/mmap.cyr"
 
-# Write the refusal `m` (NUL-terminated) to stderr; the caller then exits 70. The one body the
-# three refusals below (an unregistered thread, a foreign-TLS stranger, no TlsAlloc index) each
-# open-coded with their own strlen loop.
+# Write the refusal `m` (NUL-terminated) to stderr; the caller then exits 70. The one body of every
+# refusal below.
 fn _tlocal_say(m): i64 {
     var n = 0;
     while (load8(m + n) != 0) { n += 1; }
     sys_write(2, m, n);
+    return 0;
+}
+
+# thread_local_get or _set was given a slot outside 0 .. _TLOCAL_MAX_SLOTS-1. The program ends here,
+# from any thread. The usual way to such a slot is thread_local_alloc's -1, used without a look. Both
+# took it until 6.8.3: on Windows the word before a thread's block is its pool's "held" flag, so a 0
+# stored at slot -1 gave the block to another thread; on macOS and agnos it is another variable, and
+# before a Linux block it is the thread's own stack, another mapping of the program's, or no memory at
+# all. Slots 128 to 511 fit the 4 KB block Linux maps, and nothing the other targets have.
+# CHANGELOG [6.8.3]
+fn _tlocal_bad_slot(): i64 {
+    #assert _TLOCAL_MAX_SLOTS == 128, "the text below names the last slot, 127";
+    _tlocal_say("thread_local: refused: a slot outside 0 .. 127 (thread_local_alloc answers -1 when none is left)\n");
+    sys_exit_group(70);
     return 0;
 }
 
@@ -198,6 +211,8 @@ fn _tlocal_pool_give(p): i64 {
     atomic_store_release(p - 8, 0);
     return 0;
 }
+#else
+# No pool: Windows and x86 macOS alone take from it, and both are x86_64.
 #endif
 
 #ifdef CYRIUS_TARGET_MACOS
@@ -421,18 +436,54 @@ fn _tlocal_base(): i64 {
 #endif
 #endif
 
-# v6.2.3: AGNOS is single-threaded (thread_agnos.cyr runs bodies inline; no
-# %fs/TPIDR thread-pointer install at ring 3 in the frozen ABI). Like the
-# macOS path, a process-global slot array is race-free — there is only one
-# thread. Mirrors sigil's crypto-bank contract (slot 0, fresh slot reads 0).
+# AGNOS: this array holds the FIRST thread's slots, on every kernel. Until a second thread is about to exist
+# get and set index it directly, so a program with one thread needs no thread_local_init() and makes no
+# system call here; on a kernel before agnos 1.58.0, whose threads run inline (lib/thread_agnos.cyr), that
+# is always. From 1.58.0 each thread has an FS base of its own (thread_self#120), so the slots are read
+# through %fs as on Linux once `_tlocal_fs` is set: the first thread then points its FS base at this same
+# array, which keeps what it had stored, and thread_create gives each thread it starts a zeroed block.
+# CHANGELOG [6.8.1]
 #ifdef CYRIUS_TARGET_AGNOS
+include "lib/freelist.cyr"
 var _tlocal_agnos[_TLOCAL_MAX_SLOTS];     # i64 slots (top-level var[N] = N*8 bytes), zero-init
+var _tlocal_fs = 0;                       # 1 = every thread's slots are at its FS base
+
+# Make %fs the way to the slots, before a second thread exists: thread_create's part, and
+# thread_local_init's. Only for the first thread, whose FS base this sets. Returns 0, or -1 when the
+# kernel refuses. Once armed it stays so, a fork's child included: it keeps its creator's FS base.
+fn _tlocal_arm(): i64 {
+    if (_tlocal_fs == 1) { return 0; }
+    if (sys_thread_self(THS_SET_FS, &_tlocal_agnos) != 0) { return 0 - 1; }
+    _tlocal_fs = 1;
+    return 0;
+}
+
+# thread_local_init on a kernel with threads. A thread that has slots keeps them: the first thread, and
+# each of thread_create's, so a library that calls this lazily wipes nothing. A thread the program made
+# with sys_thread_create and an FS base of 0 gets a zeroed block here, provided the first thread has
+# been through this (or thread_create) before: only the first thread can point its own FS base at its
+# slots, and without that the two would share them. 0 says so.
+fn _tlocal_agnos_init(): i64 {
+    if (_tlocal_fs == 0) {
+        if (sys_thread_self(THS_TID, 0) != sys_getpid()) { return 0; }
+        if (_tlocal_arm() < 0) { return 0; }
+        return 1;
+    }
+    if (sys_thread_self(THS_GET_FS, 0) != 0) { return 1; }
+    # Never alloc(), which alloc_reset() issues again; and a mapping of its own would be 2 MB here. The
+    # block is not given back when the thread ends: nothing here learns of that.
+    var tls = fl_alloc(_TLOCAL_MAX_SLOTS * 8);
+    if (tls == 0) { return 0; }
+    _tlocal_zero(tls, _TLOCAL_MAX_SLOTS * 8);
+    if (sys_thread_self(THS_SET_FS, tls) != 0) { return 0; }
+    return 1;
+}
 #endif
 
 # Foreign-host coexistence (v6.3.26). When cyrius code runs INSIDE a
 # glibc-hosted process — mabda's wgpu C-launcher (ADR-004): C `main` gets
 # full libc init, then calls into cyrius — glibc owns the thread-pointer
-# register (`%fs` on x86, TPIDR_EL0 on aarch64). Its TCB holds the thread
+# register (`%fs` on x86, TPIDR_EL0 on aarch64, tp on riscv64). Its TCB holds the thread
 # self-pointer at offset 0 and the **stack-protector canary at %fs:0x28**.
 # The default Linux path below would (a) `arch_prctl(ARCH_SET_FS)` a fresh
 # cyrius block over glibc's %fs and (b) write cyrius slots into %fs:[0..0x78],
@@ -512,7 +563,7 @@ fn _tlocal_foreign_base(): i64 {
 # its first crypto use), and two claims at once were both handed the same slot: two libraries then
 # overwrote each other's per-thread state (issues/2026-12-08-thread-local-alloc-is-not-atomic;
 # tests/tcyr/crossos/thread_local_alloc_concurrent.tcyr). Target-agnostic (a process-global
-# counter; atomic_cas has x86, aarch64 and cx arms); works identically on the %fs/TPIDR,
+# counter; atomic_cas has an arm for each); works identically on the %fs/TPIDR/tp,
 # macOS/agnos, foreign, and Windows backends below. CHANGELOG [6.7.19]
 var _tlocal_next_slot = 16;    # first allocator-managed slot; 0-15 are frozen
 # Hand out the next free thread-local slot (monotonic, always >= 16), or -1 if
@@ -532,8 +583,9 @@ fn thread_local_alloc(): i64 {
 # Install `tls` as the current thread's thread-pointer register base.
 # x86_64: syscall(158, ARCH_SET_FS=0x1002, tls)
 # aarch64: msr TPIDR_EL0, tls
+# riscv64: mv tp, tls (an ordinary register: compiled code writes it once, 0 at a program's start)
 # Returns 0 on success, non-zero on failure (x86 only; aarch64 never
-# fails at EL0).
+# fails at EL0, and riscv64's is one move).
 # v6.6.8: never called on macOS (thread_local_init returns before it; the slots live in a
 # process-global array there), but the x86 arm still COMPILED there, and Darwin has no
 # arch_prctl — every x86-macOS build that included this file warned "syscall 158 not routed".
@@ -563,6 +615,23 @@ fn _tlocal_install(tls): i64 {
     }
     return 0;
     #endif
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        param_load(a0, 0);             # tls
+        0x13; 0x02; 0x05; 0x00;        # mv tp, a0
+    }
+    return 0;
+    #endif
+    # No arm: refused by name. The body would end without an answer. CHANGELOG [6.8.1]
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_RISCV64
+    #ifndef CYRIUS_TARGET_CX
+    #assert 0 == 1, "_tlocal_install has no arm for this architecture";
+    #endif
+    #endif
+    #endif
+    #endif
 }
 
 # Allocate + install a fresh per-thread TLS block. Call once per
@@ -579,7 +648,8 @@ fn thread_local_init(): i64 {
     return 1;     # cx is a single-threaded VM: the process-global fallback IS its TLS (6.6.9)
     #endif
     #ifdef CYRIUS_TARGET_AGNOS
-    return 1;     # process-global _tlocal_agnos is zero-init; nothing to install
+    if (_agnos_threads() == 0) { return 1; }     # serial threads: _tlocal_agnos is every thread's
+    return _tlocal_agnos_init();
     #endif
     # Foreign host (glibc) owns %fs — do NOT arch_prctl-clobber it; the
     # fallback array is zero-init and ready. See thread_local_use_foreign_tls.
@@ -597,17 +667,20 @@ fn thread_local_init(): i64 {
 # Read the i64 value at `slot`. Returns 0 on fresh slots.
 fn thread_local_get(slot): i64 {
     var ret = 0;
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     #ifdef CYRIUS_TARGET_MACOS
     return load64(_tlocal_base() + slot * 8);
     #endif
     #ifdef CYRIUS_TARGET_AGNOS
-    return load64(&_tlocal_agnos + slot * 8);
+    if (_tlocal_fs == 0) { return load64(&_tlocal_agnos + slot * 8); }
     #endif
     #ifdef CYRIUS_TARGET_CX
     return load64(&_tlocal_fallback + slot * 8);   # single-threaded VM (6.6.9)
     #endif
     # Foreign host: %fs belongs to glibc — read from the declaring thread's array (6.7.18).
+    #ifndef CYRIUS_TARGET_AGNOS
     if (_tlocal_foreign == 1) { return load64(_tlocal_foreign_base() + slot * 8); }
+    #endif
     #ifdef CYRIUS_ARCH_X86
     asm {
         # Frame: [rbp-8]=slot, [rbp-16]=ret
@@ -616,7 +689,7 @@ fn thread_local_get(slot): i64 {
         0x64; 0x48; 0x8B; 0x07;        # mov rax, fs:[rdi]   ; load
         0x48; 0x89; 0x45; 0xF0;        # mov [rbp-16], rax   ; ret = rax
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # Frame: [x29-8]=slot, [x29-16]=ret
@@ -625,26 +698,45 @@ fn thread_local_get(slot): i64 {
         0x22; 0x78; 0x60; 0xF8;        # ldr  x2, [x1, x0, lsl #3]; load slot*8
         0xA2; 0x03; 0x1F; 0xF8;        # stur x2, [x29, #-16]     ; ret = x2
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # Frame: [s0-8]=slot, [s0-16]=ret
+        param_load(a0, 0);             # slot
+        0x13; 0x15; 0x35; 0x00;        # slli a0, a0, 3           ; slot*8
+        0x33; 0x05; 0x45; 0x00;        # add a0, a0, tp
+        0x03; 0x35; 0x05; 0x00;        # ld a0, 0(a0)
+        0x23; 0x38; 0xA4; 0xFE;        # sd a0, -16(s0)           ; ret = a0
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    # Every slot would read 0. CHANGELOG [6.8.1]
+    #assert 0 == 1, "thread_local_get has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return ret;
 }
 
 # Write `val` into `slot`.
 fn thread_local_set(slot, val): i64 {
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     #ifdef CYRIUS_TARGET_MACOS
     store64(_tlocal_base() + slot * 8, val);
     return 0;
     #endif
     #ifdef CYRIUS_TARGET_AGNOS
-    store64(&_tlocal_agnos + slot * 8, val);
-    return 0;
+    if (_tlocal_fs == 0) { store64(&_tlocal_agnos + slot * 8, val); return 0; }
     #endif
     #ifdef CYRIUS_TARGET_CX
     store64(&_tlocal_fallback + slot * 8, val);    # single-threaded VM (6.6.9)
     return 0;
     #endif
     # Foreign host: %fs belongs to glibc — write to the declaring thread's array (6.7.18).
+    #ifndef CYRIUS_TARGET_AGNOS
     if (_tlocal_foreign == 1) { store64(_tlocal_foreign_base() + slot * 8, val); return 0; }
+    #endif
     #ifdef CYRIUS_ARCH_X86
     asm {
         # Frame: [rbp-8]=slot, [rbp-16]=val
@@ -653,7 +745,7 @@ fn thread_local_set(slot, val): i64 {
         0x48; 0xC1; 0xE7; 0x03;        # shl rdi, 3          ; slot*8
         0x64; 0x48; 0x89; 0x07;        # mov fs:[rdi], rax   ; store
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # Frame: [x29-8]=slot, [x29-16]=val
@@ -662,6 +754,22 @@ fn thread_local_set(slot, val): i64 {
         0x41; 0xD0; 0x3B; 0xD5;        # mrs  x1, TPIDR_EL0        ; base
         0x22; 0x78; 0x20; 0xF8;        # str  x2, [x1, x0, lsl #3] ; store slot*8
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        param_load(a0, 0);             # slot
+        param_load(a1, 1);             # val
+        0x13; 0x15; 0x35; 0x00;        # slli a0, a0, 3            ; slot*8
+        0x33; 0x05; 0x45; 0x00;        # add a0, a0, tp
+        0x23; 0x30; 0xB5; 0x00;        # sd a1, 0(a0)
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    # The value would be dropped. CHANGELOG [6.8.1]
+    #assert 0 == 1, "thread_local_set has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     return 0;
 }
@@ -752,11 +860,13 @@ fn thread_local_init(): i64 {
 
 # Read the i64 at `slot` (0 on a fresh slot).
 fn thread_local_get(slot): i64 {
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     return load64(_tlocal_win_block() + slot * 8);
 }
 
 # Write `val` into `slot`.
 fn thread_local_set(slot, val): i64 {
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     store64(_tlocal_win_block() + slot * 8, val);
     return 0;
 }

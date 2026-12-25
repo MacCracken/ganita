@@ -9,6 +9,8 @@
 # Public API:
 #   shake128(msg, msglen, out, outlen)   # writes outlen bytes to out
 #   shake256(msg, msglen, out, outlen)
+# Both return 0, or -1 with nothing written when a length is negative (6.8.3). Neither leaves
+# anything of the message on the stack (6.8.3): a caller that hashes a secret clears its own copy.
 #
 # SHAKE-128: rate  = 168 bytes (1344 bits), capacity = 256 bits
 # SHAKE-256: rate  = 136 bytes (1088 bits), capacity = 512 bits
@@ -198,20 +200,39 @@ fn _keccak_squeeze(state, out, outlen, rate_bytes): i64 {
     return 0;
 }
 
-# SHAKE-128: rate 168 bytes, XOF output of arbitrary length.
-fn shake128(msg, msglen, out, outlen): i64 {
-    var state[200];
-    memset(&state, 0, 200);
-    _keccak_absorb(&state, msg, msglen, 168, 0x1F);
-    _keccak_squeeze(&state, out, outlen, 168);
+# What _keccak_burn clears: more than the frames of _keccak_absorb and the permutation under it take (up to
+# 640 bytes on Windows, 560 on the others). tests/tcyr/crypto/keccak.tcyr reads what they leave there.
+const _KECCAK_BURN = 768;
+
+# Clear the stack below the caller, where the sponge's calls have returned from: the permutation leaves
+# five lanes of its last round there, and the state's last five can be had from them. A fn of its own, so
+# that its frame lies where theirs lay; `secret var` is the wipe.
+fn _keccak_burn(): i64 {
+    secret var dead[_KECCAK_BURN];
     return 0;
 }
 
-# SHAKE-256: rate 136 bytes, XOF output of arbitrary length.
-fn shake256(msg, msglen, out, outlen): i64 {
-    var state[200];
+# SHAKE at `rate` bytes a block: outlen bytes of the XOF of msg[0, msglen) to `out`. Returns 0, or -1,
+# with nothing written, for a negative length.
+# ⛔ The state is a `secret var`: its 200 bytes stayed on the stack, and the permutation runs backwards, so
+# a message of one block could be read back from them. And a negative msglen stored in front of the
+# state, and faulted. CHANGELOG [6.8.3]
+fn _keccak_shake(msg, msglen, out, outlen, rate): i64 {
+    if (msglen < 0 || outlen < 0) { return 0 - 1; }
+    secret var state[200];
     memset(&state, 0, 200);
-    _keccak_absorb(&state, msg, msglen, 136, 0x1F);
-    _keccak_squeeze(&state, out, outlen, 136);
+    _keccak_absorb(&state, msg, msglen, rate, 0x1F);
+    _keccak_squeeze(&state, out, outlen, rate);
+    _keccak_burn();
     return 0;
+}
+
+# SHAKE-128: rate 168 bytes, XOF output of arbitrary length. Returns 0, or -1 for a negative length.
+fn shake128(msg, msglen, out, outlen): i64 {
+    return _keccak_shake(msg, msglen, out, outlen, 168);
+}
+
+# SHAKE-256: rate 136 bytes, XOF output of arbitrary length. Returns 0, or -1 for a negative length.
+fn shake256(msg, msglen, out, outlen): i64 {
+    return _keccak_shake(msg, msglen, out, outlen, 136);
 }

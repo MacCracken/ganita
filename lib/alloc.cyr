@@ -40,9 +40,9 @@
 # follow-on issues.
 # See docs/development/issues/archived/2026-06-04-cyrius-global-allocator-not-thread-safe.md.
 #
-# cx bytecode has no threads and atomic_cas has no cx body, so the loop
-# is gated to the two real-thread arches (x86 / aarch64); on cx the lock
-# compiles to a no-op (correct — single-threaded VM).
+# The loop stands in no arch ladder (THE LOCK, below). cx bytecode has no
+# threads: `_threads_active` stays 0 there, so the lock returns before the
+# loop (correct — single-threaded VM).
 # v6.6.6: SELF-SUFFICIENT ON AGNOS. The agnos arm below calls `sys_mmap`, and this file included
 # only its own per-target arms, so `include "lib/alloc.cyr"` alone compiled with
 # `warning: undefined function 'sys_mmap'` under CYRIUS_TARGET_AGNOS — and an undefined fn is a
@@ -107,7 +107,8 @@ var _alloc_lock = 0;
 #   The spin and the store stand outside any arch ladder and the fences under
 #   `#ifndef CYRIUS_ARCH_X86`, so a target that is not x86 gets the spin and the store, never an
 #   empty lock, and atomic_fence's arm for it: cx has none (and no threads, so the lock is never
-#   taken); a new architecture needs lib/atomic.cyr's atomic_fence and atomic_cas arms.
+#   taken); a new architecture needs lib/atomic.cyr's atomic_fence and atomic_cas arms, and is
+#   refused by name without them (6.8.1).
 #   tests/gates/concurrency/atomic_acquire_release_lowered.sh axis L holds both halves.
 #
 # READ WITHOUT THE LOCK. Without the release fence a thread's own later LOAD may run before
@@ -358,7 +359,9 @@ fn alloc_init(): i64 {
 fn alloc(size): i64 {
     # Reject oversized or negative allocations. Pure (no shared state) —
     # validated OUTSIDE the lock so bad calls never contend.
-    if (size <= 0) { return 0; }
+    # Below 1, or above 2^62 whatever ALLOC_MAX is set to: past that the sums below wrap, and the block "fits"
+    # with no memory behind it. CHANGELOG [6.8.3]
+    if (((size - 1) >> 62) != 0) { return 0; }
     if (size > ALLOC_MAX) { return 0; }
     if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
         if (_threads_active == 0) { return _alloc_scoped(size); }
@@ -1124,6 +1127,7 @@ fn _bump_grow_in_place(p, old_size, new_size): i64 {
     if (old_size <= 0) { return 0; }
     if (new_size <= old_size) { return 0; }
     if (new_size > ALLOC_MAX) { return 0; }
+    if (new_size > (1 << 62)) { return 0; }     # as alloc() refuses it
     if (_alloc_routes() == 1) { return 0; }
     #ifdef CYRIUS_POISON
     if (_poison_alloc_armed() == 1) { return _poison_grow_top(p, old_size, new_size); }
@@ -1371,13 +1375,13 @@ var _default_allocator_storage: i64[5];
 # bump_allocator() each time except memoized — every call returns
 # the same Allocator pointer.
 fn default_alloc(): i64 {
-    # v6.0.64 — race-safe lazy publish. Can't reuse _alloc_lock: building
-    # the allocator calls alloc(40), which takes _alloc_lock → a non-
-    # recursive spinlock would self-deadlock. Instead build first (alloc()
-    # is independently thread-safe) then CAS-publish: if a peer published
-    # first, ours (40 bytes, identical bump vtable) is abandoned and we use
-    # theirs. atomic_cas is gated to the real-thread arches; on cx the bare
-    # store path is correct (single-threaded VM).
+    # v6.0.64 — race-safe lazy publish. It never took _alloc_lock: building
+    # the allocator called alloc(40), which takes that lock, and a non-
+    # recursive spinlock would self-deadlock. A CAS published it until 6.5.7;
+    # since then the vtable is built in static storage, fenced, and published
+    # by a plain store of the one address every racing thread stores (below).
+    # The same on every architecture: the fence is atomic_fence's own arm, and
+    # cx has none (single-threaded VM).
     if (_default_allocator == 0) {
         # Build the vtable IN PLACE in static storage — same four slots
         # `bump_allocator()` passes to `allocator_new`, with state = 0 (the bump

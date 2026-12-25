@@ -46,6 +46,8 @@ fn _simd_cpuid_probe(out, leaf): i64 {
         #endif
         0x5B;                          # pop rbx
     }
+    #else
+    # No CPUID: the caller's zeroed buffer says no, the header's contract.
     #endif
     return 0;
 }
@@ -69,6 +71,8 @@ fn _simd_xcr0_probe(out): i64 {
         0x49; 0x89; 0x00;              # mov [r8], rax
         #endif
     }
+    #else
+    # No XCR0: never asked, since CPUID.1:ECX.OSXSAVE reads 0.
     #endif
     return 0;
 }
