@@ -214,7 +214,33 @@ _Gate: room in the generated suite; a sibling's tag for anything vendored._ Exit
 `ganita_f64_*` transcendental with a domain worth rounding correctly has a `_cr` twin in both
 formats.
 
-- **G-7 — `ganita_f64_tanh` returns `ganita_f64_tanh_fast`'s bits: first, in 1.7.0** (decided 2026-12-29,
+1.7.0 carries G-20 and then G-7: with the platforms in CI, the tanh change is run on all of them by the
+release that makes it. G-6 follows in the line's later releases.
+
+- **G-20 — the workflows split by platform, and CI from release** (asked for 2026-12-29, for 1.7.0). Today
+  `ci.yml` is one job of 29 steps in a row on x86_64 Linux, so the first failure hides the rest;
+  `aarch64.yml` runs the suites under qemu once a week and gates nothing; riscv64, macOS and Windows are
+  run by hand, and 1.6.0 went without any of their hardware; and `release.yml` runs all of `ci.yml` before
+  it looks at whether the tag matches `VERSION`.
+  - **Platforms**, one job each, in a workflow of their own that `ci.yml` and `release.yml` can both call (a release
+    runs each platform once): the three suites and the fuzz harness on x86_64 Linux, aarch64 Linux, riscv64 Linux (qemu), macOS arm64, macOS
+    x86_64 and Windows. As cyrius does it, cross-built on x86_64 Linux by the one verified toolchain and
+    handed to a native runner to run, so `scripts/install-cyrius.sh`, which installs the x86_64 Linux tarball only,
+    need not learn five more. cyrius and sandhi use `ubuntu-26.04-arm`, `macos-26` and `windows-latest` or
+    `windows-2025`; cyrius's macOS x86_64 is a self-hosted machine. `aarch64.yml` goes.
+  - **`ci.yml`**, jobs that run at once and fail apart: the static checks (pin, version, `lib/`, format, lint, vet);
+    the suites plain, poisoned and bounds-checked; fuzz and bench; coverage; `dist/` and its consumers;
+    examples and repros; the oracles and generated files. One last job that needs them all keeps a single
+    name for branch protection to require.
+  - **`release.yml`**: the tag, `VERSION`, CHANGELOG and bundle header first, then the gate and every platform,
+    then the publishing job, the only one with `contents: write`, which uploads the files the gate built and
+    checked, not a second checkout's.
+  - **Kept:** the pin as the only version source, the verified install, `contents: read` by default, no step
+    lost in the move, and the assertion count of each platform checked (macOS and Windows have fewer).
+  - **To settle when it starts:** which platforms gate a pull request and which only a release; where macOS x86_64
+    runs. The fuzz digest is printed and recorded, not gated: x86_64's differs between AMD and Intel CPUs
+    (x87), and a hosted runner may be either.
+- **G-7 — `ganita_f64_tanh` returns `ganita_f64_tanh_fast`'s bits, in 1.7.0** (decided 2026-12-29,
   announced in 1.6.0; [ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). attn11 and rupantara, which must
   agree bit for bit, move together. What it touches, checked at 1.6.0:
   - `src/math_advanced.cyr` comes before `src/crmath_api.cyr`, which the compiler allows (a function may
@@ -224,7 +250,6 @@ formats.
     [`state.md`](state.md), and the fuzz digests of every target.
   - `ganita_f32_tanh`'s bits should not move: compare all 2^32 arguments then (1.6.0 sampled 35 million).
   - cyrius's own suites have one tanh row, within a tolerance.
-
 - **G-6 — the correctly rounded tier's gaps** (1.3.0). atan closed in 1.3.1. No correctly rounded
   acosh yet (asin, which no sibling had either, is ganita's own in 1.3.0, from kimiya's acos
   pieces), nor asinh, atanh, sinh or cosh. First make room: `tests/crmath.tcyr`'s static data is

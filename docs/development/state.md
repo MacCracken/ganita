@@ -1028,7 +1028,8 @@ Outside the gate:
 
 - **`.github/workflows/aarch64.yml`** (1.3.1) cross-builds every suite with the pinned
   toolchain's aarch64 backend and runs it under qemu-user, weekly (Mondays 05:23 UTC)
-  and on demand. It is not a merge or release gate: `release.yml` does not wait for it.
+  and on demand. It is not a merge or release gate: `release.yml` does not wait for it. The roadmap's G-20
+  (1.7.0) replaces it with a job per platform that the release waits for.
   For 1.6.0 the three suites and the fuzz harness were cross-built and run under qemu-aarch64, qemu-riscv64 and wine,
   and on no other hardware. For 1.5.3 the three suites were cross-built and run under qemu-aarch64 and qemu-riscv64 locally
   (`cyrius test --aarch64`, `--riscv64`): 8,488, 2,414 and 1 passed, 0 failed, on both. The three suites
@@ -1360,7 +1361,8 @@ linear-algebra range work (1.4.0: G-9, G-10's overflow half, G-11, G-12; 1.4.1: 
 lift, G-16), 1.5.x added an allocation-free form for everything that allocates (1.5.0: G-8),
 1.6.x settles the typed idioms
 and the bit-changing decisions (1.6.0: G-13, G-19 and the idioms, with the exact running sums),
-1.7.x makes the announced tanh change first (G-7) and grows the correctly rounded tier (G-6), and the last 1.x line is the freeze
+1.7.x splits the workflows by platform (G-20) and makes the announced tanh change (G-7), both in 1.7.0,
+then grows the correctly rounded tier (G-6), and the last 1.x line is the freeze
 (G-2, G-3, the re-fold). bayan
 (data formats) is the sibling carve, folded at **1.11.9** in cyrius 6.8.6; Phase E (the
 stdlib data/math carve) closes with ganita.
