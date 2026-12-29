@@ -30,23 +30,6 @@
 # UTF-16LE command-line / environment construction
 # ================================================================
 
-# Append NUL-terminated UTF-8 cstr `src` to a UTF-16LE command line or environment block `wbuf` at
-# byte offset `woff`: each well-formed UTF-8 sequence as its character, any other byte zero-extended
-# (`_win_put_char`, lib/syscalls_windows.cyr). A character never takes more units than bytes, so a
-# buffer sized from `strlen` holds it. Returns the new byte offset. 6.7.19: every byte was
-# zero-extended ("adequate for tool paths and flags"), so a non-ASCII path in a `cmd /s /c` line
-# named another file. The environment block (`_win_wenvblock_vec`) writes each entry through it
-# since 6.7.19's a13, so a cyrius child's getenv reads back the UTF-8 the parent set.
-# CHANGELOG [6.7.19]
-fn _w_append_cstr(wbuf, woff, src): i64 {
-    var i = 0;
-    while (load8(src + i) != 0) {
-        woff = _win_put_char(wbuf, woff, src + i);
-        i = i + _win_u8_step(src + i);
-    }
-    return woff;
-}
-
 # Write the two-byte wide NUL terminator at woff. Returns the new offset.
 fn _w_terminate(wbuf, woff): i64 {
     store8(wbuf + woff, 0);
@@ -57,7 +40,7 @@ fn _w_terminate(wbuf, woff): i64 {
 # v6.6.6 — the heap buffer for a `cmd /s /c` command line, SIZED FROM ITS INPUTS.
 # Returns 0 after a NAMED refusal; the caller adds its own context and fails closed.
 #
-# `_w_append_cstr` above does NOT bound-check — it stores until the source cstr's NUL —
+# `_w_append_cstr` (lib/syscalls_windows.cyr) does NOT bound-check — it stores until the source cstr's NUL —
 # so a FIXED buffer here is a heap overwrite waiting for a long enough path, and a
 # SILENT one. `_win_cmdline` (cbt/build.cyr) was changed from exactly this shape at
 # 6.6.5 for that reason, and `_win_wcmdline3` / `_win_wcmdline_vec` below have always
@@ -659,15 +642,13 @@ fn _win_make_pipe(wr_out): i64 {
 }
 
 # Drain a pipe read handle into buf (up to buflen). Returns bytes read. Each ReadFile asks for at
-# most 1 GiB, as lib/io.cyr's _io_rw_chunk (this peer does not include io.cyr): its count is a
-# DWORD, so a `buflen` of 2^32 asked for 0 bytes and the capture ended empty. CHANGELOG [6.7.19]
+# most 1 GiB (lib/io.cyr's _io_rw_chunk): its count is a DWORD, so a `buflen` of 2^32 asked for 0
+# bytes and the capture ended empty. CHANGELOG [6.7.19]
 fn _win_drain(hRead, buf, buflen): i64 {
     var total = 0;
     var rgo = 1;
     while (rgo == 1) {
-        var want = buflen - total;
-        if (want > 1073741824) { want = 1073741824; }
-        var n = sys_read(hRead, buf + total, want);
+        var n = sys_read(hRead, buf + total, _io_rw_chunk(buflen - total));
         if (n <= 0) { rgo = 0; }
         else {
             total = total + n;

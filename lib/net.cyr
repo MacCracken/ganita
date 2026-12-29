@@ -311,23 +311,16 @@ fn _net_wsa_init(): i64 {
     return 0;
 }
 
-# The calling thread's last Winsock error, negated. Never 0: a failure must not read as success.
-fn _net_wsa_err(): i64 {
-    var e = syscall(0xF024) & 0xFFFFFFFF;          # WSAGetLastError
-    if (e == 0) { return 0 - 1; }
-    return 0 - e;
-}
-
 # An `int` result from the reroutes that return eax unextended (bind, connect, listen,
 # setsockopt, getsockopt, closesocket, getaddrinfo): 0, or -WSAGetLastError.
 fn _net_wsa_rc(r): i64 {
     if ((r & 0xFFFFFFFF) == 0) { return 0; }
-    return _net_wsa_err();
+    return _sw_wsa_err();
 }
 
 # A failed send/recv's error, with a would-block or an expired timeout reported as -EAGAIN.
 fn _net_wsa_io_err(): i64 {
-    var e = _net_wsa_err();
+    var e = _sw_wsa_err();
     if (e == 0 - 10035) { return 0 - _NET_EAGAIN; }    # WSAEWOULDBLOCK
     if (e == 0 - 10060) { return 0 - _NET_EAGAIN; }    # WSAETIMEDOUT (SO_RCVTIMEO / SO_SNDTIMEO)
     return e;
@@ -338,7 +331,7 @@ fn _net_wsa_nbio(fd, on): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
     var v[8];
     store64(&v, on);
-    if (syscall(0xF049, fd, 0x8004667E, &v) != 0) { return _net_wsa_err(); }   # FIONBIO
+    if (syscall(0xF049, fd, 0x8004667E, &v) != 0) { return _sw_wsa_err(); }   # FIONBIO
     return 0;
 }
 
@@ -468,7 +461,7 @@ fn _net_os_socket(type): i64 {
     var up = _net_wsa_init();
     if (up < 0) { return up; }
     var s = syscall(0xF022, AF_INET, type, 0, 0, 0, 0x81);    # WSASocketW
-    if (s == 0 - 1) { return _net_wsa_err(); }                # INVALID_SOCKET
+    if (s == 0 - 1) { return _sw_wsa_err(); }                # INVALID_SOCKET
     return s;
     #endif
     #ifndef CYRIUS_TARGET_WIN
@@ -522,7 +515,7 @@ fn _net_os_accept(fd): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
     var c = syscall(0xF045, fd, 0, 0);
     if (c == 0 - 1) {                                          # INVALID_SOCKET
-        var e = _net_wsa_err();
+        var e = _sw_wsa_err();
         if (e == 0 - 10035) { return 0 - _NET_EAGAIN; }        # WSAEWOULDBLOCK
         return e;
     }
@@ -608,7 +601,7 @@ fn _net_mcast_member(fd, opt, group, iface): i64 {
 fn _net_os_shutdown(fd, how): i64 {
     #ifdef CYRIUS_TARGET_WIN
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
-    if (syscall(0xF046, fd, how) != 0) { return _net_wsa_err(); }
+    if (syscall(0xF046, fd, how) != 0) { return _sw_wsa_err(); }
     return 0;
     #endif
     #ifndef CYRIUS_TARGET_WIN

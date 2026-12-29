@@ -1,6 +1,6 @@
 # thread_agnos.cyr — AGNOS (ring-3) threads: concurrent from agnos 1.58.0, serial before it.
 # Usage: included by lib/thread.cyr under #ifdef CYRIUS_TARGET_AGNOS.
-# Requires: what lib/thread.cyr includes above it (syscalls.cyr, alloc.cyr, sync.cyr, freelist.cyr).
+# Requires: what lib/thread.cyr includes above it (syscalls.cyr, alloc.cyr, sync.cyr, freelist.cyr, thread_chan.cyr).
 #
 # TWO KERNELS, ONE BINARY. _agnos_threads() (lib/syscalls_x86_64_agnos.cyr) asks the kernel once:
 #   1  agnos 1.58.0 or later: thread_create#117 starts a second thread, futex#119 parks, and this file is

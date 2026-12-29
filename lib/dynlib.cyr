@@ -190,13 +190,6 @@ const _DYNLIB_PATH = 200;
 # Never written: libc keeps its address for good. CHANGELOG [6.8.1]
 var _dynlib_no_strings: i64[2];
 
-# `n` zeroed bytes the loader keeps: a private anonymous mapping, 0 when refused. The heap's
-# single-allocation bound, ALLOC_MAX, still applies. CHANGELOG [6.8.1]
-fn _dynlib_map(n): i64 {
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
-}
-
 # ================================================================
 # DynLib struct accessors
 # ================================================================
@@ -1076,9 +1069,9 @@ fn _dynlib_map_file(path, fd, img, size): i64 {
     lo_vaddr = lo_vaddr & (0 - 4096);
     var span = ((hi_vaddr + 4095) & (0 - 4096)) - lo_vaddr;
 
-    # The handle: a mapping of its own, the list keeps it (see _dynlib_map)
+    # The handle: a mapping of its own, the list keeps it (_mmap_anon_upto, lib/mmap.cyr)
     var plen = strlen(path);
-    var h = _dynlib_map(_DYNLIB_PATH + plen + 1);
+    var h = _mmap_anon_upto(_DYNLIB_PATH + plen + 1, ALLOC_MAX);
     if (h == 0) { return 0; }
     memcpy(h + _DYNLIB_PATH, path, plen);      # its NUL is the mapping's
     store64(h + _DYNLIB_OPENS, 1);
@@ -1352,7 +1345,7 @@ fn dynlib_bootstrap_tls(): i64 {
     #ifdef CYRIUS_TARGET_WIN
     return 0;
     #else
-    var block = _dynlib_map(_DYNLIB_TLS_BLOCK);
+    var block = _mmap_anon_upto(_DYNLIB_TLS_BLOCK, ALLOC_MAX);
     if (block == 0) { return 0; }
     var tls = block + _DYNLIB_TLS_ROOM;
     store64(tls, tls);            # tcb->self

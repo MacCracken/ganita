@@ -48,6 +48,7 @@ done
 for f in docs/development/issues/repros/*.cyr; do  # the same, built without --no-deps
     cyrius build "$f" /tmp/repro && /tmp/repro > /dev/null || echo "FAIL $f"
 done
+python3 -I -B scripts/oracle/sum_verify.py --calls 200000 --targets elf   # the exact sums
 python3 -I -B scripts/oracle/mpfr_ref.py   # the MPFR oracle's self-checks (needs libmpfr)
 python3 -I -B scripts/oracle/gen_crmath_tests.py . --check   # tests/crmath.tcyr is current
 # src/crmath*.cyr against their sha256 record, and with the sibling repos checked out

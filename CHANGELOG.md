@@ -4,6 +4,74 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-29 — exact running sums; a typed f32 tanh_fast; hypot_cr at a signalling NaN; cyrius 6.8.6
+
+One filing closed, kiran's request for running sums that lose nothing, and the 1.6.x line of the roadmap done.
+**`ganita_f64_tanh` changes its bits in 1.7.0**, announced here (G-7, *Announced* below).
+- **Assertions:** **11,002** (was 10,903): 2,508 in `tests/ganita.tcyr`, 8,493 in `tests/crmath.tcyr` and 1
+  raw-include (2,493 in `tests/ganita.tcyr` on Windows). Green on x86_64 (plain, poison and bounds-checked), and on
+  aarch64 and riscv64 (qemu) and as Windows PE (wine). Not run on hardware other than x86_64 Linux, nor on macOS.
+- **Public functions:** 151 → **170**, all 19 in the new module, plus the 55 aliases (`cyrius coverage` 225/225).
+  Word-boundary coverage **343/343**.
+- **Bits:** two documented cases change, `hypot_cr` of an infinity and a signalling NaN and `ganita_f32_tanh_fast` of a
+  typed f64 (*Changed*). 12,000,000 `hypot_cr` pairs hash the same as 1.5.3's outside the first. The fuzz digest
+  hashes `hypot_cr`, so it is new on every target.
+- **Toolchain:** pin **6.8.3 → 6.8.6**, the latest release. No library change was needed for it.
+
+### Added
+
+- **Exact running sums** (`src/exact_sum.cyr`, [ADR 0009](docs/adr/0009-exact-sums-are-fixed-width-integers.md)):
+  `GanitaSum32` for binary32 values, `GanitaSumProducts` for products of two of them and `GanitaSum64` for binary64
+  values. A sum is a whole number wide enough for every value it can be given, so adding, taking away and comparing are
+  exact, and it is rounded once, where it is read. In f64, 1/144 added 518,400 times is 3599.999999964119; the sum
+  reads 3600.0, and says that it is still just below it.
+  - Each has `_clear`, `_add`, `_sub`, `_cmp` (−1, 0, 1, or −2 for a NaN: `>= 0` asks whether a number is reached),
+    `_f32` and `_f64`; `ganita_sum64_add_times` adds a value n times at once, for any i64 n.
+  - An infinity, a NaN or a null sum is refused with −2 and changes nothing. A sum allocates nothing (48, 80 and 280
+    bytes, a struct that can stand in a caller's own), needs no stdlib leaf, and has the same bits on every target.
+  - A clock's frame, one add, one comparison and one read, takes about 65 ns in a `GanitaSum32`, 75 in a
+    `GanitaSumProducts` and 90 to 100 in a `GanitaSum64`.
+- **`scripts/oracle/sum_verify.py`** checks them against Python's whole numbers: 3,000,005 calls on each of x86_64,
+  aarch64, riscv64 and Windows PE, none wrong. 56 single-change mutants of the module: the oracle catches 55 and the
+  suite 55, and the one that both pass is equivalent. CI runs it with 200,000 calls.
+- **Tests:** 82 rows for the sums, the filing's three cases among them, and every private helper called by name. The
+  fuzz harness holds the same numbers in sums of two widths and compares every answer, on heap blocks of exactly a
+  sum's size. Example 07 is a clock, a blend and a distance.
+
+### Changed
+
+- **`hypot_cr` of an infinity and a signalling NaN is that NaN, quieted** (roadmap G-19), in both formats; it was +∞.
+  IEEE 754-2019 §9.2.1 gives +∞ beside a quiet NaN only, glibc's `hypot` agrees, and 1.5.1 settled the same question
+  for `pow_cr` this way. Plain `ganita_f64_hypot` and `ganita_f32_hypot` keep +∞ (C99 Annex F).
+- **`ganita_f32_tanh_fast` takes `x: f32`** (roadmap G-13), as `ganita_f32_tanh_cr` does. A binary32 pattern or a typed
+  f32 gives the bits it gave. **A typed f64 is narrowed**, where it was read by its low 32 bits: tanh_fast of an f64
+  0.75 was +0 and is RN32(tanh 0.75). An integer literal in the call now draws a compiler warning, unless it is 0 or
+  the pattern of an infinity or a NaN: pass a variable.
+- **`ganita_mat_is_symmetric` and its alias return a `bool`.** It reads as the 1 or 0 it was, so no test of it changes,
+  and it can now be bound to a `bool`.
+- **Inside:** the private NaN and infinity tests are `bool`s, and 19 branches that only chose a value are
+  if-expressions. No result changes: the fuzz digest is the same before and after.
+- **cyrius 6.8.3 → 6.8.6.** `lib/` is the 129-file 6.8.6 snapshot (60 files changed, 3 new) and `cyrius.lock` is
+  re-locked. 1.5.3's own source passed every suite on it. The bundle still compiles without a warning from cyrius
+  6.7.8 on, with the same results.
+
+### Announced
+
+- **From 1.7.0 `ganita_f64_tanh`, and its alias `f64_tanh`, return `ganita_f64_tanh_fast`'s bits** (roadmap G-7, decided
+  2026-12-29; [ADR 0007](docs/adr/0007-tanh-fast-is-opt-in.md)). Nothing changes in 1.6.0.
+  - **What moves:** the last bit or two of 43 % of results for |x| in [0.001, 0.625), of 15 % in [0.625, 2) and of under
+    0.1 % from 2 to 20. tanh_fast is within 1 ulp of the correctly rounded value (its error at most 1.35 ulp, against
+    2.18), and takes 0.55 of the time over [-3, 3].
+  - **What a consumer does:** one that pins tanh's bits, or must agree with another program bit for bit, as attn11 and
+    rupantara must, takes 1.7.0 together with it. One that wants the new bits now calls `ganita_f64_tanh_fast`, which
+    keeps its name and its bits in 1.7.0. The 1.6.0 bits have no name of their own afterwards.
+  - **What does not move:** `ganita_f32_tanh`. It already gives the correctly rounded value, as the new form will, at
+    every one of 35,067,132 binary32 arguments compared (every 61st positive pattern).
+
+### CI
+
+- A new step runs `scripts/oracle/sum_verify.py`.
+
 ## [1.5.3] — 2026-12-25 — ganita_mat_print says when the text did not go out; cyrius 6.8.3
 
 One defect: `ganita_mat_print` returned 0 whatever became of its text. Nothing else in ganita writes anything, and no

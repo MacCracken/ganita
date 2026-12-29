@@ -323,6 +323,9 @@ fn _linux_new_chunk(min): i64 {
         base = _linux_map_chunk(sz, min, _LINUX_CHUNK_SMALL);
         if (base < 0) { return 0; }
     }
+    #ifdef CYRIUS_POISON
+    _poison_moved(base, _heap_end, _heap_base);     # what it leaves is closed at the next alloc_reset()
+    #endif
     _heap_base = base;
     _heap_ptr = base;
     _heap_end = base + sz;
@@ -379,7 +382,13 @@ fn alloc(size): i64 {
     if (_heap_base == 0) { alloc_init(); }
     if (_heap_ptr + size > _heap_end) {
         # Current chunk can't fit it — mmap a fresh chunk sized to the request.
-        if (_linux_new_chunk(size) == 0) { _alloc_lock_release(); return 0; }
+        if (_linux_new_chunk(size) == 0) {
+            _alloc_lock_release();
+            #ifdef CYRIUS_POISON
+            if (_poison_give_back(size) == 1) { return alloc(pz_req); }
+            #endif
+            return 0;
+        }
     }
     var ptr = _heap_ptr;
     _heap_ptr = ptr + size;
@@ -425,9 +434,24 @@ fn _alloc_top_resize(blk, o8, n8): i64 {
 # storage, but consumer-held pointers are still the caller's problem).
 #
 # Reset only when nothing from the previous epoch will be read again.
+#
+# With CYRIUS_POISON nothing is issued again: every block is checked, the pages the heap used are closed, and it goes on
+# behind them (lib/poison.cyr, _poison_retire). A pointer kept across the reset faults where it is used.
+# CHANGELOG [6.8.5]
 fn alloc_reset(): i64 {
     #ifdef CYRIUS_POISON
-    poison_forget_all();     # every listed block dies here, and its address is re-issued
+    _poison_lock_acquire();              # the outer one, as in _poison_grow_top
+    _alloc_lock_acquire();
+    _heap_ptr = _poison_retire(_heap_base, _heap_ptr, _heap_end);
+    _heap_base = _heap_ptr;
+    _heap_first_base = _heap_ptr;
+    _heap_first_end = _heap_end;
+    _heap_used = 0;
+    _poison_hidden = 0;
+    _arena_spare_drop();
+    _alloc_lock_release();
+    _poison_lock_release();
+    return 0;
     #endif
     _alloc_lock_acquire();
     # Scrub the reused span of the FIRST chunk before rewinding, so a later
@@ -447,9 +471,6 @@ fn alloc_reset(): i64 {
     _heap_end = _heap_first_end;
     _heap_used = 0;
     _arena_spare_drop();
-    #ifdef CYRIUS_POISON
-    _poison_hidden = 0;
-    #endif
     _alloc_lock_release();
     return 0;
 }
@@ -965,6 +986,9 @@ fn _alloc_scoped(size): i64 {
     _alloc_scope = 0;
     var p = alloc_via(s, size);
     _alloc_scope = s;
+    #ifdef CYRIUS_POISON
+    if (p != 0 && _poison_recs != 0) { _poison_issued(p, size); }     # who stood there is over
+    #endif
     if (p != 0) { _alloc_scope_bytes = _alloc_scope_bytes + ((size + 7) & (0 - 8)); }
     return p;
 }

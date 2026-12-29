@@ -9,8 +9,8 @@
 #   +?  -?  *?   checked     — exit 57 on overflow (lib/fatal.cyr)
 #   +%  -%  *%   wrapping    — handled by the compiler directly (bare
 #                              add/sub/mul on 2's-complement is already
-#                              wrapping); no helper needed, kept here as
-#                              a readable reference implementation.
+#                              wrapping), so they have no helper here and
+#                              need no include.
 #
 # Signed-overflow detection follows the well-known `(a ^ r) & (b ^ r) &
 # sign_bit` identity: if the sign of both operands agree but the
@@ -31,12 +31,6 @@ var _CYR_SIGN_BIT  = 0x8000000000000000;
 var _CYR_OVERFLOW_EXIT = 57;
 
 include "lib/fatal.cyr"   # _overflow_die's exit (6.8.0)
-
-# ---- wrapping (reference only; compiler uses bare ops for +%/-%/*%) ----
-
-fn _wrap_add_i64(a, b): i64 { return a + b; }
-fn _wrap_sub_i64(a, b): i64 { return a - b; }
-fn _wrap_mul_i64(a, b): i64 { return a * b; }
 
 # ---- saturating ----
 

@@ -2,10 +2,26 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-25 (1.5.3 — ganita_mat_print says when the text did not go out;
-> toolchain 6.8.0 → 6.8.3).
+> Last refreshed: 2026-12-29 (1.6.0 — exact running sums, a typed f32 tanh_fast, hypot_cr at a
+> signalling NaN; toolchain 6.8.3 → 6.8.6).
 
 ## Version
+
+**1.6.0** — **exact running sums** (kiran's filing), and the 1.6.x line of the roadmap. Toolchain 6.8.3 →
+**6.8.6**. **11,002 assertions** (was 10,903; 10,987 on Windows), green on x86_64 (plain, poison, bounds), aarch64 and
+riscv64 (qemu) and Windows PE (wine). **Not run for this release:** hardware aarch64, riscv64 and Windows, and macOS.
+Public functions 151 → **170** (55 aliases; `cyrius coverage` 225/225), word-boundary coverage **343/343**.
+- **`src/exact_sum.cyr`** (new; [ADR 0009](../adr/0009-exact-sums-are-fixed-width-integers.md)): `GanitaSum32`,
+  `GanitaSumProducts` and `GanitaSum64`, whole numbers of 6, 10 and 35 words. Adding, taking away and comparing are
+  exact; a read rounds once. Built from kiran's `src/sum.cyr`, the same words for the same numbers. The first structs in
+  `src/`, their words fields of their own, since the bundle builds from 6.7.8 on and an array in a struct needs 6.7.22.
+- **`scripts/oracle/sum_verify.py`** checks them against Python's whole numbers: 3,000,005 calls a target, none wrong.
+- **G-19: `hypot_cr` of an infinity and a signalling NaN** is that NaN quieted, in both formats (was +∞), as
+  IEEE 754-2019 §9.2.1 and glibc have it. Plain `hypot` keeps +∞.
+- **G-13: `ganita_f32_tanh_fast` takes `x: f32`:** a typed f64 is narrowed, where its low 32 bits were read.
+- **Idioms:** `ganita_mat_is_symmetric`, its alias and the private `_gn_is_inf`, `_gn_is_nan_pat` and `_linalg_is_nan`
+  are `bool`s; 19 branches are if-expressions. No result moves (the fuzz digest is the same before and after).
+- **G-7 is decided and announced:** `ganita_f64_tanh` returns `tanh_fast`'s bits from 1.7.0 (ADR 0007). No change here.
 
 **1.5.3** — **`ganita_mat_print` answers the first failed write's errno** and writes nothing after
 it; it returned 0 whatever became of the text. 0 (all of it went out) and -2 (a null matrix) keep
@@ -437,8 +453,11 @@ initial carve out of cyrius stdlib (2026-06-10, cyrius v6.1.26).
 
 ## Toolchain
 
-- **Cyrius pin**: `6.8.3` (`cyrius.cyml [package].cyrius`, since 1.5.3; 6.8.0 at 1.5.2, 6.7.21 at 1.5.1,
-  6.7.18 from 1.3.0). `cyrius version` reports `manifest-pin: 6.8.3` with no drift line. At 1.5.3 `cyrius
+- **Cyrius pin**: `6.8.6` (`cyrius.cyml [package].cyrius`, since 1.6.0; 6.8.3 at 1.5.3, 6.8.0 at 1.5.2, 6.7.21 at
+  1.5.1, 6.7.18 from 1.3.0). `cyrius version` reports `manifest-pin: 6.8.6` with no drift line. At 1.6.0 `cyrius lib
+  sync --full --relock` copied all 129 files of the 6.8.6 snapshot (60 changed against 6.8.3; `sbi.cyr`,
+  `thread_chan.cyr` and `utf16.cyr` new), which equals the signed release tarball's `lib/`, as does every binary the two
+  share; no library change was needed. At 1.5.3 `cyrius
   lib sync --full --relock` copied all 126 files of the 6.8.3 snapshot (87 changed against 6.8.0, 1 new,
   `syscalls_riscv64_linux.cyr`), which equals the 6.8.3 tag and the published tarball; no library change was
   needed. At 1.5.2 `cyrius lib sync
@@ -462,7 +481,7 @@ initial carve out of cyrius stdlib (2026-06-10, cyrius v6.1.26).
   `f64_ge` calls (nine when this was written, eleven at 1.3.1) compile to them, and the switch
   changed no test bit; on an older stdlib they come from `math.cyr` as before. From 1.3.1
   `ganita_f32_trunc` is one `f64_trunc`. `_f64_rem_pio2` (tan) is byte-identical at 6.6.15, and
-  still a plain (non-`private`) `fn` at 6.8.3.
+  still a plain (non-`private`) `fn` at 6.8.6.
 - ⚠ **ganita now calls one stdlib-private symbol** (1.2.11): `_f64_rem_pio2`, from
   `ganita_f64_tan` (and so `f64_tan` and `ganita_f32_tan`). It exists in stdlib math from
   cyrius **6.6.9** on. On 6.6.0–6.6.8 the bundle still builds and every other function
@@ -471,12 +490,12 @@ initial carve out of cyrius stdlib (2026-06-10, cyrius v6.1.26).
   breaks the build at compile time. [ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md).
   That holds for a 1.2.x bundle only: from 1.3.0 the bundle needs **cyrius 6.7.8 or later**,
   because 6.7.7 rejects the vendored kernels' typed `f64` arrays (`cannot subscript 'buf'`).
-  Rechecked for 1.5.3 with the tracked compilers and `lib/` of the cyrius tags 6.7.7, 6.7.8, 6.7.15,
-  6.7.18, 6.7.21, 6.7.24 and 6.8.0 to 6.8.3: 6.7.7 fails, and from 6.7.8 on the bundle compiles alone without a
+  Rechecked for 1.6.0 with the tracked compilers and `lib/` of the cyrius tags 6.7.7, 6.7.8, 6.7.15,
+  6.7.18, 6.7.21, 6.7.24, 6.8.0 and 6.8.3 to 6.8.5: 6.7.7 fails, and from 6.7.8 on the bundle compiles alone without a
   warning and the suites give the same results, but for two rows that test the compiler's own float
   typing (the f32 widening, 6.7.23; `y + 1.0` on an unannotated f64 binding, right at 6.7.18 and
   wrong at 6.7.15).
-- **`lib/` matches the pin exactly**: 126 files, 0 differ (6.8.3). Verify by comparing
+- **`lib/` matches the pin exactly**: 129 files, 0 differ (6.8.6). Verify by comparing
   the trees against `~/.cyrius/versions/<pin>/lib`, not by trusting
   `cyrius lib sync --full`'s exit code.
 - **The `f64_exp(±inf) = NaN` defect ganita filed was fixed upstream at 6.6.1.**
@@ -523,7 +542,7 @@ initial carve out of cyrius stdlib (2026-06-10, cyrius v6.1.26).
 ## Source
 
 Linear-algebra & advanced-math modules carved from cyrius stdlib, public
-functions prefixed `ganita_`. Regenerated from the tree 2026-12-25 (1.5.3; the public functions are 1.5.0's):
+functions prefixed `ganita_`. Regenerated from the tree 2026-12-29 (1.6.0):
 
 **Allocation-failure contract (1.2.2).** Every internal `ganita_mat_new` / `alloc`
 is checked, and each function reports in its own return vocabulary: **null** for
@@ -568,17 +587,18 @@ hypot_cr counter (Known gaps).
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
-| `src/linalg.cyr`        | 5222 | 43 | `ganita_mat_*` (extends matrix) |
-| `src/matrix.cyr`        | 514 | 15 | `ganita_mat_*` |
-| `src/math_advanced.cyr` | 1713 | 16 | `ganita_f64_*` / `ganita_fibonacci` / `ganita_binomial` |
-| `src/math_f32.cyr`      | 628 | 41 | `ganita_f32_*` |
+| `src/linalg.cyr`        | 5206 | 43 | `ganita_mat_*` (extends matrix) |
+| `src/matrix.cyr`        | 512 | 15 | `ganita_mat_*` |
+| `src/math_advanced.cyr` | 1695 | 16 | `ganita_f64_*` / `ganita_fibonacci` / `ganita_binomial` |
+| `src/math_f32.cyr`      | 629 | 41 | `ganita_f32_*` |
+| `src/exact_sum.cyr`     | 382 | 19 | `ganita_sum32_*` / `ganita_sum_products_*` / `ganita_sum64_*` |
 | `src/crmath_data.cyr`   | 1928 | 0 | generated tables (`_GCR_*`), `scripts/vendor_crmath.py` |
 | `src/crmath.cyr`        | 4445 | 0 | 139 vendored kernels (`_gcr_*`), `scripts/vendor_crmath.py` |
-| `src/crmath_api.cyr`    | 779 | 36 | `ganita_f64_*_cr` / `ganita_f32_*_cr` / `*_tanh_fast` |
+| `src/crmath_api.cyr`    | 799 | 36 | `ganita_f64_*_cr` / `ganita_f32_*_cr` / `*_tanh_fast` |
 
 - `src/_compat.cyr` — 55 back-compat aliases (legacy names → `ganita_*`, plus
   `f64_cbrt`, added with its function at 1.2.6 as tanmatra's filing asked, and
-  `f64_tan`, likewise at 1.2.11 for abaco). 151 public fns + 55 aliases = the tool's 206.
+  `f64_tan`, likewise at 1.2.11 for abaco). 170 public fns + 55 aliases = the tool's 225.
 - **The correctly rounded tier (1.3.0)** is generated, not edited. `python3 -I -B
   scripts/vendor_crmath.py . --check` first checks `src/crmath_data.cyr` and `src/crmath.cyr`
   against the sha256 record the script keeps (1.3.1), so a hand edit fails everywhere; where the
@@ -611,6 +631,12 @@ hypot_cr counter (Known gaps).
   keep their generated names; from 1.3.2 the generator writes `src/crmath_data.cyr`'s 57 untyped
   scalars as `const`, and the 8 tables, the 3 typed `_GCR_CR_INVLN2_*: f64` scalars and impetus's
   slow-path counter stay `var`s (a const has no storage and takes no type annotation).
+- **exact_sum's private helpers (1.6.0)**, each called by name from the tests: a carry through one word and the
+  addition of 128 bits at any place, `_gsum_carry` and `_gsum_put`; the comparison from the highest word down,
+  `_gsum_cmp`, which copies nothing (a struct copied through a pointer is no copy on cyrius 6.7.8); the one rounding,
+  `_gsum_round`, on the magnitude's words as `_gsum_mag` gives them, with `_gsum_top_bit`, `_gsum_f32` and
+  `_gsum_f64`; the numbers' digits, `_gsum_put32`, `_gsum_put_product`, `_gsum_put64` and `_gsum_cmp32`;
+  `_gsum_cmp_special` for an infinity or a NaN; and `_gsum_zero`.
 - **linalg's private SVD helpers (1.2.12):**
   - the pivoted Householder QR: `_linalg_svd_house`, `_reflect`, `_qrcp`, `_apply_q`, `_rt`;
   - the Jacobi: `_linalg_svd_sweep`, `_rot`, `_cf`;
@@ -660,9 +686,9 @@ hypot_cr counter (Known gaps).
   This reverses 1.2.4's "confined to that one loop": its premise, that the multiply was the only
   O(n³) loop, was false. See POINTER POLICY in `src/matrix.cyr` and
   [ADR 0008](../adr/0008-hot-loops-walk-pointers.md).
-- Single-pass order: matrix → linalg → math_advanced → math_f32 → crmath_data → crmath →
+- Single-pass order: matrix → linalg → math_advanced → math_f32 → exact_sum → crmath_data → crmath →
   crmath_api → `_compat` last, since its aliases reference every `ganita_*` symbol.
-- `dist/ganita.cyr` — regenerated via `cyrius distlib` at 1.5.3 on 6.8.3 (15,379 lines; 15,344 at 1.5.2, 15,300 at
+- `dist/ganita.cyr` — regenerated via `cyrius distlib` at 1.6.0 on 6.8.6 (15,749 lines; 15,379 at 1.5.3, 15,344 at 1.5.2, 15,300 at
   1.5.1, 14,526 at 1.3.1, 12,451 at 1.3.0, 5,036 from 1.2.13 to 1.2.15). Raw-includable: `include "dist/ganita.cyr"`
   alone compiles (`tests/ganita_raw_include.tcyr`, built `--no-deps` in CI). This is the artifact
   folded into `cyrius/lib/ganita.cyr`, and from 1.3.1 a release asset. Regeneration is idempotent.
@@ -707,7 +733,9 @@ hypot_cr counter (Known gaps).
   every row** (20 + 10 assertions) + **the 1.5.3 group: ganita_mat_print's answer when a write fails**
   (17 assertions on Linux, where a pipe with a known number of bytes left and a signal handler show
   that nothing follows the failed write and that an interrupted one is completed; 6 on macOS, 2 on
-  Windows). **2,414 assertions** on Linux, 2,403 on macOS, 2,399 on Windows. From 1.3.2
+  Windows) + **the 1.6.0 groups: is_symmetric as a bool, and the exact running sums** (3 + 82
+  assertions; hypot_cr's group has 9 more). **2,508 assertions** on Linux, 2,493 on Windows; macOS, 11 fewer than
+  Linux at 1.5.3, was not run. From 1.3.2
   `cyrius test` compiles every suite standalone (`[build] test_standalone = true`), with its own includes alone.
 - `tests/crmath.tcyr` (1.3.0) — generated by `scripts/oracle/gen_crmath_tests.py`. It holds 3,653
   rows by the generator's count (3,379 at 1.3.0): MPFR's results for every `_cr` function in
@@ -716,7 +744,7 @@ hypot_cr counter (Known gaps).
   atan; rows at which the fast path's rounding test fails, which reach every fallback site (each
   of the 36 site mutants fails the suite); 33 rows of tanh_fast's own bits, each checked against
   its documented bound; and hypot's NaN pairs bit for bit (12 rows). It carries its own includes
-  and builds with `--no-deps` (CI does so from 1.3.1). **8,488 assertions** (was 7,751). Its static
+  and builds with `--no-deps` (CI does so from 1.3.1). **8,493 assertions** (8,488 to 1.5.3, 7,751 at 1.3.0). Its static
   data is 130,768 of the 131,072 bytes past which `cyrius test` warns: about 18 more one-argument
   rows fit. `tests/crmath.bcyr` times the tier.
 - `tests/ganita.fcyr` (1.3.1, roadmap G-1) — the fuzz harness, seeded and deterministic, replacing
@@ -742,7 +770,11 @@ hypot_cr counter (Known gaps).
   0x55da3262ffcac343 on macOS x86_64 and Windows (both Intel CPUs; the likely cause is x87, whose last
   bits differ between the two makers, not traced function by function), 0x745bdf23e120c6bb on aarch64,
   Linux and macOS alike, and 0x0fa125c2d1dbbc51 on riscv64 Linux (first run at 1.5.3, 1.5.2's code the
-  same; why it is not aarch64's was not traced).
+  same; why it is not aarch64's was not traced). **From 1.6.0** the harness also holds the same numbers in exact
+  sums of two widths (a random stream of their own, not in the digest), and G-19 changes some of the `hypot_cr`
+  results that are in it: 2,260,163 calls, 9,407,596 checks, digest 0x8289129b3961e53d on x86_64 Linux and PE under
+  wine, 0x9a906a8f5966442d on aarch64 and 0xdfd47408feed492b on riscv64 (both qemu). The two Intel values are to be
+  taken anew. The sums alone, without G-19, left x86_64's digest as it was.
   From 1.4.0 it holds qr's residual to rounding and its R to exact triangularity, and a success
   from lu_solve, cholesky_solve or the inverse to carry no NaN; from 1.4.1, gaussian_elim to lu's
   verdict wherever A is moderate. Its
@@ -865,7 +897,8 @@ rows. At 1.4.1 it is **286/286**: the per-row level work's four new helpers have
 seven private cores behind them (`_linalg_qr`, `_linalg_least_squares`, `_linalg_pinv`,
 `_linalg_rank`, `_linalg_condition`, `_linalg_svd_checks`, `_linalg_svd_core_bytes`) are each
 called by name. At 1.5.1 it is **308/308**, with `_gcr_api_quiet32`, at 1.5.2 **309/309**, with
-`_linalg_tri_prod`, and at 1.5.3 **310/310**, with `_ganita_mat_write`. The vendored `src/crmath.cyr`
+`_linalg_tri_prod`, at 1.5.3 **310/310**, with `_ganita_mat_write`, and at 1.6.0 **343/343**, with
+`src/exact_sum.cyr`'s 33. The vendored `src/crmath.cyr`
 (40/139 referenced by name at 1.3.1, 39/139 at 1.3.0) and `src/crmath_data.cyr` are printed but
 not counted: the tests reach them through the 34 public `_cr` names, seventeen functions in both
 formats, which are all called (every helper in `src/crmath_api.cyr` is called by name too), and
@@ -876,7 +909,7 @@ The honest count is the one to plan against. The tool's is kept as a ratchet
 because it sees things a regex does not — but it is not the only gate, because it
 is a number a comment can move.
 
-Per module, honest count at 1.5.3 (the denominator includes private helpers; 1.3.0
+Per module, honest count at 1.6.0 (the denominator includes private helpers; 1.3.0
 figures in brackets; the two entry points, `src/main.cyr` and `src/test.cyr`, are 1/1 each):
 
 | Module | Referenced |
@@ -884,6 +917,7 @@ figures in brackets; the two entry points, `src/main.cyr` and `src/test.cyr`, ar
 | `math_f32.cyr`      | **44/44** (33/36) |
 | `linalg.cyr`        | **108/108** (56/60) |
 | `matrix.cyr`        | **20/20** (15/16) |
+| `exact_sum.cyr`     | **33/33** (new at 1.6.0) |
 | `math_advanced.cyr` | **32/32** (23/32) |
 | `crmath_api.cyr`    | **49/49** (45/45) |
 | `_compat.cyr`       | **55/55** (55/55) |
@@ -957,7 +991,8 @@ kernels are reported, not counted) · `distlib --all --check` · regeneration le
 consumer-check · raw-include build (`--no-deps`, 1.2.14) · `tests/crmath.tcyr` builds `--no-deps`
 *(new)* · **examples build and run** (`--no-deps` from 1.3.1) · archived repros build and exit 0
 *(new)* · generated files current: `mpfr_ref.py`'s self-checks, `gen_crmath_tests.py --check`,
-`vendor_crmath.py --check` *(new)* · `cyrius audit` *(new)*.
+`vendor_crmath.py --check` *(new)* · `cyrius audit` *(new)*. **1.6.0 adds one**, before the generated files: the
+exact sums against Python's whole numbers (`sum_verify.py`, 200,000 calls).
 
 Two of the 1.2.3 steps exist because a gate was measuring the wrong thing:
 
@@ -994,7 +1029,8 @@ Outside the gate:
 - **`.github/workflows/aarch64.yml`** (1.3.1) cross-builds every suite with the pinned
   toolchain's aarch64 backend and runs it under qemu-user, weekly (Mondays 05:23 UTC)
   and on demand. It is not a merge or release gate: `release.yml` does not wait for it.
-  For 1.5.3 the three suites were cross-built and run under qemu-aarch64 and qemu-riscv64 locally
+  For 1.6.0 the three suites and the fuzz harness were cross-built and run under qemu-aarch64, qemu-riscv64 and wine,
+  and on no other hardware. For 1.5.3 the three suites were cross-built and run under qemu-aarch64 and qemu-riscv64 locally
   (`cyrius test --aarch64`, `--riscv64`): 8,488, 2,414 and 1 passed, 0 failed, on both. The three suites
   and the fuzz harness also ran on hardware: aarch64 Linux and riscv64 Linux with the same counts, and
   macOS arm64, macOS x86_64 and Windows with theirs (*Tests*).
@@ -1005,7 +1041,13 @@ Outside the gate:
 
 ## Open filings
 
-**None.** 1.5.3 had none to close here: its defect was named in a cyrius issue on the folds
+**None.** 1.6.0 closed the one open, in `issues/archived/` with a resolution banner:
+
+| Severity | Filing | Resolution |
+|---|---|---|
+| LOW | [`exact-running-sums`](issues/archived/2026-12-29-exact-running-sums.md) (kiran, a request) | `GanitaSum32`, `GanitaSumProducts`, `GanitaSum64` in `src/exact_sum.cyr`, ADR 0009. The repro holds kiran's code beside ganita's: the same words. |
+
+1.5.3 had none to close here: its defect was named in a cyrius issue on the folds
 (`2026-12-24-three-folds-wait-for-ever-where-the-clock-cannot-be-read`), and its regression rows are in
 `tests/ganita.tcyr`. 1.5.2 had none either: its two repairs come from a review, and their rows are in
 `tests/ganita.tcyr` too. 1.5.1 closed the one filed since 1.3.0, in `issues/archived/` with a resolution
@@ -1068,9 +1110,9 @@ banners:
 
 Closed earlier and kept as history: the four other 1.2.3 filings (1.2.4), the
 `ganita_mat_least_squares` null write and `fmt_float`'s dropped carry (1.2.2), and
-the `f64_pow` domain (1.1.4). All 23 repros in `issues/repros/` stay as regression
+the `f64_pow` domain (1.1.4). All 24 repros in `issues/repros/` stay as regression
 witnesses, all exiting 0, and from 1.3.1 CI builds every one warning-free and requires
-that exit: 1.5.1's one, 1.3.0's ten, 1.2.13's one, the three 2026-10-03 ones (from 1.2.12), the six
+that exit: 1.6.0's one, 1.5.1's one, 1.3.0's ten, 1.2.13's one, the three 2026-10-03 ones (from 1.2.12), the six
 2026-09-30 ones (from 1.2.11), `repros/2026-08-23-least-squares-unchecked-q-alloc.cyr`
 (exit 139 on 1.1.4 … 1.2.1, 0 from 1.2.2) and `repros/2026-09-16-f64-cbrt-missing.cyr`
 (exit 2 with the pow workaround as its candidate, 0 from 1.2.6). That one and
@@ -1112,7 +1154,7 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
    moves ganita's results: on x86_64, writing `F64_ONE` changes `ganita_f64_tan(1e10)` and
    `ganita_f64_tan(1e300)`, and writing `F64_HALF` changes `ganita_f32_cos(0.5)`; an aarch64 probe
    moved cosh, sinh, asinh and tan. The fix is upstream: stdlib making them `const`. Still so at
-   6.8.3 (cyrius's open issue `2026-10-08-lib-public-constants-const-migration`).
+   6.8.6 (cyrius's open issue `2026-10-08-lib-public-constants-const-migration`).
 4. **The f32 widen-narrow functions misround at exact binary32 midpoints** (pre-existing,
    documented 1.3.1). Where the f64 value lands exactly on a binary32 midpoint, narrowing rounds
    to even, the wrong way half the time: ln at 5 arguments, exp2 at 2, sin and atan at 2 each and
@@ -1127,7 +1169,7 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
    `tests/`, or `cyrius.cyml` includes it, so it is inert, but it defines the
    same symbols as `src/`. Deleting it is not durable (`--full` re-adds it on every bump);
    the durable fix is upstream, a `lib sync` self-exclusion. bayan carries the
-   identical gap. At the 6.8.3 pin it holds ganita **1.5.2** (1.5.1 at 6.8.0; 1.5.0 at 6.7.21; 1.2.15 at 6.7.18, which
+   identical gap. At the 6.8.6 pin it holds ganita **1.5.3** (1.5.2 at 6.8.3; 1.5.1 at 6.8.0; 1.5.0 at 6.7.21; 1.2.15 at 6.7.18, which
    lacked the whole 1.3.0 surface). Several 1.3.0 repros included it; they now include
    `dist/ganita.cyr` instead. Including it beside this release's code was a last-definition-wins
    hazard (one duplicate-fn warning per shared function); from 1.3.1, with
@@ -1213,10 +1255,9 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
     side closed by cyrius 6.7.23). A typed f32 given to an `: f64` parameter, or bound to an f64, is
     widened exactly from cyrius 6.7.23. Through 6.7.22 its 32-bit pattern was read as a binary64, with
     no warning (`ganita_f64_exp_cr` of a typed f32 0.75 returned 1), so a consumer on an older
-    toolchain widens with `f32_to` first. A typed f64 given to an `: f32` parameter is narrowed. And
-    `ganita_f32_tanh_fast` stays untyped, unlike its `_cr` twins, so a typed f64 given to it is
-    read by its low 32 bits, not narrowed. Typing it would change no bit-pattern caller's result,
-    but a literal call in `tests/ganita.tcyr` would then warn; it is left for later (G-13). The rules
+    toolchain widens with `f32_to` first. A typed f64 given to an `: f32` parameter is narrowed, and
+    from 1.6.0 (G-13) so is one given to `ganita_f32_tanh_fast`, which was untyped and read its low 32
+    bits. `ganita_f64_tanh_fast` stays untyped. The rules
     are the CALLING CONVENTION in
     `src/crmath_api.cyr`'s header and [ADR 0006](../adr/0006-correctly-rounded-tier-is-opt-in.md).
 18. **Two outcomes of the column-relative skip that the repairs did not foresee** (found after the
@@ -1260,9 +1301,11 @@ a 1.3.1 one (its QR half closed only with 1.3.1's column-relative skip and least
     component that is subnormal there, or a solve in which nothing overflows, keeps subnormal
     arithmetic's rounding (Known gap 9), and a later row that multiplies such a component by a large
     coefficient takes the error with it, in every digit at worst, under a success status.
-20. **`hypot_cr` gives +inf for an infinity and a signalling NaN** (stated 1.5.2; roadmap G-19), in both
-    formats, where IEEE 754-2019 §9.2.1 gives a quiet NaN. Documented and pinned since 1.3.1, so
-    changing it is a decision.
+20. **Closed at 1.6.0** (G-19): `hypot_cr` of an infinity and a signalling NaN was +inf in both formats, where
+    IEEE 754-2019 §9.2.1 gives a quiet NaN. Plain `hypot` is +inf there still, by C99 Annex F.
+21. **An exact sum past its room wraps, unchecked** (1.6.0, by design). The room is 2^85 of the largest products,
+    2^106 of the largest binary32 values or 2^141 of the largest binary64 ones, so no program reaches it by adding;
+    `ganita_sum64_add_times` with a count near 2^63 would need 2^78 calls.
 
 ## Dependencies
 
@@ -1280,13 +1323,13 @@ The correctly rounded tier needs no stdlib leaf (`src/crmath*.cyr` build with `-
 from 1.3.1 CI builds `tests/crmath.tcyr` that way), and `dist/ganita.deps` stays three leaves,
 `alloc fmt math`. No sibling `[deps.NAME]` entries: the tier's sibling code is vendored by script
 from tags, not depended on. `cyrius deps` still writes `cyrius.lock`, which pins the toolchain and
-the hash of every vendored `lib/` file (re-locked at each pin bump, last at 1.5.3).
+the hash of every vendored `lib/` file (re-locked at each pin bump, last at 1.6.0).
 
 ## Consumers
 
-- **cyrius** — folds `dist/ganita.cyr` → `lib/ganita.cyr`. cyrius 6.8.1 to 6.8.3 carry ganita
-  **1.5.2**, 6.7.22 to 6.8.0 carry 1.5.1, 6.7.19 to 6.7.21 carry 1.5.0, 6.7.18 carried 1.2.15; 1.5.3 is
-  pinned to the released 6.8.3 and waits on the next refold. At 6.8.3 cyrius's `docs/stdlib-reference.md`
+- **cyrius** — folds `dist/ganita.cyr` → `lib/ganita.cyr`. cyrius 6.8.4 to 6.8.6 carry ganita
+  **1.5.3**, 6.8.1 to 6.8.3 carry 1.5.2, 6.7.22 to 6.8.0 carry 1.5.1, 6.7.19 to 6.7.21 carry 1.5.0, 6.7.18 carried 1.2.15; 1.6.0 is
+  pinned to the released 6.8.6 and waits on the next refold. At 6.8.3 cyrius's `docs/stdlib-reference.md`
   describes `mat_svd` as it is, with its status codes; its `mat_print` row does not say what the call answers.
 - **abaco** (expression evaluator) — filed four of the six 1.2.11 filings and the
   overflow band. Its 2.4.9 `abaco_binomial` and 2.4.10 `_eval_k_tan` can go once cyrius
@@ -1297,6 +1340,8 @@ the hash of every vendored `lib/` file (re-locked at each pin bump, last at 1.5.
   cube root. Its nuclear radius, Bethe–Weizsäcker and Thomas–Fermi terms all take
   `A^(1/3)` and are asserted against golden values from Rust's `libm::cbrt`.
 - **ranga** (image-processing port) — drove the 1.1.0 f32 tier.
+- **kiran** (game engine, Rust → Cyrius port) — filed the exact running sums (1.6.0), and drops its own `src/sum.cyr`
+  once a toolchain it is pinned to carries ganita's. The archived filing lists what differs for the conversion.
 - **The 1.3.0 filers**, each with a stand-in to convert:
   - the correctly rounded tier: impetus, kimiya, pravash, ushma, pramana, rasayan and bodh; soorat and
     sharira for binary32;
@@ -1314,7 +1359,8 @@ See [`roadmap.md`](roadmap.md), reorganized at 1.3.2 into release lines: 1.4.x f
 linear-algebra range work (1.4.0: G-9, G-10's overflow half, G-11, G-12; 1.4.1: G-18, G-10's
 lift, G-16), 1.5.x added an allocation-free form for everything that allocates (1.5.0: G-8),
 1.6.x settles the typed idioms
-and the bit-changing decisions (G-13, G-7), 1.7.x grows the correctly rounded tier (G-6), and the
-last 1.x line is the freeze (G-2, G-3, the re-fold). bayan
-(data formats) is the sibling carve, folded at **1.11.9** in cyrius 6.8.3; Phase E (the
+and the bit-changing decisions (1.6.0: G-13, G-19 and the idioms, with the exact running sums),
+1.7.x makes the announced tanh change first (G-7) and grows the correctly rounded tier (G-6), and the last 1.x line is the freeze
+(G-2, G-3, the re-fold). bayan
+(data formats) is the sibling carve, folded at **1.11.9** in cyrius 6.8.6; Phase E (the
 stdlib data/math carve) closes with ganita.

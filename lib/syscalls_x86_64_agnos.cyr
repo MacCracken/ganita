@@ -2394,6 +2394,11 @@ fn sys_pipe(fds): i64 { return syscall(SYS_PIPE, fds); }
 # Block/unblock signals (`how`: 0=BLOCK, 1=UNBLOCK). Ptrs ≥0x200000.
 fn sys_sigprocmask(how, set_ptr, oldset_ptr): i64 { return syscall(SYS_SIGPROCMASK, how, set_ptr, oldset_ptr); }
 
+# The signals that wait to be delivered. agnos has no such call. CHANGELOG [6.8.6]
+fn sys_sigpending(set): i64 { return 0 - 38; }
+# Take a pending signal, or wait for one. agnos has no such call: a signalfd gives them. CHANGELOG [6.8.6]
+fn sys_sigtimedwait(set, info, timeout): i64 { return 0 - 38; }
+
 # Allocate a signalfd watching `mask_ptr`. Returns a fd, or -1.
 fn sys_signalfd(fd, mask_ptr, flags): i64 { return syscall(SYS_SIGNALFD, fd, mask_ptr, flags); }
 
@@ -3191,13 +3196,6 @@ fn _agnos_fd_conn(fd): i64 {
 # compose these. Indexed by the tagged fd's slot (fd & 7), the same fd-slot
 # space the client adapter uses.
 
-# sock_bind: stash the local port so sock_listen can issue #56 with it (the
-# kernel merges bind+listen, so bind itself does no syscall). Returns 0. The class-0 (ANY) form,
-# kept for existing callers; net.cyr's sock_bind uses _agnos_listen_stash.
-fn _agnos_listen_stash_port(fd, port): i64 {
-    return _agnos_listen_stash(fd, port, 0, 0);
-}
-
 # The #56 listen class for a bind to `ip` (the kernel ip4() form), or -1 when agnos cannot bind
 # that address: 127/8 → SOCK_LISTEN_LOOPBACK; 0.0.0.0 or this host's net_ip → 0 (ANY);
 # anything else → -1 (an address this host does not have — refused, never widened).
@@ -3211,7 +3209,8 @@ fn _agnos_listen_class(ip): i64 {
     return 0 - 1;
 }
 
-# Stash a bind for sock_listen: `port` (1..65535), the listen class and the bind address.
+# Stash a bind for sock_listen, which issues #56 with it (the kernel merges bind and listen, so a
+# bind itself makes no syscall): `port` (1..65535), the listen class and the bind address.
 # Returns 0, or -1 for a port outside 1..65535 — refused HERE because #56 packs the class into
 # the same register, so an oversized port would bleed into the class bits — or -1 when `fd` is
 # not a tagged socket fd (a -1 stashed into slot 7). CHANGELOG [6.7.12]

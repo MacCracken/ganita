@@ -1,7 +1,8 @@
 # thread_macos.cyr — macOS (Darwin) threading: REAL threads and a blocking channel on BOTH
 # Mach-O targets (arm64 since v6.5.44, x86 since 6.6.19).
 # Usage: included by lib/thread.cyr under #ifdef CYRIUS_TARGET_MACOS.
-# Includes its own definers: fnptr.cyr, thread_local.cyr, mmap.cyr, atomic.cyr, sync.cyr, freelist.cyr.
+# Includes its own definers: fnptr.cyr, thread_local.cyr, mmap.cyr, atomic.cyr, sync.cyr, freelist.cyr,
+# thread_chan.cyr.
 #
 # Darwin has no `clone(2)` and no futex. The two Mach-O writers produce structurally different
 # binaries, so the THREAD START differs by arch while everything after it is shared:
@@ -39,6 +40,8 @@ include "lib/atomic.cyr"
 include "lib/sync.cyr"
 # The channel's one block (chan_new / chan_free). CHANGELOG [6.7.22]
 include "lib/freelist.cyr"
+# The channel but its park and its wake. CHANGELOG [6.8.4]
+include "lib/thread_chan.cyr"
 
 # THREADS_CONCURRENT: does thread_create produce a SECOND thread? (1 = concurrent with the
 # caller; 0 = the body runs INLINE at create, on a serial peer.) CHAN_BLOCKING: is the channel the
@@ -310,7 +313,8 @@ fn thread_is_done(t): i64 {
 # count were updated by several threads with no lock (issue
 # 2026-10-04-sandhi-macos-chan-serial-under-real-threads).
 # Now the ring is locked (mutex@40 is lib/sync_macos.cyr's __ulock lock), and its waiters park on
-# __ulock with the SAME eventcount that lib/thread.cyr runs over futex. Read that block for the
+# __ulock with the SAME eventcount that lib/thread.cyr runs over futex — since 6.8.4 the same code,
+# lib/thread_chan.cyr; the park and the wake below are what is Darwin's own. Read the block there for the
 # protocol and for why it loses no wake-up. `buf` holds the cap slots, then the 32-byte wait
 # block { rseq@0, sseq@8, rwait@16, swait@24 }. One block holds it all: the header, the mutex cell, `buf`.
 # Where __ulock differs from futex (lib/sync_macos.cyr's notes, measured on ecb and ach):
@@ -319,32 +323,8 @@ fn thread_is_done(t): i64 {
 #     spuriously; the loop re-tests under the lock either way, so the return is ignored;
 #   - a wake with nobody parked returns -ENOENT, the normal race outcome, also ignored;
 #   - UL_COMPARE_AND_WAIT (1) compares the LOW 32 BITS, so the seq words wrap at 32 bits.
-# CHANGELOG [6.6.16] [6.6.19]
+# CHANGELOG [6.6.16] [6.6.19] [6.8.4]
 # ======================================================================
-
-# The wait block sits after the ring's cap slots.
-fn _chan_wb(ch): i64 { return load64(ch) + load64(ch + 8) * 8; }
-
-# Under the lock: register to park on the seq word at wb + seqoff, counted at wb + cntoff.
-# Returns the seq value to park on.
-fn _chan_enlist(wb, seqoff, cntoff): i64 {
-    store64(wb + cntoff, load64(wb + cntoff) + 1);
-    return load64(wb + seqoff);
-}
-
-# Under the lock, on re-locking after a park: drop that registration.
-fn _chan_delist(wb, cntoff): i64 {
-    store64(wb + cntoff, load64(wb + cntoff) - 1);
-    return 0;
-}
-
-# Under the lock: if anyone is registered at wb + cntoff, advance their seq word and return 1
-# (a wake is owed once the lock is dropped); otherwise return 0, and no syscall follows.
-fn _chan_signal(wb, seqoff, cntoff): i64 {
-    if (load64(wb + cntoff) == 0) { return 0; }
-    store64(wb + seqoff, (load64(wb + seqoff) + 1) & 0xFFFFFFFF);
-    return 1;
-}
 
 # Park on `word` while its low 32 bits still hold `seq`. UL_COMPARE_AND_WAIT, no timeout.
 fn _chan_park(word, seq): i64 {
@@ -359,146 +339,12 @@ fn _chan_wake(word, n): i64 {
     return 0;
 }
 
-# Under the lock: append val. The caller checked count < cap.
-fn _chan_put(ch, val): i64 {
-    var cap = load64(ch + 8);
-    var tail = load64(ch + 24);
-    store64(load64(ch) + tail * 8, val);
-    store64(ch + 24, (tail + 1) % cap);
-    store64(ch + 32, load64(ch + 32) + 1);
-    return 0;
-}
-
-# Under the lock: remove and return the oldest value. The caller checked count > 0.
-fn _chan_take(ch): i64 {
-    var cap = load64(ch + 8);
-    var head = load64(ch + 16);
-    var v = load64(load64(ch) + head * 8);
-    store64(ch + 16, (head + 1) % cap);
-    store64(ch + 32, load64(ch + 32) - 1);
-    return v;
-}
-
-const _CHAN_HDR = 64;                     # the 56-byte header and the mutex cell: the ring starts here
-const _CHAN_CAP_MAX = 0xFFFFFFFFFFFFFF;   # past it the block's size would wrap
-
-fn _chan_new_rt(cap): i64 {
-    if (cap < 0 || cap > _CHAN_CAP_MAX) { return 0; }
-    var n = _CHAN_HDR + cap * 8 + 32;
-    if (n > ALLOC_MAX) { return 0; }
-    var ch = fl_alloc(n);
-    if (ch == 0) { return 0; }
-    var buf = ch + _CHAN_HDR;
-    var mtx = ch + 56;
-    _mutex_cell_init(mtx);
-    store64(ch, buf);          # buf
-    store64(ch + 8, cap);      # cap
-    store64(ch + 16, 0);       # head
-    store64(ch + 24, 0);       # tail
-    store64(ch + 32, 0);       # count
-    store64(ch + 40, mtx);     # mutex (lib/sync_macos.cyr)
-    store64(ch + 48, 0);       # closed
-    var wb = buf + cap * 8;
-    store64(wb, 0);            # rseq
-    store64(wb + 8, 0);        # sseq
-    store64(wb + 16, 0);       # rwait
-    store64(wb + 24, 0);       # swait
-    return ch;
-}
-
-fn _chan_send_rt(ch, val): i64 {
-    var mtx = load64(ch + 40);
-    var wb = _chan_wb(ch);
-    var waited = 0;
-    while (1 == 1) {
-        mutex_lock(mtx);
-        if (waited == 1) { _chan_delist(wb, 24); waited = 0; }
-        if (load64(ch + 48) != 0) { mutex_unlock(mtx); return 0 - 1; }
-        if (load64(ch + 32) < load64(ch + 8)) {
-            _chan_put(ch, val);
-            var w = _chan_signal(wb, 0, 16);    # a receiver registered on rseq?
-            mutex_unlock(mtx);
-            if (w == 1) { _chan_wake(wb, 1); }
-            return 0;
-        }
-        var seq = _chan_enlist(wb, 8, 24);     # full: register on sseq / swait
-        waited = 1;
-        mutex_unlock(mtx);
-        _chan_park(wb + 8, seq);
-    }
-    return 0;
-}
-
-fn _chan_try_send_rt(ch, val): i64 {
-    var mtx = load64(ch + 40);
-    var wb = _chan_wb(ch);
-    mutex_lock(mtx);
-    if (load64(ch + 48) != 0) { mutex_unlock(mtx); return 0 - 1; }
-    if (load64(ch + 32) >= load64(ch + 8)) { mutex_unlock(mtx); return 0 - 2; }
-    _chan_put(ch, val);
-    var w = _chan_signal(wb, 0, 16);
-    mutex_unlock(mtx);
-    if (w == 1) { _chan_wake(wb, 1); }
-    return 0;
-}
-
-fn _chan_recv_rt(ch): i64 {
-    var mtx = load64(ch + 40);
-    var wb = _chan_wb(ch);
-    var waited = 0;
-    while (1 == 1) {
-        mutex_lock(mtx);
-        if (waited == 1) { _chan_delist(wb, 16); waited = 0; }
-        if (load64(ch + 32) > 0) {
-            var v = _chan_take(ch);
-            var w = _chan_signal(wb, 8, 24);    # a sender registered on sseq?
-            mutex_unlock(mtx);
-            if (w == 1) { _chan_wake(wb + 8, 1); }
-            return v;
-        }
-        if (load64(ch + 48) != 0) { mutex_unlock(mtx); return 0; }
-        var seq = _chan_enlist(wb, 0, 16);     # empty and open: register on rseq / rwait
-        waited = 1;
-        mutex_unlock(mtx);
-        _chan_park(wb, seq);
-    }
-    return 0;
-}
-
-fn _chan_try_recv_rt(ch): i64 {
-    var mtx = load64(ch + 40);
-    var wb = _chan_wb(ch);
-    mutex_lock(mtx);
-    if (load64(ch + 32) == 0) { mutex_unlock(mtx); return 0; }
-    var v = _chan_take(ch);
-    var w = _chan_signal(wb, 8, 24);
-    mutex_unlock(mtx);
-    if (w == 1) { _chan_wake(wb + 8, 1); }
-    return v;
-}
-
-fn _chan_close_rt(ch): i64 {
-    var mtx = load64(ch + 40);
-    var wb = _chan_wb(ch);
-    mutex_lock(mtx);
-    store64(ch + 48, 1);
-    var wr = _chan_signal(wb, 0, 16);
-    var ws = _chan_signal(wb, 8, 24);
-    mutex_unlock(mtx);
-    if (wr == 1) { _chan_wake(wb, 2); }        # every receiver
-    if (ws == 1) { _chan_wake(wb + 8, 2); }    # every sender
-    return 0;
-}
-
 # Create a channel with capacity `cap`. 0 when its block is refused, or for a negative `cap`.
 # One block from lib/freelist.cyr, never alloc(): the 56-byte header, the 8-byte mutex cell, the ring's
 # `cap` slots and the wait block. chan_free gives it back, and neither alloc_reset() nor an alloc_pop()
 # takes it from the threads parked on it. The block may hold an earlier owner's bytes, so every word
 # but the ring's slots is written here. ALLOC_MAX still bounds it. CHANGELOG [6.7.22]
-fn chan_new(cap): i64 {
-    alloc_init();
-    return _chan_new_rt(cap);
-}
+fn chan_new(cap): i64 { return _chan_new_rt(cap); }
 # Blocks while full; 0, or -1 once closed (lib/thread.cyr's contract).
 fn chan_send(ch, val): i64 { return _chan_send_rt(ch, val); }
 # Non-blocking send. Contract is IDENTICAL on all backends:

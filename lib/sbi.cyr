@@ -1,0 +1,103 @@
+# sbi.cyr — the firmware calls of a riscv64 kernel image: a console, power off and restart, and what the firmware
+# passed at the start. They are the RISC-V Supervisor Binary Interface's (SBI).
+# Usage: include "lib/sbi.cyr"
+#        sbi_puts("hello\n"); sbi_shutdown();
+# Includes nothing.
+#
+# For a `kernel;` source, or CYRIUS_KERNEL=1, on riscv64: it runs in supervisor mode with firmware under it (OpenSBI,
+# on QEMU's `virt` machine and on the boards), and has no driver yet. Everywhere else there is no firmware to ask, and
+# every call here answers -2, the SBI's "not supported" (sbi_has 0). A riscv64 Linux program is no exception: there the
+# same instruction would ask Linux, which has calls of its own under these numbers. CHANGELOG [6.8.4]
+
+# What the firmware had in a0 and a1 at the image's first instruction. ⛔ A COMPILER CONTRACT ON THESE NAMES: a kernel
+# image's entry stores them before anything of the program runs (`EKERNEL_START`, src/backend/riscv64/emit.cyr). A -2
+# that is still there says that no firmware started this program: no core has that number. Never write them.
+# ⛔ They are arrays of one because an array's values are in the image and no code stores them. A plain `var` below the
+# program's first statement is stored when the program gets there: with this file included that low, the -2 came back
+# and the image printed nothing.
+var _sbi_a0: i64[1] = {0 - 2};
+var _sbi_a1: i64[1];
+
+# The number of the hart (the core) the image runs on. Not always 0: the firmware picks it. -2 outside a kernel image.
+fn sbi_boot_hart(): i64 { return _sbi_a0[0]; }
+# The address of the device tree the firmware passed (it is big-endian and begins with 0xD00DFEED), or 0.
+fn sbi_boot_dtb(): i64 { return _sbi_a1[0]; }
+
+# The call itself: extension `ext`, function `fid`, three arguments. The answer is the error; the value goes to `out`
+# when that is not 0. The firmware keeps every register but a0 and a1.
+#ifdef CYRIUS_ARCH_RISCV64
+#naked
+fn _sbi_ecall(ext, fid, x0, x1, x2, out): i64 {
+    asm {
+        0x93; 0x08; 0x05; 0x00;    # mv a7, a0
+        0x13; 0x88; 0x05; 0x00;    # mv a6, a1
+        0x13; 0x05; 0x06; 0x00;    # mv a0, a2
+        0x93; 0x85; 0x06; 0x00;    # mv a1, a3
+        0x13; 0x06; 0x07; 0x00;    # mv a2, a4
+        0x73; 0x00; 0x00; 0x00;    # ecall
+        0x63; 0x84; 0x07; 0x00;    # beqz a5, 1f
+        0x23; 0xB0; 0xB7; 0x00;    # sd a1, 0(a5)
+        0x67; 0x80; 0x00; 0x00;    # 1: ret
+    }
+}
+#else
+# No other architecture has this firmware.
+fn _sbi_ecall(ext, fid, x0, x1, x2, out): i64 { return 0 - 2; }
+#endif
+fn _sbi_ask(ext, fid, x0, x1, x2, out): i64 {
+    if (_sbi_a0[0] == 0 - 2) { return 0 - 2; }
+    return _sbi_ecall(ext, fid, x0, x1, x2, out);
+}
+
+# Function `fid` of extension `ext` with three arguments: 0, or the SBI's negative error (-2: there is no such call).
+# The old calls, extensions 0 to 8, have no `fid` and answer in their own way: 2 is the next byte typed, or -1.
+fn sbi_call(ext, fid, x0, x1, x2): i64 { return _sbi_ask(ext, fid, x0, x1, x2, 0); }
+# 1 when the firmware has extension `ext`, else 0.
+fn sbi_has(ext): i64 {
+    var v = 0;
+    if (_sbi_ask(0x10, 3, ext, 0, 0, &v) != 0) { return 0; }   # the base extension's probe
+    if (v != 0) { return 1; }
+    return 0;
+}
+
+const _SBI_DBCN = 0x4442434E;   # "DBCN", the debug console extension
+const _SBI_SRST = 0x53525354;   # "SRST", the system reset extension
+
+# The debug console extension: 0 not asked for yet, 1 the firmware has it, 2 it has not.
+var _sbi_dbcn = 0;
+
+# The low byte of `c` to the firmware's console: 0, or an error. It goes through the debug console extension. A
+# firmware without that one (it came with SBI 2.0), or one that refuses the byte, is asked by the old console call. The
+# old one is optional since SBI 0.2, so a firmware may have neither: then nothing is printed and the answer is an error.
+fn sbi_putc(c): i64 {
+    if (_sbi_dbcn == 0) { _sbi_dbcn = 2 - sbi_has(_SBI_DBCN); }
+    if (_sbi_dbcn == 1) { if (sbi_call(_SBI_DBCN, 2, c & 255, 0, 0) == 0) { return 0; } }
+    return sbi_call(1, 0, c & 255, 0, 0);
+}
+# The `n` bytes at `p` to the console: 0, or the error of the first byte that did not go out.
+fn sbi_write(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var e = sbi_putc(load8(p + i));
+        if (e != 0) { return e; }
+        i = i + 1;
+    }
+    return 0;
+}
+# The NUL-terminated string `s` to the console: as sbi_write.
+fn sbi_puts(s: cstring): i64 {
+    var n = 0;
+    while (load8(s + n) != 0) { n = n + 1; }
+    return sbi_write(s, n);
+}
+
+# The machine off. It does not come back when it works; the answer is the error. A firmware without the system reset
+# extension is asked by the old shutdown call. Where the firmware cannot power its machine off, that call does not come
+# back either: OpenSBI stops the core and the machine stays on. So nothing that must still run goes behind this one.
+fn sbi_shutdown(): i64 {
+    if (sbi_has(_SBI_SRST) == 1) { return sbi_call(_SBI_SRST, 0, 0, 0, 0); }
+    return sbi_call(8, 0, 0, 0, 0);
+}
+# The machine started again (a cold reboot). It does not come back when it works; the answer is the error. No old call
+# does this.
+fn sbi_reboot(): i64 { return sbi_call(_SBI_SRST, 0, 1, 0, 0); }

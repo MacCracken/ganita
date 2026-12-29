@@ -325,13 +325,11 @@ fn _ganita_mat_mul_into(a, b, c, transposed): i64 {
     var m = ganita_mat_rows(a);
     var k = ganita_mat_cols(a);
     var n = ganita_mat_cols(b);
-    var c_step = 8;
-    if (transposed == 1) { c_step = m * 8; }
+    var c_step = if (transposed == 1) { m * 8 } else { 8 };
     var i = 0;
     while (i < m) {
         var a_row = a + 16 + i * k * 8;
-        var cp = c + 16 + i * n * 8;
-        if (transposed == 1) { cp = c + 16 + i * 8; }
+        var cp = c + 16 + if (transposed == 1) { i * 8 } else { i * n * 8 };
         var j = 0;
         while (j < n) {
             var sum = f64_from(0);

@@ -35,7 +35,7 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
       and names the call.
 - [x] **Test coverage adequate for the surface area** (1.3.2) — `cyrius coverage` reports 100 %
       (192/192), and counted on word boundaries with every private helper included the repo is at
-      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0, 286/286 at 1.4.1; CI's floor is 100). The
+      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0, 286/286 at 1.4.1, 343/343 at 1.6.0; CI's floor is 100). The
       last nine helpers reached only through their callers (the pow core's five pieces, three
       older linalg helpers and `_ganita_mat_new_raw`) have direct rows from 1.3.2. The vendored crmath kernels are reported,
       not counted: the tests reach them through the 34 public `_cr` names, and their evidence is
@@ -156,6 +156,18 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   errno and writes nothing after it ([ADR 0001](../adr/0001-failure-vocabulary.md)'s 1.5.3 amendment).
   No roadmap item: the defect came from cyrius's review of its folds.
 
+- **1.6.0 — Exact running sums, and the typed idioms (2026-12-29).** Toolchain 6.8.3 → **6.8.6**. The one open
+  filing closed and the 1.6.x line below:
+  - **Exact running sums** ✅ (kiran's filing, no roadmap item): `src/exact_sum.cyr`, three sums that add, take away
+    and compare without any error and round once where they are read
+    ([ADR 0009](../adr/0009-exact-sums-are-fixed-width-integers.md)). Public functions 151 → 170.
+  - **G-13 — `ganita_f32_tanh_fast` typed** ✅: `x: f32`, so a typed f64 is narrowed, not read by its low 32 bits.
+  - **G-19 — `hypot_cr` of an infinity and a signalling NaN** ✅: that NaN quieted, in both formats, as IEEE
+    754-2019 and glibc have it and as 1.5.1 settled for `pow_cr`; plain `hypot` keeps +∞.
+  - **The 6.7.x idioms** ✅: `: bool` on the private `_is_` predicates and on `ganita_mat_is_symmetric` with its
+    alias, and if-expressions in the branches that only chose a value.
+  - **G-7 — decided and announced**: `ganita_f64_tanh` returns `tanh_fast`'s bits from 1.7.0 (the 1.7.x line).
+
 ## 1.4.x — Linear algebra: the range work finished
 
 _Gate: nothing external._ **Done at 1.4.1** (*Shipped* above). The 1.3.1 range work left a known
@@ -188,44 +200,30 @@ form as a filing.
 ## 1.6.x — Typed idioms and the decisions that change bits
 
 _Gate: nothing external, but each item is consumer-visible: announce it one line ahead in the
-CHANGELOG._ Exit criterion: the decisions below are taken and recorded (in ADR 0007 for tanh).
+CHANGELOG._ **Done at 1.6.0** (*Shipped* above): G-13, G-19 and the 6.7.x idioms. Exit criterion, met: the
+decisions are taken and recorded. G-7's is yes: 1.6.0 announces it, and 1.7.0 makes the change.
 
-- **G-13 — type `ganita_f32_tanh_fast`** (F041, deferred at 1.3.1). `x: f32` would change no result
-  for a bit-pattern caller (checked at all 2^32 patterns), and a typed f64 argument would be
-  narrowed, as `ganita_f32_tanh_cr` narrows it, instead of read by its low 32 bits. What it costs:
-  an integer literal in an f32 slot draws a compiler warning, so a consumer's literal call starts
-  to warn (in `tests/ganita.tcyr`, tanh_fast of −0 moves into a variable; its +inf pattern draws none
-  from cyrius 6.7.23), the
-  assertion that pins the low-32-bit read flips to 0x3F22991F (RN32(tanh 0.75)), and ADR 0006,
-  ADR 0007's 1.3.1 amendment, the `src/crmath_api.cyr` header and the function's doc change with
-  it. The binary64 form stays untyped: typing it would make an untyped caller's
-  `var y = ganita_f64_tanh_fast(x)` an f64 binding.
-- **G-7 — route `ganita_f64_tanh` through `ganita_f64_tanh_fast`?** The opt-in form is more accurate
-  (at most 1.35 ulp, an error bound, against tanh's 2.18) as well as faster, but adopting it
-  changes every tanh bit for every consumer ([ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). A
-  decision, not a defect; undecided at 1.3.2.
-- **G-19 — `hypot_cr` of an infinity and a signalling NaN** (1.5.2). Both formats give +∞ there, as
-  documented and pinned since 1.3.1. IEEE 754-2019 §9.2.1 gives +∞ beside a quiet NaN only, and a
-  quiet NaN beside a signalling one, as glibc's `hypot` does and as 1.5.1 settled for `pow_cr`.
-  Following it takes a test for a signalling operand under an infinite result in both wrappers (the
-  binary32 one on its 32-bit pattern, before widening), the four pinned rows and `mpfr_ref.py`;
-  plain `hypot` stays on C Annex F.
-- **The rest of the 6.7.x idioms, each only where it makes the code clearer.** The `const` half
-  shipped in 1.3.1 (ganita's own 71 private knobs and `GANITA_MAT_MAX_ELEMS`) and 1.3.2 (G-14: the
-  57 vendored scalars). The writable top-level globals left in `src/*.cyr`, besides the two entry
-  files' `var r = main();`, are `LINALG_EPS`, the caller's tolerance (a `var` by design), and 12 in
-  the generated crmath files: the 3 typed `_GCR_CR_INVLN2_*: f64` scalars (a const takes no type
-  annotation), the 8 tables (a const has no storage, and the kernels read every table through its
-  address) and impetus's run-time counter (*Upstream*). Still open: `: bool` on the private `_is_`
-  predicates (`_gn_is_inf`, `_gn_is_nan_pat`, `_linalg_is_nan`) and if-expressions in the
-  select-a-value branches; and `: bool` on `ganita_mat_is_symmetric` and its `mat_is_symmetric`
-  alias, where a public name changes kind.
+What 1.6.0 left as it is, on purpose: a branch whose arms are of two kinds for the compiler (an f64
+builtin's result and a function's i64) stays an if statement, and the tests that are not named `_is_`
+(`ganita_mat_eq`, the f32 comparators, `_linalg_all_finite`) stay `i64`. Whether the public ones among
+them should be `bool`s too is a question for the freeze (G-3's line).
 
 ## 1.7.x — The correctly rounded tier grows
 
 _Gate: room in the generated suite; a sibling's tag for anything vendored._ Exit criterion: every
 `ganita_f64_*` transcendental with a domain worth rounding correctly has a `_cr` twin in both
 formats.
+
+- **G-7 — `ganita_f64_tanh` returns `ganita_f64_tanh_fast`'s bits: first, in 1.7.0** (decided 2026-12-29,
+  announced in 1.6.0; [ADR 0007](../adr/0007-tanh-fast-is-opt-in.md)). attn11 and rupantara, which must
+  agree bit for bit, move together. What it touches, checked at 1.6.0:
+  - `src/math_advanced.cyr` comes before `src/crmath_api.cyr`, which the compiler allows (a function may
+    call one defined later), but a file that includes `math_advanced` without the three crmath files can no
+    longer call tanh. Two examples and seven archived repros include it so, and the suites do not.
+  - The tests that hold tanh to its old bound, its doc comment and `ganita_f32_tanh`'s, Known gap 1 of
+    [`state.md`](state.md), and the fuzz digests of every target.
+  - `ganita_f32_tanh`'s bits should not move: compare all 2^32 arguments then (1.6.0 sampled 35 million).
+  - cyrius's own suites have one tanh row, within a tolerance.
 
 - **G-6 — the correctly rounded tier's gaps** (1.3.0). atan closed in 1.3.1. No correctly rounded
   acosh yet (asin, which no sibling had either, is ganita's own in 1.3.0, from kimiya's acos
@@ -254,7 +252,7 @@ release is additive.
 - **Special functions** — in scope, arriving when a second consumer needs them (*Scope decisions*
   below). They would take a 1.N.x line of their own, after 1.7.x's correctly rounded primitives.
 - **G-5 — `_f64_rem_pio2` is a stdlib-private dependency**
-  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.3 pin, and
+  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.6 pin, and
   cyrius's roadmap (*Constraints on any fold release*) names it among the internals it must not make
   `private`. If cyrius ever restricts it, ganita needs a public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
   `F64_*` constants (*Upstream*).
@@ -263,7 +261,7 @@ release is additive.
 ## Upstream
 
 Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3.1 audit report
-(appendix). Re-checked on cyrius 6.8.3 at 1.5.3: the typed f32 → f64 boundary and the re-fold are
+(appendix). Re-checked on cyrius 6.8.6 at 1.6.0: the typed f32 → f64 boundary and the re-fold are
 done, and the constants are part of an open cyrius issue. impetus's two were not filed at 1.5.2, and
 were not looked at again.
 
@@ -285,10 +283,10 @@ were not looked at again.
   and, on aarch64, the exp, ln, log2, exp2 and atan polyfills. A consumer that writes one still
   moves ganita's results there, although math_advanced's own reads are private consts from 1.3.1.
   The fix is stdlib's: make them `const`, or have its kernels read private copies. Still `var`s at
-  6.8.3, where F64_HALF = 0.25 moves `f64_cos(0.5)` itself. cyrius has the open issue
+  6.8.6 (at 6.8.3 F64_HALF = 0.25 moved `f64_cos(0.5)` itself). cyrius has the open issue
   `2026-10-08-lib-public-constants-const-migration`, placed in its roadmap.
 - ~~**cyrius — re-fold ganita.**~~ **Done**: cyrius 6.7.19 to 6.7.21 carry 1.5.0, 6.7.22 to 6.8.0
-  carry 1.5.1 and 6.8.1 to 6.8.3 carry 1.5.2, `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
+  carry 1.5.1, 6.8.1 to 6.8.3 carry 1.5.2 and 6.8.4 to 6.8.6 carry 1.5.3, `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
   that needs one its toolchain does not carry yet vendors `dist/ganita.cyr` and leaves `ganita` out
   of `[deps].stdlib` (README, *Consuming*).
 
@@ -319,7 +317,15 @@ Deliberately not in ganita, so that nobody adds them by accident:
 
 ---
 
-## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0; at 1.5.3: → 6.8.3)
+## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0; at 1.5.3: → 6.8.3; at 1.6.0: → 6.8.6)
+
+**1.6.0 moved it to `cyrius = "6.8.6"`** by the same sequence, before any other change: the pin, then
+`cyrius lib sync --full --relock` (129 files, byte-identical to the 6.8.6 snapshot, whose `lib/` and
+binaries equal the signed release tarball's: 60 changed against 6.8.3, and `sbi.cyr`, `thread_chan.cyr`
+and `utf16.cyr` new) and `cyrius deps --verify`. 1.5.3's own source was green on it as it stood, with
+the same fuzz digest and no new warning. 6.8.6 leaves dead code out of every program it builds, so the
+smoke is 12,792 bytes, and refuses a pointer to one struct where another's is stored, which ganita,
+with no struct before 1.6.0, never did. `_f64_rem_pio2` is still a plain `fn` (G-5).
 
 **1.5.3 moved it to `cyrius = "6.8.3"`** by the same sequence, before any other change: the pin, then
 `cyrius lib sync --full --relock` (126 files, byte-identical to the 6.8.3 snapshot, which equals the

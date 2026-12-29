@@ -211,6 +211,9 @@ enum SysNr {
 
     # Signals + sync primitives
     SYS_RT_SIGPROCMASK = 135;
+    SYS_RT_SIGPENDING = 136;
+    # 6.8.6 — the x86 number: native 137 is the source of the statfs row (137→43). CHANGELOG [6.8.6]
+    SYS_RT_SIGTIMEDWAIT = 128;  # x86 rt_sigtimedwait → ESYSXLAT 128→137
     SYS_FUTEX = 98;
     # v6.5.36 — PRIVATE ALIAS, same collision as SYS_PPOLL above: ESYSXLAT rewrites
     # 74 (x86 fsync) → 82, so a native 74 made sys_signalfd() issue fsync(2).
@@ -711,12 +714,8 @@ fn sys_stat(path, buf): i64 {
     return syscall(SYS_NEWFSTATAT, AT_FDCWD, path, buf, 0);
 }
 
-# Duplicate fd oldfd to newfd. Translates to dup3(oldfd, newfd, 0) on Linux.
-# The self-dup is the one case dup3 is not dup2: dup3(fd, fd, 0) refuses with -EINVAL by design,
-# where dup2(fd, fd) answers fd when it is open and -EBADF when it is not — x86_64 Linux's and
-# macOS's answer. So `oldfd == newfd` asks fcntl(F_GETFD) whether the fd is open instead, as
-# musl's dup2 does where there is no dup2 syscall (glibc asks F_GETFL; both fail only with
-# EBADF). CHANGELOG [6.7.15]
+# Duplicate fd oldfd to newfd. On Linux dup3(oldfd, newfd, 0), and the self-dup by fcntl:
+# _lc_dup2_by_dup3 (lib/syscalls_linux_common.cyr) has the why. CHANGELOG [6.7.15]
 # ⚠ On arm64-macOS it issues the x86 dup2 number 33 (ESYSXLAT routes 33 → BSD dup2 90):
 # Darwin has no dup3, and the Mach-O arm deliberately has no 24 row — the one it had
 # (24 → 90) silently dropped dup3's flags, so dup3(…, O_CLOEXEC) left FD_CLOEXEC clear.
@@ -726,11 +725,7 @@ fn sys_dup2(oldfd, newfd): i64 {
     return syscall(33, oldfd, newfd);
     #endif
     #ifndef CYRIUS_TARGET_MACOS
-    if (oldfd == newfd) {
-        if (sys_fcntl(oldfd, 1, 0) < 0) { return 0 - 9; }   # F_GETFD; EBADF: not open
-        return oldfd;
-    }
-    return syscall(SYS_DUP3, oldfd, newfd, 0);
+    return _lc_dup2_by_dup3(oldfd, newfd);
     #endif
 }
 
@@ -881,27 +876,13 @@ fn sys_pause(): i64 {
 # sys_reboot also in lib/syscalls_linux_common.cyr at v5.11.20.
 
 # Signal operations
-fn sigset_new(): i64 {
-    var set = alloc(8);
-    if (set == 0) { return 0; }
-    store64(set, 0);
-    return set;
-}
+fn sigset_new(): i64 { return _lc_sigset_new(); }
 
 # sigset_add syscall wrapper.
-fn sigset_add(set, signum): i64 {
-    var mask = load64(set);
-    mask = mask | (1 << (signum - 1));
-    store64(set, mask);
-    return 0;
-}
+fn sigset_add(set, signum): i64 { return _lc_sigset_add(set, signum); }
 
 # sigset_has syscall wrapper.
-fn sigset_has(set, signum): i64 {
-    var mask = load64(set);
-    if ((mask & (1 << (signum - 1))) != 0) { return 1; }
-    return 0;
-}
+fn sigset_has(set, signum): i64 { return _lc_sigset_has(set, signum); }
 
 # sys_sigprocmask / sys_signalfd / sys_epoll_create moved to
 # lib/syscalls_linux_common.cyr at v5.11.20.
@@ -910,11 +891,7 @@ fn sigset_has(set, signum): i64 {
 # has EPOLL_PACKED → data @4), aarch64 leaves the struct unpacked, so the u64 aligns
 # to offset 8. Filled by epoll_event_set, which lib/async.cyr's registrations call too. (v6.4.42)
 # Returns the event, or 0 when the allocation fails.
-fn epoll_event_new(events, data): i64 {
-    var ev = alloc(16);
-    if (ev == 0) { return 0; }
-    return epoll_event_set(ev, events, data);
-}
+fn epoll_event_new(events, data): i64 { return _lc_epoll_event_new(events, data); }
 
 # The size of one epoll_event on aarch64 — the array stride sys_epoll_wait writes at. The struct
 # is not packed here, so the u64 data aligns to offset 8: 16 bytes (12 on x86_64, which packs
@@ -963,25 +940,12 @@ fn sys_epoll_wait(epfd, events, maxevents, timeout): i64 {
 # sys_timerfd_create moved to lib/syscalls_linux_common.cyr at v5.11.20.
 
 # itimerspec: { interval: {sec, nsec}, value: {sec, nsec} } = 32 bytes
-fn timerspec_new(interval_sec, initial_sec): i64 {
-    var ts = alloc(32);
-    if (ts == 0) { return 0; }
-    store64(ts, interval_sec);
-    store64(ts + 8, 0);
-    store64(ts + 16, initial_sec);
-    store64(ts + 24, 0);
-    return ts;
-}
+fn timerspec_new(interval_sec, initial_sec): i64 { return _lc_timerspec_new(interval_sec, initial_sec); }
 
 # sys_timerfd_settime moved to lib/syscalls_linux_common.cyr at v5.11.20.
 
 # timerfd_drain syscall wrapper.
-fn timerfd_drain(fd): i64 {
-    var buf[8];
-    var n = sys_read(fd, &buf, 8);
-    if (n == 8) { return load64(&buf); }
-    return 0;
-}
+fn timerfd_drain(fd): i64 { return _lc_timerfd_drain(fd); }
 
 # Utility
 fn is_err(ret): i64 {

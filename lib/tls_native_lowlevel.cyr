@@ -28,9 +28,6 @@ fn _tn_be32_w(p, v): i64 {
     store8(p + 3,  v        & 0xFF);
     return 4;
 }
-fn _tn_be32_r(p): i64 {
-    return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3);
-}
 fn _tn_be64_w(p, v): i64 {
     store8(p,     (v >> 56) & 0xFF);
     store8(p + 1, (v >> 48) & 0xFF);

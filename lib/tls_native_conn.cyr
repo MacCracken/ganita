@@ -859,14 +859,6 @@ fn _tn_can_poll(): i64 {
 var _TN_NB_NOT_SOCK = 0 - 4096;
 
 #ifdef CYRIUS_TARGET_WIN
-# The calling thread's last Winsock error, negated; never 0 (cf. lib/net.cyr's _net_wsa_err —
-# tls_native does not include net.cyr).
-fn _tn_win_sockerr(): i64 {
-    var e = syscall(0xF024) & 0xFFFFFFFF;          # WSAGetLastError
-    if (e == 0) { return 0 - 1; }
-    return 0 - e;
-}
-
 # 1 when socket `fd` has its receive (`wr` 0: SO_RCVTIMEO, 0x1006) or send (`wr` 1: SO_SNDTIMEO,
 # 0x1005) timeout armed — ws2_32 getsockopt (the 0xF026 reroute, SOL_SOCKET 0xFFFF; a DWORD of
 # milliseconds, as lib/net.cyr's _net_get_timeo reads it) gives a non-zero value — else 0, a read
@@ -908,7 +900,7 @@ fn _tn_os_read(fd, buf, n): i64 {
     if (len > 0x7FFFFFFF) { len = 0x7FFFFFFF; }       # recv takes an int length
     var r = syscall(0xF048, fd, buf, len, 0);        # recv
     if (r >= 0) { return r; }
-    var e = _tn_win_sockerr();
+    var e = _sw_wsa_err();
     if (_tn_is_notsock(e) == 1) { return sys_read(fd, buf, n); }    # a pipe / file HANDLE
     return e;
     #endif
@@ -926,7 +918,7 @@ fn _tn_os_write(fd, buf, n): i64 {
     # Refused, it is asked again for half, down to 64 KiB (_win_send_nobufs). CHANGELOG [6.8.0]
     var w = _win_send_nobufs(fd, buf, n);    # send
     if (w >= 0) { return w; }
-    var e = _tn_win_sockerr();
+    var e = _sw_wsa_err();
     if (_tn_is_notsock(e) == 1) { return sys_write(fd, buf, n); }   # a pipe / file HANDLE
     return e;
     #endif
@@ -1154,7 +1146,7 @@ fn _tn_nb_on(fd): i64 {
     var v[8];
     store64(&v, 1);
     if (syscall(0xF049, fd, 0x8004667E, &v) == 0) { return 0; }   # FIONBIO
-    var e = _tn_win_sockerr();
+    var e = _sw_wsa_err();
     # wine answers WSAEOPNOTSUPP (10045) for a HANDLE that is no socket, Windows WSAENOTSOCK; no socket
     # refuses FIONBIO with it. So a file under a deadline was TLS_ERR_IO there. CHANGELOG [6.7.22]
     if (((0 - e) & 0xFFFFFFFF) == 10045) { return 0 - 10038; }

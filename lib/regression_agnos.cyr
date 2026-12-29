@@ -2,7 +2,7 @@
 # Usage: included by lib/regression.cyr under #ifdef CYRIUS_TARGET_AGNOS.
 # Requires: the agnos syscall peer (its _agnos_blob_* / _agnos_wait_poll / _agnos_kill_reap child
 # helpers and the _agnos_dl_* deadline), string.cyr (memcpy), io.cyr (file_open), and
-# regression.cyr's SHARED deadline knobs, deadline-kill counters and _regression_store_status —
+# regression.cyr's SHARED deadline knobs and deadline-kill counters —
 # all of which regression.cyr defines BEFORE it includes this file.
 #
 # ⭐ THE VERBS RUN REAL CHILDREN (6.6.10). They were v6.2.7 constant stubs — "not run" — although
@@ -50,7 +50,7 @@
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/io.cyr"
-# The shared deadline knobs, counters and _regression_store_status. Through lib/regression.cyr
+# The shared deadline knobs and counters. Through lib/regression.cyr
 # (the normal way in) this include is already open and is skipped; included ALONE, it pulls them
 # in BEFORE the code below, which is what keeps this module self-sufficient.
 include "lib/regression.cyr"
@@ -282,7 +282,7 @@ fn _rga_run_discard(bin, arg, envp, timeout_ms): i64 {
 }
 
 # Run `bin [arg]` capturing stdout (and stderr too when `merge` is 1; otherwise stderr is drained
-# and discarded) into `buf`, and store how it ended in `status_out` (_regression_store_status).
+# and discarded) into `buf`, and store how it ended in `status_out` (_io_store_status).
 # Returns the bytes captured; 0 with [-1, 0] when nothing could be spawned.
 fn _rga_run_capture(bin, arg, buf, buflen, envp, status_out, merge): i64 {
     store64(status_out, 0 - 1);
@@ -296,7 +296,7 @@ fn _rga_run_capture(bin, arg, buf, buflen, envp, status_out, merge): i64 {
     if (buflen > 0) { store64(&j + 56, buflen); }
     var st[8];
     var reaped = _rga_finish(&j, _regression_timeout_ms(), &st);
-    _regression_store_status(status_out, reaped, load64(&st));
+    _io_store_status(status_out, reaped, load64(&st));
     return load64(&j + 64);
 }
 #endif

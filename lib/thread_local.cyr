@@ -120,17 +120,6 @@ fn _tlocal_bad_slot(): i64 {
     return 0;
 }
 
-# `n` zeroed bytes for slot blocks: a private anonymous mapping, 0 when refused. Never alloc():
-# alloc_reset() zeroes the bump heap and issues it again while the thread register (or
-# TlsGetValue) still names the block, so a slot read the program's next allocation and a store to
-# it wrote there (issues/2026-12-10-sigil-thread-local-block-does-not-survive-alloc-reset). The
-# heap's single-allocation bound, ALLOC_MAX, still applies, as it did to the heap block.
-# CHANGELOG [6.7.19]
-fn _tlocal_map(n): i64 {
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
-}
-
 # The thread machinery's small blocks: `n` zeroed bytes, 16-aligned, carved from private mappings
 # of _TLOCAL_SLAB bytes. The slab frees nothing; its users hand a block from one thread to the next
 # instead (the pool below, and arm64 macOS's registry entries, which keep theirs), so it grows with
@@ -638,8 +627,10 @@ fn _tlocal_install(tls): i64 {
 # thread. Worker threads spawned via `thread_create` get a block
 # installed automatically by CLONE_SETTLS, so they do NOT need to
 # call this. Returns 1 on success, 0 on failure.
-# The block is a private mapping (`_tlocal_map`), so its slots survive alloc_reset(). A second
-# call installs a fresh zeroed block (the old one is abandoned, as before). CHANGELOG [6.7.19]
+# The block is a private mapping (_mmap_anon_upto, lib/mmap.cyr), never alloc(): alloc_reset() zeroes the bump heap and
+# issues it again while the thread register (or TlsGetValue) still names the block, so a slot read the program's next
+# allocation and a store to it wrote there (issues/2026-12-10-sigil-thread-local-block-does-not-survive-alloc-reset).
+# A second call installs a fresh zeroed block (the old one is abandoned, as before). CHANGELOG [6.7.19]
 fn thread_local_init(): i64 {
     #ifdef CYRIUS_TARGET_MACOS
     return 1;     # process-global _tlocal_macos is zero-init .bss; nothing to install
@@ -654,7 +645,7 @@ fn thread_local_init(): i64 {
     # Foreign host (glibc) owns %fs — do NOT arch_prctl-clobber it; the
     # fallback array is zero-init and ready. See thread_local_use_foreign_tls.
     if (_tlocal_foreign == 1) { return 1; }
-    var tls = _tlocal_map(TLOCAL_BLOCK_SIZE);     # zero-filled
+    var tls = _mmap_anon_upto(TLOCAL_BLOCK_SIZE, ALLOC_MAX);     # zero-filled
     if (tls == 0) { return 0; }
     var rc = _tlocal_install(tls);
     if (rc != 0) {

@@ -93,6 +93,9 @@ fn alloc_init(): i64 {
     _heap_base = base;
     _heap_end = base + _WIN_HEAP_SIZE;
     _heap_ptr = base;
+    #ifdef CYRIUS_POISON
+    _poison_cur = base;
+    #endif
     return base;
 }
 
@@ -121,10 +124,16 @@ fn _win_spill(size): i64 {
     if (size > _WIN_HEAP_GRAIN) {
         var big = syscall(9, 0, size, 3, 0x22, 0 - 1, 0);
         if (big <= 0) { return 0; }
+        #ifdef CYRIUS_POISON
+        _poison_left(big, big + size, big);
+        #endif
         return big;
     }
     var base = syscall(9, 0, _WIN_HEAP_GRAIN, 3, 0x22, 0 - 1, 0);
     if (base <= 0) { return 0; }
+    #ifdef CYRIUS_POISON
+    if (_heap_spill_base != 0) { _poison_left(_heap_spill_base, _heap_spill_end, _heap_spill_base); }
+    #endif
     _heap_spill_base = base;
     _heap_spill_ptr = base + size;
     _heap_spill_end = base + _WIN_HEAP_GRAIN;
@@ -156,7 +165,13 @@ fn alloc(size): i64 {
         _heap_ptr = ptr + size;
     } else {
         ptr = _win_spill(size);
-        if (ptr == 0) { _alloc_lock_release(); return 0; }
+        if (ptr == 0) {
+            _alloc_lock_release();
+            #ifdef CYRIUS_POISON
+            if (_poison_give_back(size) == 1) { return alloc(pz_req); }
+            #endif
+            return 0;
+        }
     }
     _heap_used = _heap_used + size;
     #ifdef CYRIUS_POISON
@@ -211,9 +226,32 @@ fn _alloc_top_resize(blk, o8, n8): i64 {
 # Reset the bump pointer back to base. All previously-allocated
 # memory is invalidated (same contract as Linux peer). Locked so a
 # concurrent alloc() can't observe a half-updated bump pointer.
+#
+# With CYRIUS_POISON nothing is issued again: every block is checked and filled, and the heap goes on behind
+# them: in the spill chunk when there is one, for the reservation could not hold the last round.
+# Dropping that chunk, as below, would cost one for each reset once the reservation is used up. See lib/alloc.cyr's
+# twin and lib/poison.cyr's _poison_retire. CHANGELOG [6.8.5]
 fn alloc_reset(): i64 {
     #ifdef CYRIUS_POISON
-    poison_forget_all();     # 6.6.18: every listed block dies here, and its address is re-issued
+    _poison_lock_acquire();              # the outer one, as in _poison_grow_top
+    _alloc_lock_acquire();
+    if (_heap_spill_base != 0) {
+        _poison_moved(_heap_spill_base, _heap_end, _heap_base);
+        _heap_base = _heap_spill_base;
+        _heap_ptr = _heap_spill_ptr;
+        _heap_end = _heap_spill_end;
+        _heap_spill_base = 0;
+        _heap_spill_ptr = 0;
+        _heap_spill_end = 0;
+    }
+    _heap_ptr = _poison_retire(_heap_base, _heap_ptr, _heap_end);
+    _heap_base = _heap_ptr;
+    _heap_used = 0;
+    _poison_hidden = 0;
+    _arena_spare_drop();
+    _alloc_lock_release();
+    _poison_lock_release();
+    return 0;
     #endif
     _alloc_lock_acquire();
     # Scrub the reclaimed span before rewinding so a later alloc() can't read
@@ -230,9 +268,6 @@ fn alloc_reset(): i64 {
     _heap_spill_end = 0;
     _heap_used = 0;
     _arena_spare_drop();     # lib/alloc.cyr: the spare chunks sit in what this re-issues
-    #ifdef CYRIUS_POISON
-    _poison_hidden = 0;
-    #endif
     _alloc_lock_release();
     return 0;
 }

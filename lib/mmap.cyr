@@ -180,3 +180,14 @@ fn mmap_anon(length): i64 {
     if (addr < 0) { return 0; }
     return addr;
 }
+
+# mmap_anon under the heap's own bound: `length` zeroed bytes in a mapping of their own, or 0 when it is over `max` or
+# refused. For what a module keeps past alloc_reset(), or past the reset of a scope: the argument blob, a kill's list of
+# processes, a thread's slots, a library's handle, the environment. Such a block was alloc()'d once, and the reset gave
+# it to the program while the module still used it. The callers pass ALLOC_MAX: a request alloc() would refuse is still
+# refused, and lowering it still refuses every one (this file includes nothing, so it does not name ALLOC_MAX itself).
+# Seven modules had a copy each until 6.8.4. CHANGELOG [6.8.4]
+fn _mmap_anon_upto(length, max): i64 {
+    if (length > max) { return 0; }
+    return mmap_anon(length);
+}

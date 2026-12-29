@@ -43,6 +43,9 @@ Concretely:
     `ganita_mat_dot`'s arrays — carries no length. ganita writes or reads the number of
     elements its doc comment states and cannot tell whether the buffer is that large:
     **the caller guarantees the length**.
+  - An **exact running sum** (1.6.0) is a struct, or any memory of the struct's size
+    (`sizeof(GanitaSum64)`: 280 bytes) that the caller gives by its address. It carries no
+    header: a pointer to less memory is written past.
   - **Out-params must not overlap one another or a scratch buffer.** The functions that
     take more than one refuse an overlap they can see (1.3.1: `ganita_mat_qr` with
     `out_q` over `out_r`, `ganita_mat_svd` with any two of `out_u`, `out_sigma`,
@@ -76,7 +79,7 @@ on its own arguments and its own allocations (the stdlib allocator serialises
   share a held scratch (`ganita_mat_inv_into`'s, or any 1.5.0 `_into` form's), or one out
   matrix, get wrong answers with a success status. Each thread holds its own.
 - **Matrices are not internally locked.** A thread must not write a matrix another
-  thread is reading.
+  thread is reading. The same holds for an exact running sum (1.6.0).
 
 One piece of hidden mutable state exists, outside the linear algebra: the correctly
 rounded tier's hypot slow path, behind `ganita_f64_hypot_cr` and `ganita_f32_hypot_cr`,

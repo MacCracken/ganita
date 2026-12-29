@@ -18,10 +18,14 @@ include "src/matrix.cyr"
 include "src/linalg.cyr"
 include "src/math_advanced.cyr"
 include "src/math_f32.cyr"
+include "src/exact_sum.cyr"
 include "src/crmath_data.cyr"
 include "src/crmath.cyr"
 include "src/crmath_api.cyr"
 include "src/_compat.cyr"
+
+# A clock as a consumer writes one: a sum between two other fields (1.6.0).
+struct TEsClock { rate: f64; t: GanitaSum64; after; }
 
 # --- linalg test helpers ------------------------------------------------
 # Decomposition results are not bit-exact, so these compare within 1e-9.
@@ -4145,7 +4149,8 @@ assert_eq(t_ulps(ganita_f64_tanh_fast(0x3FE3FFFFFFFFFFFF), ganita_f64_tanh_cr(0x
 assert_eq(t_ulps(ganita_f64_tanh_fast(0x3FE4000000000000), ganita_f64_tanh_cr(0x3FE4000000000000)) <= 1, 1,
   "tanh_fast at 0.625 (the exp form)");
 assert_eq(ganita_f32_tanh_fast(0x7F800000), 0x3F800000, "f32 tanh_fast(+inf) = 1");
-assert_eq(ganita_f32_tanh_fast(0x80000000), 0x80000000, "f32 tanh_fast(-0) = -0");
+var TF_NZ = 0x80000000;
+assert_eq(ganita_f32_tanh_fast(TF_NZ), 0x80000000, "f32 tanh_fast(-0) = -0");
 
 test_group("1.3.0 linalg building blocks, called directly");
 # The private helpers behind lu_solve in place, inv_into, qr's overflow guard and eigen_sym's
@@ -6553,12 +6558,37 @@ assert_eq(ganita_f64_hypot_cr(D_SA, D_QA), 0x7FF8000000000BBB, "hypot_cr(sNaN, q
 assert_eq(ganita_f64_hypot_cr(D_SB, D_SA), 0xFFFC000000000DDD, "hypot_cr(-sNaN, sNaN) = x, quieted");
 assert_eq(ganita_f64_hypot_cr(D_QB, D_QA), 0xFFF8000000000123, "hypot_cr(-qNaN, qNaN) = x");
 assert_eq(ganita_f64_hypot_cr(D_ONE, D_SA), 0x7FF8000000000BBB, "hypot_cr(1, sNaN) = y, quieted");
-assert_eq(ganita_f64_hypot_cr(D_INF, D_SA), D_INF, "hypot_cr(+inf, sNaN) = +inf: an infinity still wins");
-assert_eq(ganita_f64_hypot_cr(D_SB, D_INF | 0x8000000000000000), D_INF, "hypot_cr(-sNaN, -inf) = +inf");
+# An infinity wins over a quiet NaN only (IEEE 754-2019 9.2.1; +inf over a signalling one too through 1.5.3, G-19).
+var D_NINF = 0xFFF0000000000000;
+assert_eq(ganita_f64_hypot_cr(D_INF, D_SA), 0x7FF8000000000BBB, "hypot_cr(+inf, sNaN) = that NaN, quieted (1.6.0)");
+assert_eq(ganita_f64_hypot_cr(D_SA, D_INF), 0x7FF8000000000BBB, "hypot_cr(sNaN, +inf): the same");
+assert_eq(ganita_f64_hypot_cr(D_SB, D_NINF), 0xFFFC000000000DDD, "hypot_cr(-sNaN, -inf): that NaN, with its sign");
+assert_eq(ganita_f64_hypot_cr(D_INF, D_QA), D_INF, "hypot_cr(+inf, qNaN) = +inf: an infinity still wins");
+assert_eq(ganita_f64_hypot_cr(D_QB, D_NINF), D_INF, "hypot_cr(-qNaN, -inf) = +inf");
+assert_eq(ganita_f64_hypot_cr(D_NINF, D_ONE), D_INF, "hypot_cr(-inf, 1) = +inf");
+assert_eq(ganita_f64_hypot(D_INF, D_SA), D_INF, "plain hypot(+inf, sNaN) = +inf (C99 Annex F)");
 var D_QF = 0x7FC00AAA;
 var D_SF = 0x7F800BBB;
 assert_eq(ganita_f32_hypot_cr(D_QF, D_SF), 0x7FC00AAA, "f32 hypot_cr(qNaN, sNaN) = x");
 assert_eq(ganita_f32_hypot_cr(D_SF, D_QF), 0x7FC00BBB, "f32 hypot_cr(sNaN, qNaN) = x, quieted");
+var D_FINF = 0x7F800000;
+var D_FNINF = 0xFF800000;
+var D_SF2 = 0xFFA00DDD;
+assert_eq(ganita_f32_hypot_cr(D_FINF, D_SF), 0x7FC00BBB, "f32 hypot_cr(+inf, sNaN) = that NaN, quieted (1.6.0)");
+assert_eq(ganita_f32_hypot_cr(D_SF2, D_FNINF), 0xFFE00DDD, "f32 hypot_cr(-sNaN, -inf): that NaN, with its sign");
+assert_eq(ganita_f32_hypot_cr(D_FNINF, D_QF), D_FINF, "f32 hypot_cr(-inf, qNaN) = +inf");
+assert_eq(ganita_f32_hypot(D_FINF, D_SF), D_FINF, "plain f32 hypot(+inf, sNaN) = +inf (C99 Annex F)");
+
+test_group("is_symmetric is a bool, and reads as 1 or 0 as before (1.6.0)");
+# 1 when both names answer `want` for m, taken as a bool and as a number.
+fn t_sym_bool(m, tol, want: bool): i64 {
+    var a: bool = ganita_mat_is_symmetric(m, tol);
+    var b: bool = mat_is_symmetric(m, tol);
+    return a == want && b == want && ganita_mat_is_symmetric(m, tol) + mat_is_symmetric(m, tol) == 2 * want;
+}
+assert_eq(t_sym_bool(SPD, t_tol(), true), 1, "[[4,2],[2,3]]: true, and 1");
+assert_eq(t_sym_bool(A2, t_tol(), false), 1, "[[4,3],[6,3]]: false, and 0");
+assert_eq(t_sym_bool(0, t_tol(), false), 1, "a null matrix: false");
 
 test_group("the typed tier's boundary: f64 into f32 narrows, f32 into f64 widens (1.3.1, 1.5.2)");
 # src/crmath_api.cyr's CALLING CONVENTION, pinned so that a compiler change in either direction shows here (then
@@ -6570,12 +6600,12 @@ assert_eq(ganita_f32_exp_cr(D_TF64), 0x40077CEE, "a typed f64 into a binary32 _c
 assert_eq(ganita_f64_exp_cr(f32_to(D_TF32)), 0x4000EF9DB467DCF8, "a typed f32 widened with f32_to: RN(e^0.75)");
 assert_eq(ganita_f64_exp_cr(D_TF32), 0x4000EF9DB467DCF8,
   "a typed f32 into a binary64 _cr function is widened: RN(e^0.75), as with f32_to (1 through cyrius 6.7.22)");
-# tanh_fast is untyped in both formats (bit patterns in and out), unlike its _cr twins: both call styles.
+# tanh_fast: the binary64 form is untyped (bit patterns in and out), the binary32 one typed from 1.6.0 (G-13).
 var D_TB = 0x3F400000;
 assert_eq(ganita_f32_tanh_fast(D_TB), 0x3F22991F, "f32 tanh_fast(the bits of 0.75f) = RN32(tanh 0.75)");
 assert_eq(ganita_f32_tanh_fast(D_TF32), 0x3F22991F, "  ... and of a typed f32 0.75: the same");
 assert_eq(ganita_f32_tanh_cr(D_TF64), 0x3F22991F, "f32 tanh_cr narrows a typed f64 0.75");
-assert_eq(ganita_f32_tanh_fast(D_TF64), 0, "  ... f32 tanh_fast reads its low 32 bits (tanh +0): untyped, documented");
+assert_eq(ganita_f32_tanh_fast(D_TF64), 0x3F22991F, "  ... f32 tanh_fast too (it read the low 32 bits before 1.6.0)");
 var D_DB = 0x3FE8000000000000;
 assert_eq(ganita_f64_tanh_fast(D_DB), 0x3FE45323E552F228, "f64 tanh_fast(the bits of 0.75) = RN(tanh 0.75)");
 assert_eq(ganita_f64_tanh_fast(D_TF64), 0x3FE45323E552F228, "  ... and of a typed f64 0.75: the same");
@@ -8016,5 +8046,342 @@ assert_eq(_linalg_tri_pass(P3_L, 8, _LINALG_TRI_ROWS, P3_C, 0, 0, 0, 0, 0, 0, P3
 store64(P3_L, 0x7E70000000000000);
 assert_eq(_linalg_tri_pass(P3_L, 8, _LINALG_TRI_ROWS + 1, P3_C, 0, 0, 0, 0, 0, 0, P3_M, _LINALG_TRI_ROWS), 0 - 1,
   "  ... one row more: -1, nothing written past the record");
+
+test_group("exact running sums: GanitaSum32, GanitaSumProducts, GanitaSum64 (1.6.0)");
+# Filed by kiran (2026-12-29-exact-running-sums). The answers come from exact fractions; scripts/oracle/sum_verify.py
+# checks a million random calls the same way. Every value read is compared by its bits.
+# The bits of an f64.
+fn t_es_b(x: f64): i64 { return load64(&x); }
+
+# 1 when the n words at p are all v.
+fn t_es_all(p, n, v): i64 {
+    for (var i = 0; i < n; i += 1) {
+        if (load64(p + i * 8) != v) { return 0; }
+    }
+    return 1;
+}
+
+# Sets the n words at p to 0 but word k, which is v.
+fn t_es_word(p, n, k, v): i64 {
+    _gsum_zero(p, n);
+    store64(p + k * 8, v);
+    return p;
+}
+
+# The filing's three rows, in binary64: what is added again and again adds up.
+fn t_es_filing(): i64 {
+    var s: GanitaSum64;
+    var plain: f64 = 0.0;
+    var x: f64 = 0.1;
+    assert_eq(ganita_sum64_clear(&s), 0, "sum64_clear: 0");
+    for (var i = 0; i < 10; i += 1) {
+        plain = plain + x;
+        ganita_sum64_add(&s, x);
+    }
+    assert_eq(plain < 1.0, 1, "0.1 ten times: the plain sum stops below 1");
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0x3FF0000000000000, "  ... the exact one reads 1.0");
+    assert_eq(ganita_sum64_cmp(&s, 1.0), 1, "  ... and is past 1, as the f64 0.1 is more than 1/10");
+    ganita_sum64_clear(&s);
+    x = 0x3F7C71C71C71C71C;
+    plain = 0.0;
+    for (var j = 0; j < 518400; j += 1) {
+        plain = plain + x;
+        ganita_sum64_add(&s, x);
+    }
+    assert_eq(t_es_b(plain), 0x40AC1FFFFFFECBC9, "1/144, 518,400 times: the plain sum is 3599.999999964119");
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0x40AC200000000000, "  ... the exact one reads 3600.0");
+    assert_eq(ganita_sum64_cmp(&s, 3600.0), 0 - 1, "  ... and is just below it, as the f64 1/144 is less than 1/144");
+    var n: GanitaSum64;
+    ganita_sum64_clear(&n);
+    assert_eq(ganita_sum64_add_times(&n, x, 518400), 0, "add_times: 0");
+    assert_eq(t_words_eq(&s, &n, 35), 1, "  ... n at once leaves what n additions leave, word for word");
+    var huge: f64 = 0x7E37E43C8800759C;
+    var tiny: f64 = 0x01A56E1FC2F8F359;
+    ganita_sum64_clear(&s);
+    ganita_sum64_add(&s, huge);
+    ganita_sum64_add(&s, 1.0);
+    ganita_sum64_add(&s, tiny);
+    ganita_sum64_sub(&s, huge);
+    ganita_sum64_sub(&s, 1.0);
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0x01A56E1FC2F8F359, "1e300 + 1 + 1e-300 - 1e300 - 1 = 1e-300 (plain: -1)");
+    ganita_sum64_sub(&s, tiny);
+    return assert_eq(t_es_all(&s, 35, 0), 1, "  ... and without the 1e-300 every word is 0");
+}
+
+# The same in binary32, and products.
+fn t_es_f32(): i64 {
+    var s: GanitaSum32;
+    var x: f32 = t_fbits(0x3C888889);
+    var frames = 0;
+    assert_eq(ganita_sum32_clear(&s), 0, "sum32_clear: 0");
+    while (ganita_sum32_cmp(&s, 1.0) < 0 && frames < 100) {
+        ganita_sum32_add(&s, x);
+        frames = frames + 1;
+    }
+    assert_eq(frames, 60, "sum32: a one-second blend at 60 frames a second ends on frame 60");
+    frames = 0;
+    var plain = 0;
+    while (ganita_f32_lt(plain, 0x3F800000) == 1 && frames < 100) {
+        plain = ganita_f32_add(plain, t_fbits(0x3C888889));
+        frames = frames + 1;
+    }
+    assert_eq(frames, 61, "  ... on frame 61 with plain f32 additions");
+    assert_eq(ganita_sum32_f32(&s), 0x3F800000, "  ... it reads 1.0f");
+    assert_eq(t_es_b(ganita_sum32_f64(&s)), 0x3FF000000E000000, "  ... and 1 + 7·2^-27 in binary64, exactly");
+    var p: GanitaSumProducts;
+    assert_eq(ganita_sum_products_clear(&p), 0, "sum_products_clear: 0");
+    for (var i = 0; i < 1000; i += 1) { ganita_sum_products_add(&p, t_fbits(0x3DCCCCCD), t_fbits(0x3F8CCCCD)); }
+    assert_eq(ganita_sum_products_f32(&p), 0x42DC0001, "sum_products: 0.1f·1.1f, 1000 times (plain f32: 0x42DC0041)");
+    assert_eq(t_es_b(ganita_sum_products_f64(&p)), 0x405B800010E00002, "  ... and in binary64");
+    assert_eq(ganita_sum_products_cmp(&p, 110.0), 1, "  ... more than 110");
+    assert_eq(ganita_sum_products_cmp(&p, t_fbits(0x42DC0001)), 0 - 1, "  ... less than the f32 it reads as");
+    for (var j = 0; j < 1000; j += 1) { ganita_sum_products_sub(&p, t_fbits(0x3F8CCCCD), t_fbits(0x3DCCCCCD)); }
+    assert_eq(t_es_all(&p, 10, 0), 1, "  ... taken away, the factors the other way round: every word is 0");
+    ganita_sum_products_add(&p, t_fbits(0x00000001), t_fbits(0x80000001));
+    assert_eq(load64(&p) == 0 - 1 && ganita_sum_products_cmp(&p, 0.0) == 0 - 1, 1,
+      "  ... -2^-298, the smallest product there is, is one unit below 0");
+    assert_eq(ganita_sum_products_f32(&p), 0x80000000, "  ... and reads -0 in binary32");
+    return assert_eq(t_es_b(ganita_sum_products_f64(&p)), 0xAD50000000000000, "  ... and -2^-298 in binary64");
+}
+
+# What is refused, and that it changes nothing.
+fn t_es_refused(): i64 {
+    var s: GanitaSum32;
+    var p: GanitaSumProducts;
+    var d: GanitaSum64;
+    for (var k = 0; k < 6; k += 1) { store64(&s + k * 8, 0 - 1); }
+    for (var k = 0; k < 10; k += 1) { store64(&p + k * 8, 0 - 1); }
+    for (var k = 0; k < 35; k += 1) { store64(&d + k * 8, 0 - 1); }
+    ganita_sum32_clear(&s);
+    ganita_sum_products_clear(&p);
+    ganita_sum64_clear(&d);
+    assert_eq(t_es_all(&s, 6, 0) + t_es_all(&p, 10, 0) + t_es_all(&d, 35, 0), 3, "clear: every word of each sum is 0");
+    ganita_sum32_sub(&s, 1.5);
+    ganita_sum_products_add(&p, 1.5, t_fbits(0xC0000000));
+    ganita_sum64_sub(&d, 1.5);
+    var s0: GanitaSum32 = s;
+    var p0: GanitaSumProducts = p;
+    var d0: GanitaSum64 = d;
+    var bad = 0;
+    for (var i = 0; i < 6; i += 1) {
+        # +inf, -inf, two quiet NaNs and two signalling ones, in both formats
+        var f = 0x7F800000;
+        var w = 0x7FF0000000000000;
+        if (i == 1) { f = 0xFF800000; w = 0xFFF0000000000000; }
+        if (i == 2) { f = 0x7FC00000; w = 0x7FF8000000000000; }
+        if (i == 3) { f = 0xFFC00123; w = 0xFFF8000000000123; }
+        if (i == 4) { f = 0x7F800001; w = 0x7FF0000000000001; }
+        if (i == 5) { f = 0xFF812345; w = 0xFFF0000012345678; }
+        if (ganita_sum32_add(&s, f) != 0 - 2 || ganita_sum32_sub(&s, f) != 0 - 2) { bad = bad + 1; }
+        if (ganita_sum_products_add(&p, f, 0) != 0 - 2) { bad = bad + 1; }
+        if (ganita_sum_products_sub(&p, 0, f) != 0 - 2) { bad = bad + 1; }
+        if (ganita_sum64_add(&d, w) != 0 - 2 || ganita_sum64_sub(&d, w) != 0 - 2) { bad = bad + 1; }
+        if (ganita_sum64_add_times(&d, w, 0) != 0 - 2) { bad = bad + 1; }
+        var c = 0 - 2;
+        if (i == 0) { c = 0 - 1; }
+        if (i == 1) { c = 1; }
+        if (ganita_sum32_cmp(&s, f) != c || ganita_sum_products_cmp(&p, f) != c || ganita_sum64_cmp(&d, w) != c) {
+            bad = bad + 1;
+        }
+    }
+    assert_eq(bad, 0,
+      "sums: an infinity or a NaN is refused, -2; compared, -1 to +inf, 1 to -inf, -2 to a NaN");
+    assert_eq(t_words_eq(&s, &s0, 6) + t_words_eq(&p, &p0, 10) + t_words_eq(&d, &d0, 35), 3,
+      "  ... and none of it changed a word");
+    assert_eq(ganita_sum32_clear(0) + ganita_sum32_add(0, 1.0) + ganita_sum32_sub(0, 1.0) + ganita_sum32_cmp(0, 1.0),
+      0 - 8, "a null GanitaSum32: -2 from each");
+    assert_eq(ganita_sum_products_clear(0) + ganita_sum_products_add(0, 1.0, 1.0)
+      + ganita_sum_products_sub(0, 1.0, 1.0) + ganita_sum_products_cmp(0, 1.0), 0 - 8, "a null GanitaSumProducts: too");
+    assert_eq(ganita_sum64_clear(0) + ganita_sum64_add(0, 1.0) + ganita_sum64_sub(0, 1.0)
+      + ganita_sum64_add_times(0, 1.0, 3) + ganita_sum64_cmp(0, 1.0), 0 - 10, "a null GanitaSum64: too");
+    assert_eq(ganita_sum32_f32(0) == 0x7FC00000 && ganita_sum_products_f32(0) == 0x7FC00000
+      && ganita_sum64_f32(0) == 0x7FC00000, 1, "a null sum reads as a NaN in binary32");
+    return assert_eq(t_es_b(ganita_sum32_f64(0)) == 0x7FF8000000000000
+      && t_es_b(ganita_sum_products_f64(0)) == 0x7FF8000000000000
+      && t_es_b(ganita_sum64_f64(0)) == 0x7FF8000000000000, 1, "  ... and in binary64");
+}
+
+# Rounding where a sum is read: once, ties to even, over the whole range.
+fn t_es_read(): i64 {
+    var s: GanitaSum64;
+    ganita_sum64_clear(&s);
+    ganita_sum64_add(&s, 0x8000000000000000);
+    assert_eq(t_es_all(&s, 35, 0) == 1 && t_es_b(ganita_sum64_f64(&s)) == 0 && ganita_sum64_f32(&s) == 0, 1,
+      "sum64: -0 adds nothing, and a sum of 0 reads +0");
+    # 1 + 2^-24 is the midpoint of 1 and the next f32; 2^-60 more is past it, which a binary64 on the way would lose.
+    ganita_sum64_add(&s, 1.0);
+    ganita_sum64_add(&s, 0x3E70000000000000);
+    assert_eq(ganita_sum64_f32(&s), 0x3F800000, "sum64 read as f32: 1 + 2^-24 is a tie, to the even 1");
+    ganita_sum64_add(&s, 0x3C30000000000000);
+    assert_eq(ganita_sum64_f32(&s), 0x3F800001, "  ... with 2^-60 more, 1 + 2^-23: rounded once");
+    assert_eq(f32_from(ganita_sum64_f64(&s)), 0x3F800000, "  ... where narrowing the binary64 sum gives 1");
+    ganita_sum64_add(&s, 0x3E80000000000000);
+    ganita_sum64_sub(&s, 0x3C30000000000000);
+    assert_eq(ganita_sum64_f32(&s), 0x3F800002, "  ... 1 + 3·2^-24 is a tie too, up to the even one");
+    # The same edge in binary64, with what stands behind the tie in the tie's own word, and below 0.
+    ganita_sum64_clear(&s);
+    ganita_sum64_add(&s, 1.0);
+    ganita_sum64_add(&s, 0x3CA0000000000000);
+    ganita_sum64_add(&s, 0x3C30000000000000);
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0x3FF0000000000001, "sum64: 1 + 2^-53 + 2^-60 is past the tie");
+    ganita_sum64_clear(&s);
+    ganita_sum64_sub(&s, 1.0);
+    ganita_sum64_sub(&s, 0x3CA0000000000000);
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0xBFF0000000000000, "sum64: -(1 + 2^-53) is a tie, to -1");
+    ganita_sum64_sub(&s, t_fbits(1));
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0xBFF0000000000001, "  ... 2^-1074 further from 0, to the next");
+    assert_eq(ganita_sum64_cmp(&s, 0xBFF0000000000000) == 0 - 1 && ganita_sum64_cmp(&s, 0xBFF0000000000001) == 1, 1,
+      "  ... and lies between the two");
+    # The ends of the range.
+    ganita_sum64_clear(&s);
+    ganita_sum64_add(&s, 0x7FEFFFFFFFFFFFFF);
+    assert_eq(ganita_sum64_f32(&s), 0x7F800000, "sum64: DBL_MAX is +inf in binary32");
+    ganita_sum64_add(&s, 0x7C8FFFFFFFFFFFFF);
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0x7FEFFFFFFFFFFFFF, "  ... DBL_MAX + a little less than 2^970: DBL_MAX");
+    ganita_sum64_sub(&s, 0x7C8FFFFFFFFFFFFF);
+    ganita_sum64_add(&s, 0x7C90000000000000);
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 0x7FF0000000000000, "  ... DBL_MAX + 2^970, the midpoint: +inf");
+    assert_eq(ganita_sum64_cmp(&s, 0x7FEFFFFFFFFFFFFF) == 1 && ganita_sum64_cmp(&s, 0x7FF0000000000000) == 0 - 1, 1,
+      "  ... which is past DBL_MAX and still below +inf");
+    ganita_sum64_clear(&s);
+    ganita_sum64_sub(&s, 0x3690000000000000);
+    assert_eq(ganita_sum64_f32(&s), 0x80000000, "sum64: -2^-150 is a tie in binary32, to -0");
+    ganita_sum64_sub(&s, t_fbits(1));
+    assert_eq(ganita_sum64_f32(&s), 0x80000001, "  ... 2^-1074 further from 0, to -2^-149");
+    ganita_sum64_clear(&s);
+    ganita_sum64_add(&s, 1.0);
+    ganita_sum64_add(&s, t_fbits(1));
+    assert_eq(ganita_sum64_cmp(&s, 1.0), 1, "sum64: 1 + 2^-1074 is more than 1");
+    ganita_sum64_clear(&s);
+    ganita_sum64_add(&s, t_fbits(3));
+    assert_eq(t_es_b(ganita_sum64_f64(&s)), 3, "sum64: a subnormal sum reads as it is");
+    var f: GanitaSum32;
+    ganita_sum32_clear(&f);
+    ganita_sum32_add(&f, t_fbits(0x7F7FFFFF));
+    ganita_sum32_add(&f, t_fbits(0x7F7FFFFF));
+    assert_eq(ganita_sum32_f32(&f), 0x7F800000, "sum32: twice FLT_MAX is +inf in binary32");
+    assert_eq(t_es_b(ganita_sum32_f64(&f)), 0x47FFFFFFE0000000, "  ... and exact in binary64");
+    ganita_sum32_sub(&f, t_fbits(0x7F7FFFFF));
+    ganita_sum32_sub(&f, t_fbits(0x7F7FFFFF));
+    ganita_sum32_sub(&f, t_fbits(0x00000001));
+    return assert_eq(ganita_sum32_f32(&f) == 0x80000001 && t_es_b(ganita_sum32_f64(&f)) == 0xB6A0000000000000, 1,
+      "  ... taken away again, and 2^-149 more: -2^-149");
+}
+
+# n at once, and where a sum can live.
+fn t_es_times(): i64 {
+    var s: GanitaSum64;
+    var one: GanitaSum64;
+    var x: f64 = 0xC05EDD2F1A9FBE77;
+    ganita_sum64_clear(&s);
+    ganita_sum64_add_times(&s, x, 0);
+    assert_eq(t_es_all(&s, 35, 0), 1, "add_times: 0 times is nothing");
+    ganita_sum64_add_times(&s, x, 1000);
+    ganita_sum64_add_times(&s, x, 0 - 999);
+    ganita_sum64_clear(&one);
+    ganita_sum64_add(&one, x);
+    assert_eq(t_words_eq(&s, &one, 35), 1, "  ... 1000 times and then -999 times is once");
+    ganita_sum64_clear(&s);
+    ganita_sum64_add_times(&s, x, 0x8000000000000000);
+    ganita_sum64_add_times(&s, x, 0x7FFFFFFFFFFFFFFF);
+    ganita_sum64_add(&s, x);
+    assert_eq(t_es_all(&s, 35, 0), 1, "  ... -2^63, 2^63 - 1 and 1 times are 0 times: every bit of n counts");
+    ganita_sum64_add_times(&s, 0x7FEFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF);
+    assert_eq(load64(&s + 34 * 8) == 0 && load64(&s + 33 * 8) != 0, 1, "  ... DBL_MAX, 2^63 - 1 times: there is room");
+    # 20,000 times that is past 2^2175, the sign bit of the last word but one.
+    for (var k = 1; k < 20000; k += 1) { ganita_sum64_add_times(&s, 0x7FEFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF); }
+    assert_eq(load64(&s + 34 * 8) == 0 && load64(&s + 33 * 8) < 0 && ganita_sum64_cmp(&s, 0.0) == 1, 1,
+      "  ... 20,000 times that: the last word has the sign");
+    var c: TEsClock;
+    c.rate = 0.25;
+    c.after = 77;
+    ganita_sum64_clear(c.t);
+    for (var i = 0; i < 6; i += 1) { ganita_sum64_add(c.t, c.rate); }
+    var d: TEsClock = c;
+    ganita_sum64_add(d.t, c.rate);
+    assert_eq(ganita_sum64_cmp(c.t, 1.5) == 0 && ganita_sum64_cmp(d.t, 1.75) == 0 && c.after == 77, 1,
+      "a sum as a struct's field: copied with it, its neighbour untouched");
+    var h = alloc(sizeof(GanitaSum64));
+    ganita_sum64_clear(h);
+    ganita_sum64_add(h, 0x3FE8000000000000);
+    return assert_eq(ganita_sum64_f32(h), 0x3F400000, "a sum on the heap, by an untyped address and a pattern");
+}
+
+# The helpers, called directly.
+fn t_es_helpers(): i64 {
+    assert_eq(sizeof(GanitaSum32) == 48 && sizeof(GanitaSumProducts) == 80 && sizeof(GanitaSum64) == 280, 1,
+      "sizeof the three sums: 6, 10 and 35 words");
+    var w: i64[35];
+    _gsum_zero(&w, 35);
+    assert_eq(t_es_all(&w, 35, 0), 1, "_gsum_zero: every word");
+    store64(&w, 0 - 1);
+    assert_eq(_gsum_carry(&w, 0, 1) == 1 && w[0] == 0 && _gsum_carry(&w, 0 - 1, 0) == 0 && w[0] == 0 - 1, 1,
+      "_gsum_carry: 2^64 - 1 + 0 + 1 carries, 0 + 2^64 - 1 does not");
+    assert_eq(_gsum_carry(&w, 0 - 1, 1) == 1 && w[0] == 0 - 1, 1, "  ... twice 2^64 - 1 and 1: carries, 2^64 - 1 left");
+    _gsum_put(t_es_word(&w, 35, 0, 0), 6, 0 - 1, 0, 1, 0);
+    assert_eq(w[0] == 0 - 2 && w[1] == 1 && w[2] == 0, 1, "_gsum_put: 64 ones, one place up");
+    _gsum_zero(&w, 35);
+    _gsum_put(&w, 6, 0 - 1, 0 - 1, 191, 0);
+    assert_eq(w[2] == 0x8000000000000000 && w[3] == 0 - 1 && w[4] == 0x7FFFFFFFFFFFFFFF && w[5] == 0, 1,
+      "  ... 128 ones, 191 places up, reach over three words");
+    _gsum_put(&w, 6, 1, 0, 191, 0);
+    assert_eq(t_es_all(&w, 4, 0) == 1 && w[4] == 0x8000000000000000 && w[5] == 0, 1,
+      "  ... and 1 there carries through");
+    _gsum_put(&w, 6, 1, 0, 0, 1);
+    assert_eq(t_es_all(&w, 4, 0 - 1) == 1 && w[4] == 0x7FFFFFFFFFFFFFFF && w[5] == 0, 1, "  ... 1 taken away borrows");
+    # 2^64 against 2^64 - 1, 2^64 and 2^64 + 1, then against their negatives; and -2^64 against its neighbours.
+    t_es_word(&w, 35, 1, 1);
+    assert_eq(_gsum_cmp(&w, 6, 0 - 1, 0, 0) == 1 && _gsum_cmp(&w, 6, 1, 64, 0) == 0
+      && _gsum_cmp(&w, 6, 3, 63, 0) == 0 - 1 && _gsum_cmp(&w, 6, 1, 64, 1) == 1, 1,
+      "_gsum_cmp: 2^64 with 2^64 - 1, itself, 3·2^63 and -2^64");
+    _gsum_put(t_es_word(&w, 35, 0, 0), 6, 1, 0, 64, 1);
+    assert_eq(_gsum_cmp(&w, 6, 0 - 1, 0, 1) == 0 - 1 && _gsum_cmp(&w, 6, 1, 64, 1) == 0
+      && _gsum_cmp(&w, 6, 3, 63, 1) == 1 && _gsum_cmp(&w, 6, 0, 0, 1) == 0 - 1, 1,
+      "  ... -2^64 with 1 - 2^64, itself, -3·2^63 and -0");
+    var top: GanitaSum32;
+    assert_eq(ganita_sum32_cmp(t_es_word(&top, 6, 5, 1), t_fbits(0x7F7FFFFF)) == 1
+      && ganita_sum32_cmp(t_es_word(&top, 6, 5, 0 - 1), t_fbits(0xFF7FFFFF)) == 0 - 1, 1,
+      "  ... and a sum past every binary32 number, by its last word");
+    assert_eq(_gsum_cmp32(&w, 6, 0, t_fbits(0xBF800000)) == 1 && _gsum_cmp32(0, 6, 0, 1.0) == 0 - 2, 1,
+      "_gsum_cmp32: -2^-85 with -1, and a null sum");
+    # -(5·2^64): the words 0, -5, -1, .. and the magnitude 0, 5, 0, ..
+    _gsum_put(t_es_word(&w, 35, 0, 0), 6, 0, 5, 0, 1);
+    assert_eq(w[1] == 0 - 5 && w[2] == 0 - 1 && _gsum_mag(&w, 1, 0 - 1, 0) == 0 && _gsum_mag(&w, 1, 0 - 1, 1) == 5
+      && _gsum_mag(&w, 1, 0 - 1, 2) == 0, 1, "_gsum_mag: the words of |-5·2^64|");
+    assert_eq(_gsum_top_bit(1) == 0 && _gsum_top_bit(0x8000000000000000) == 63 && _gsum_top_bit(0x1FFFFF) == 20, 1,
+      "_gsum_top_bit: 0, 63 and 20");
+    # A sum in its last words, which no program reaches by adding: 6 words of ones but the sign, 2^383 - 1.
+    for (var i = 0; i < 5; i += 1) { w[i] = 0 - 1; }
+    w[5] = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(_gsum_round(&w, 6, 53, 0 - 925, 2045), 0x4E90000000000000, "_gsum_round: (2^383 - 1)·2^-149 is 2^234");
+    t_es_word(&w, 6, 5, 0x7FFFFFFFFFFFFC00);
+    assert_eq(_gsum_round(&w, 6, 53, 0 - 925, 2045), 0x4E8FFFFFFFFFFFFF, "  ... the last 53 bits, as they are");
+    assert_eq(_gsum_f32(&w, 6, 0) == 0x7F800000 && t_es_b(_gsum_f64(&w, 6, 0 - 925)) == 0x4E8FFFFFFFFFFFFF, 1,
+      "_gsum_f32, _gsum_f64: +inf in binary32");
+    t_es_word(&w, 6, 5, 0x8000000000000000);
+    assert_eq(_gsum_f32(&w, 6, 0) == 0xFF800000 && t_es_b(_gsum_f64(&w, 6, 0 - 925)) == 0xCE90000000000000, 1,
+      "  ... and of -2^383, the lowest sum there is: -inf and -2^234");
+    _gsum_zero(&w, 35);
+    assert_eq(_gsum_put32(&w, 10, 149, t_fbits(0x80800000), 1) == 0 && w[2] == 0x0000100000000000 && w[3] == 0, 1,
+      "_gsum_put32: -2^-126 taken away, in units of 2^-298, is 2^172");
+    _gsum_zero(&w, 35);
+    var fmax: f32 = t_fbits(0x7F7FFFFF);
+    assert_eq(_gsum_put_product(&w, fmax, fmax, 0) == 0 && w[8] == 0x000003FFFFF80000
+      && w[7] == 0x0400000000000000 && w[9] == 0, 1,
+      "_gsum_put_product: FLT_MAX squared, (2^24 - 1)^2·2^506");
+    _gsum_zero(&w, 35);
+    assert_eq(_gsum_put64(&w, 0x001FFFFFFFFFFFFF, 0x8000000000000000, 1) == 0 && w[0] == 0x8000000000000000
+      && w[1] == 0xFFF0000000000000 && t_es_all(&w + 16, 33, 0 - 1) == 1, 1,
+      "_gsum_put64: (2^53 - 1)·2^63 taken away: n is unsigned, up to 2^63");
+    return assert_eq(_gsum_cmp_special(0, 0) == 0 - 1 && _gsum_cmp_special(0, 1) == 1
+      && _gsum_cmp_special(1, 1) == 0 - 2, 1, "_gsum_cmp_special: +inf, -inf, NaN");
+}
+
+t_es_filing();
+t_es_f32();
+t_es_refused();
+t_es_read();
+t_es_times();
+t_es_helpers();
 
 var r = assert_summary();

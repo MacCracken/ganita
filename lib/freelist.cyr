@@ -126,8 +126,8 @@ var FL_ARENA_SIZE = 65536;
 # ⚠ A reused block holds what its last owner left, as a size-class block always has: blk+0 is 1 in
 # one (0 in a fresh mapping), which is how fl_calloc knows that it owes the zeroing.
 # ⚠ Poison mode uses the cache in neither direction: there a large block is always its own fresh
-# mapping, of its exact size, and its free always unmaps, so a use after free and an overrun past
-# its last page still fault.
+# mapping, of its exact size, and its free always unmaps, or closes it (CYRIUS_POISON, `_fl_big_wait`),
+# so a use after free and an overrun past its last page still fault.
 const _FL_BIG_MAX = 262144;
 const _FL_BIG_PAGES = 72;          # _FL_BIG_MAX + the 16-byte header: 65 pages, 72 in steps of 8
 const _FL_BIG_BUDGET = 2097152;
@@ -210,12 +210,13 @@ fn fl_init(): i64 {
 # fork copies only the calling thread. A lock another thread holds at that moment stays held
 # in the child, where no thread will ever release it, so the child's first fl_alloc / alloc()
 # spins for ever (bote, 2026-11-02: 13 of 24 children hung). These take EVERY allocator lock
-# before the fork (this file's, the poison core's and alloc()'s, in that order — no path
-# nests any two of them, so no order can deadlock against an allocation) and release them on
-# both sides after it. In the child the forking thread is the only thread, so it may release
-# what it took. Without threads all three are no-ops. They are a superset of lib/alloc.cyr's
-# alloc_fork_prepare / alloc_fork_release: call one pair, never both (the spinlocks are not
-# recursive). CHANGELOG [6.7.19]
+# before the fork (this file's, the poison core's and alloc()'s, in that order, the order in which
+# every path that nests them takes them: with CYRIUS_POISON fl_alloc's refill through
+# _poison_give_back, _poison_grow_top and alloc_reset(); so no order can deadlock against an
+# allocation) and release them on both sides after it. In the child the forking thread is the
+# only thread, so it may release what it took. Without threads all three are no-ops. They are a
+# superset of lib/alloc.cyr's alloc_fork_prepare / alloc_fork_release: call one pair, never both
+# (the spinlocks are not recursive). CHANGELOG [6.7.19]
 
 # Take every allocator lock before a fork made by hand; pair it with fl_fork_release() on both
 # sides of the fork. Returns 0.
@@ -393,6 +394,11 @@ fn _fl_big_evict(pg): i64 {
 # mapping (this one, or one evicted to make room) the kernel refused to release.
 fn _fl_big_give(blk, total): i64 {
     var pg = _fl_big_pages(total);
+    #ifdef CYRIUS_POISON
+    if (_fl_poison == 1) {
+        if (_fl_big_wait(blk, total, _fl_map_len(total), 16) == 1) { return 0; }
+    }
+    #endif
     if (pg == 0 || _fl_poison == 1) { return _fl_unmap(blk, total); }
     if (_threads_active != 0) { _fl_lock_acquire(); }
     var out = _fl_big_evict(pg);
@@ -417,6 +423,120 @@ fn _fl_big_give(blk, total): i64 {
     return r;
 }
 
+#ifdef CYRIUS_POISON
+# In poison mode a freed block waits before its address may be issued again (lib/poison.cyr, "No address gets a second
+# owner"). `blk` is filled, `w` is its word at blk + 8 and `m` a large one's third word in the queue. Returns 1, or 0
+# when there is no queue: the caller goes on as without it.
+fn _fl_wait(blk, w, m): i64 {
+    var e: i64[3];
+    var r = 0;
+    if (_poison_fq == 0) { _fl_queue_map(); }
+    if (_poison_fq_max > 0 && _poison_fq != 0) {
+        r = 1;
+        if (_poison_fq_put(blk, w, m, &e) == 1) { _fl_leave(&e); }
+    }
+    while (_poison_fq_n > _poison_fq_max || _poison_fq_big > _POISON_KEEP) {
+        if (_poison_fq_over(&e) == 1) { _fl_leave(&e); }     # looked at again, under the lock
+    }
+    return r;
+}
+
+# Map the queue. Where the kernel refuses, there is none yet: a freed block goes on its list at once, and the next one
+# asks again.
+fn _fl_queue_map(): i64 {
+    var q = _fl_mmap(_POISON_FQ_BYTES);
+    if (q <= 0) { return 0; }
+    _poison_lock_acquire();
+    if (_poison_fq == 0) { _poison_fq = q; q = 0; }
+    _poison_lock_release();
+    if (q != 0) { syscall(SYS_MUNMAP, q, _POISON_FQ_BYTES); }     # another thread's came first
+    return 0;
+}
+
+# The same for a block of a size class, filled and marked: it takes the place of the oldest one, whose turn it is.
+# Returns the block fl_free puts on its class list now, or 0 for none. The one way through a full queue is written out,
+# for every fl_free of a program under test goes it.
+fn _fl_turn(blk): i64 {
+    if (_threads_active != 0) { _poison_lock_acquire(); }
+    var e = _poison_fq + _poison_fq_at * 24;
+    var w = 0;
+    if (_poison_fq_n == 4096 && _poison_fq_max == 4096) { w = load64(e + 8); }
+    if ((w >> 48) != _FL_ST_QUAR) {        # not full, or a large or a reported block's turn
+        if (_threads_active != 0) { _poison_lock_release(); }
+        if (_fl_wait(blk, load64(blk + 8), 0) == 1) { return 0; }
+        return blk;
+    }
+    var out = load64(e);
+    store64(e, blk);
+    store64(e + 8, load64(blk + 8));
+    _poison_fq_at = (_poison_fq_at + 1) & 4095;
+    if (_threads_active != 0) { _poison_lock_release(); }
+    if (load64(out + 8) == w) { return out; }
+    var was: i64[3];                       # its class word changed: reported, and never issued again
+    store64(&was, out);
+    store64(&was + 8, w);
+    return _fl_leave(&was);
+}
+
+# The wait of the block in the queue's entry `e` is over. One of a size class goes on its class list, where fl_alloc's
+# pop looks at it (6.7.22); one that was reported while it waited, or whose class word changed, is never issued again.
+# A large one is unmapped, looked at first, for nothing can do so later; a closed one stays closed, and its range is
+# remembered for the day the addresses run out.
+fn _fl_leave(e): i64 {
+    var blk = load64(e);
+    var w = load64(e + 8);
+    if ((w >> 48) == _FL_ST_QUAR) {        # with the REPORTED bit set it is not
+        if (load64(blk + 8) == w) {
+            var cls = w & 0xFF;
+            if (_threads_active != 0) { _fl_lock_acquire(); }
+            store64(blk, load64(&_fl_heads + cls * 8));
+            store64(&_fl_heads + cls * 8, blk);
+            if (_threads_active != 0) { _fl_lock_release(); }
+            return 0;
+        }
+    }
+    if (_poison_fq_look(e) == 1) { _fl_poison_viol = _fl_poison_viol + 1; }
+    var len = _poison_fq_len(e);
+    if (len > 0) {
+        if (((load64(e + 16) >> 9) & 1) == 0) {
+            syscall(SYS_MUNMAP, blk, len);
+        } else {
+            _alloc_lock_acquire();
+            _poison_gone_add(blk, blk + len);
+            _alloc_lock_release();
+        }
+    }
+    return 0;
+}
+
+# The kernel refused an arena: every block that waits leaves the queue, for one of the class may be among them, and
+# without the flag that one would have been issued. 1 when there was any.
+fn _fl_all_leave(): i64 {
+    var e: i64[3];
+    var r = 0;
+    while (_poison_fq_out(&e, FL_ARENA_SIZE) == 1) {
+        _fl_leave(&e);
+        r = 1;
+    }
+    return r;
+}
+
+# A freed large block of `total` bytes, mapped at `len`, keeps its address: its pages are closed, or, where the target
+# closes none, it is filled and waits. `u` is the user pointer less `blk`. What the queue counts for it is what its
+# mapping holds, in whole steps of the kernel's. Returns 1, or 0 when there is no queue: the caller unmaps it.
+fn _fl_big_wait(blk, total, len, u): i64 {
+    if (_poison_fq_max == 0) { return _fl_wait(0, 0, 0); }     # 0, once those that still wait have left
+    var w = total | (_FL_ST_KEPT << 48);
+    var g = _poison_map_step();
+    var m = ((len + g - 1) / g * (g / 4096)) << 24;
+    if (_poison_close(blk, len) == 1) { return _fl_wait(blk, w, m | (1 << 9)); }
+    var fill = poison_fill();
+    _poison_set(blk + 16, total - 16, fill);
+    store64(blk + 8, w);
+    return _fl_wait(blk, w, m | fill | (u << 16));
+}
+#endif
+
 # Allocate from arena (bump within mmap'd chunk).
 # ⚠ CALLER MUST HOLD `_fl_lock` — this is R4 (the bump) and R5 (the refill), the two
 # widest windows in the file. The mmap runs inside the lock: peers spin for ~2 µs,
@@ -429,6 +549,11 @@ fn _fl_arena_alloc(bsize): i64 {
     if (_fl_arena_pos + bsize > _fl_arena_end) {
         # Need new arena chunk
         var na = _fl_mmap(FL_ARENA_SIZE);
+        #ifdef CYRIUS_POISON
+        if (na <= 0) {
+            if (_poison_give_back(FL_ARENA_SIZE) == 1) { na = _fl_mmap(FL_ARENA_SIZE); }
+        }
+        #endif
         if (na <= 0) { return 0; }
         _fl_arena = na;
         _fl_arena_pos = na;
@@ -638,6 +763,14 @@ fn _fl_free_poisoned(ptr): i64 {
     }
     var blk = ptr - _FL_PHDR - _POISON_RZ;
     if (_fl_freed_twice(load64(blk + 8), ptr, 0) == 1) { return 0; }
+    #ifdef CYRIUS_POISON
+    var wt = load64(blk + 8);              # a large one that waits, filled (_fl_big_wait): freed twice too
+    if ((wt >> 48) == _FL_ST_KEPT) {
+        _fl_poison_viol = _fl_poison_viol + 1;
+        _poison_report(3, 5, ptr, (wt & 0xFFFFFFFFFFFF) - 16 - _FL_POVH, 0);
+        return 0;
+    }
+    #endif
     _poison_lock_acquire();
     var ok = _poison_fl_owns(blk);
     if (ok == 1) { _poison_fl_unlink(blk); }
@@ -647,11 +780,19 @@ fn _fl_free_poisoned(ptr): i64 {
         _poison_report(3, 4, ptr, 0, 8);
         return 0;
     }
+    #ifdef CYRIUS_POISON
+    _poison_issued(ptr, load64(blk + 32) & 0xFFFFFFFFFFFF);       # the arenas in it are over
+    #endif
     if (_poison_fl_check(blk) > 0) { _fl_poison_viol = _fl_poison_viol + 1; }
     var cls = load64(blk + 8);
     if (cls > 8) {
         # Mapped at its exact size (fl_alloc): _fl_unmap's rounded length would take a neighbour's
         # pages with it. CHANGELOG [6.7.22]
+        #ifdef CYRIUS_POISON
+        if (_fl_poison == 1) {
+            if (_fl_big_wait(blk, cls, cls, _FL_PHDR + _POISON_RZ) == 1) { return 0; }
+        }
+        #endif
         var u = syscall(SYS_MUNMAP, blk, cls);
         if (u < 0) { return u; }
         return 0;
@@ -663,6 +804,13 @@ fn _fl_free_poisoned(ptr): i64 {
         _poison_set(blk + 16, _fl_capacity(blk), fill);
     }
     store64(blk + 8, _fl_quar_word(cls, _FL_PHDR + _POISON_RZ, req, fill));
+    #ifdef CYRIUS_POISON
+    if (_fl_poison == 1) {
+        blk = _fl_turn(blk);
+        if (blk == 0) { return 0; }
+        cls = load64(blk + 8) & 0xFF;
+    }
+    #endif
     if (_threads_active != 0) { _fl_lock_acquire(); }
     store64(blk, load64(&_fl_heads + cls * 8));
     store64(&_fl_heads + cls * 8, blk);
@@ -789,6 +937,11 @@ fn fl_alloc(size): i64 {
         var mlen = total;
         if (_fl_poison == 0) { mlen = _fl_map_len(total); }
         var blk = _fl_mmap(mlen);
+        #ifdef CYRIUS_POISON
+        if (blk <= 0) {
+            if (_poison_give_back(mlen) == 1) { blk = _fl_mmap(mlen); }
+        }
+        #endif
         # -errno on Linux/Darwin, 0 on agnos/PE — hence `<= 0`, before any store.
         if (blk <= 0) { return 0; }
         store64(blk, 0);
@@ -831,6 +984,11 @@ fn fl_alloc(size): i64 {
     var bsize = _fl_block_size(cls);
     var blk = _fl_arena_alloc(bsize);
     if (_threads_active != 0) { _fl_lock_release(); }
+    #ifdef CYRIUS_POISON
+    if (blk == 0) {
+        if (_fl_all_leave() == 1) { return fl_alloc(size); }
+    }
+    #endif
     if (blk == 0) { return 0; }      # refill refused — nothing was taken
     # The block is exclusively ours once the bump pointer has advanced, so its
     # header is written outside the lock — shorter critical section, same result.
@@ -842,6 +1000,27 @@ fn fl_alloc(size): i64 {
     }
     return blk + 16;
 }
+
+#ifdef CYRIUS_POISON
+# What lib/poison.cyr calls here for the blocks of a scope's arena: `n` bytes, or with n 0 the block `p` freed.
+# fl_fail_after neither counts nor refuses such a block, for without the flag there is no such call, and fl_live_count
+# leaves out those that are on the live list (a nonzero byte before it, as fl_free reads it). CHANGELOG [6.8.5]
+var _fl_own_n = 0;
+fn _fl_for_poison(n, p): i64 {
+    if (n == 0) {
+        if (load8(p - 1) != 0) { atomic_fetch_add(&_fl_own_n, 0 - 1); }
+        return fl_free(p);
+    }
+    var on = _fl_fail_on;
+    _fl_fail_on = 0;
+    p = fl_alloc(n);
+    if (on != 0) { _fl_fail_on = on; }
+    if (p != 0 && load8(p - 1) != 0) { atomic_fetch_add(&_fl_own_n, 1); }
+    return p;
+}
+var _fl_lent = _fl_lend();
+fn _fl_lend(): i64 { _poison_lent = &_fl_for_poison; return 1; }
+#endif
 
 # Release the mapping of a large plain block whose total word is `cls` (_fl_map_len gives the mapped
 # length back from it): 0, or the kernel's -errno when it REFUSED — the mapping
@@ -890,17 +1069,28 @@ fn fl_free(ptr): i64 {
             _poison_report(3, 5, ptr, (cls & 0xFFFFFFFFFFFF) - 16, 0);
             return 0;
         }
+        #ifdef CYRIUS_POISON
+        _poison_issued(ptr, cls - 16);           # as in _fl_free_poisoned
+        #endif
         return _fl_big_give(blk, cls);
     }
+    #ifdef CYRIUS_POISON
+    _poison_issued(ptr, 16 << cls);
+    #endif
     # QUARANTINE (v6.5.29) — poison the whole capacity before the block re-enters the free
     # list, so a use-after-free reads the pattern rather than its own stale contents. Only the
-    # RECYCLED path needs this: in poison mode the large path above munmaps, so a UAF faults.
+    # RECYCLED path needs this: in poison mode the large path above munmaps or closes, so a UAF faults.
     # Done before the lock is taken — the block is not reachable by anyone until it is pushed.
     if (_fl_poison == 1) {
         var fill = poison_fill();
         var cap = _fl_capacity(blk);
         _poison_set(blk + 16, cap, fill);
         store64(blk + 8, _fl_quar_word(cls, 16, cap, fill));
+        #ifdef CYRIUS_POISON
+        blk = _fl_turn(blk);
+        if (blk == 0) { return 0; }
+        cls = load64(blk + 8) & 0xFF;
+        #endif
     }
     # R3 — the push. Unlocked, this loses pushes outright, and once R2 has issued
     # one block twice it links `blk->next = blk` and the list eats itself.
@@ -1015,10 +1205,13 @@ fn _fl_list_len(head): i64 {
 
 # How many blocks allocated in poison mode are live (fl_alloc'd and still unfreed): the fl live
 # list poison_sweep() walks. A block allocated with poison mode off is never tracked, so without
-# poison mode this is 0.
+# poison mode this is 0. What the mode itself takes for a scope's arena is not counted (_fl_for_poison).
 fn fl_live_count(): i64 {
     _poison_lock_acquire();
     var n = _poison_fl_n;
+    #ifdef CYRIUS_POISON
+    n = n - _fl_own_n;
+    #endif
     _poison_lock_release();
     return n;
 }

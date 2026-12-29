@@ -23,6 +23,7 @@ include "src/matrix.cyr"
 include "src/linalg.cyr"
 include "src/math_advanced.cyr"
 include "src/math_f32.cyr"
+include "src/exact_sum.cyr"
 include "src/crmath_data.cyr"
 include "src/crmath.cyr"
 include "src/crmath_api.cyr"
@@ -620,6 +621,37 @@ fn bench_hyp(fid, x, handle): i64 {
     return 0;
 }
 
+# Time 1,000,000 frames of a clock kept in an exact sum (1.6.0): a step added, the sum compared with a goal, and read.
+# kind: 0 GanitaSum64, 1 GanitaSum32, 2 GanitaSumProducts.
+fn bench_sum(kind, handle): i64 {
+    var d: GanitaSum64;
+    var s: GanitaSum32;
+    var p: GanitaSumProducts;
+    ganita_sum64_clear(&d);
+    ganita_sum32_clear(&s);
+    ganita_sum_products_clear(&p);
+    var sink = 0;
+    bench_batch_start(handle);
+    for (var i = 0; i < 1000000; i += 1) {
+        if (kind == 0) {
+            ganita_sum64_add(&d, 0.006944444444444444);
+            var v: f64 = ganita_sum64_f64(&d);
+            sink = sink + ganita_sum64_cmp(&d, 3600.0) + load64(&v);
+        }
+        if (kind == 1) {
+            ganita_sum32_add(&s, 0.016666668);
+            sink = sink + ganita_sum32_cmp(&s, 3600.0) + ganita_sum32_f32(&s);
+        }
+        if (kind == 2) {
+            ganita_sum_products_add(&p, 0.016666668, 2.5);
+            sink = sink + ganita_sum_products_cmp(&p, 3600.0) + ganita_sum_products_f32(&p);
+        }
+    }
+    bench_batch_stop(handle, 1000000);
+    bench_report(handle);
+    return sink;
+}
+
 # The tangent a consumer had to write through 1.2.10: f64_sin(x) / f64_cos(x).
 # Baseline only — two reductions, two kernels and a division, up to 2 ulp off.
 fn bench_tan_via_sincos(x): i64 { return f64_div(f64_sin(x), f64_cos(x)); }
@@ -1100,6 +1132,15 @@ fn main(): i64 {
     bench_f32(8, bench_new("f32_clamp 1.3.0 form (helper calls)"));
     bench_f32(9, bench_new("f32_min (pixel data)"));
     bench_f32(10, bench_new("f32_min 1.3.0 form (helper calls)"));
+
+    # --- 1.6.0: exact running sums, a clock's frame ---
+    # A step added, the sum compared with a goal and read: a binary64 sum has 35 words, but add touches three,
+    # cmp mostly stops in the first word the goal reaches, and a read looks at the words without copying them.
+    # This host, pinned: about 91 ns (sum64), 68 (sum32), 75 (products); kiran's src/sum.cyr, which it was built from,
+    # 105 and 67. A plain f64 add and compare is under 2 ns and drifts (78,414 ulp in an hour of 1/144 s frames).
+    bench_sum(0, bench_new("sum64 frame: add, cmp, read as f64"));
+    bench_sum(1, bench_new("sum32 frame: add, cmp, read as f32"));
+    bench_sum(2, bench_new("sum_products frame: add, cmp, read as f32"));
     return 0;
 }
 

@@ -74,7 +74,7 @@ include "lib/str.cyr"
 include "lib/result.cyr"
 include "lib/chrono.cyr"
 include "lib/net.cyr"
-include "lib/mmap.cyr"      # the process-tree lists are private mappings: `_regression_map` (6.8.1)
+include "lib/mmap.cyr"      # the process-tree lists are private mappings: `_mmap_anon_upto` (6.8.1)
 include "lib/atomic.cyr"    # `_regression_tree_take` / `_give`, the deadline-kill count
 
 # ── Deadlines and the deadline-kill counters — SHARED by every target ──
@@ -161,23 +161,6 @@ fn regression_deadline_kills(): i64 { return _regression_deadline_kills; }
 
 # The bound (ms) that fired for the most recent of them; 0 if none has.
 fn regression_last_deadline_ms(): i64 { return _regression_last_deadline; }
-
-# Decode a `_regression_wait_deadline` outcome into `status_out`'s two slots: [0] exit code
-# · 128+sig · -2 the DEADLINE (v6.6.6: not the 137 its own SIGKILL produces — "it never
-# finished" is not "it crashed") · -1 not observed (6.6.7: waitpid never reaped the child, so
-# `st` is not a status and is NOT decoded); [1] = 1 iff a signal killed it. CHANGELOG [6.6.7]
-fn _regression_store_status(status_out, reaped, st): i64 {
-    var code = 0 - 1;
-    var sig = 0;
-    if (reaped == 1) {
-        if (WIFEXITED(st) == 1) { code = WEXITSTATUS(st); }
-        if (WIFSIGNALED(st) == 1) { code = 128 + WTERMSIG(st); sig = 1; }
-    }
-    if (reaped == 0) { code = 0 - 2; }
-    store64(status_out, code);
-    store64(status_out + 8, sig);
-    return 0;
-}
 
 # agnos has fork#96 but no execve, dup2, /dev/null, cwd or poll(2), so the POSIX fork+exec
 # verbs below do not map onto it. Its peer, lib/regression_agnos.cyr, runs the same verbs the
@@ -400,20 +383,13 @@ fn _regression_is_pid(p): i64 {
     return 1;
 }
 
-# `n` zeroed bytes for a list of processes: a private anonymous mapping no alloc_reset() reaches, 0
-# when refused. The heap's single-allocation bound, ALLOC_MAX, still applies. CHANGELOG [6.8.1]
-fn _regression_map(n): i64 {
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
-}
-
 # A tree block of the caller's own until `_regression_tree_give`: the spare, or a fresh one while
 # another thread's kill holds it. 0 when refused, and off Linux: there is no /proc to walk.
 fn _regression_tree_take(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     var tb = atomic_load(&_regression_tree_spare);
     if (tb != 0) { if (atomic_cas(&_regression_tree_spare, tb, 0) == 1) { return tb; } }
-    return _regression_map(_REGRESSION_TREE_SIZE);
+    return _mmap_anon_upto(_REGRESSION_TREE_SIZE, ALLOC_MAX);
     #endif
     #ifndef CYRIUS_TARGET_LINUX
     return 0;
@@ -440,17 +416,9 @@ fn _regression_fork(): i64 {
     return sys_fork();
 }
 
-# In the CHILD: point `target` (0 / 1 / 2) at `fd` and drop `fd` — unless `fd` already IS
-# `target`. A parent that started with a std fd closed hands that number to the next open or
-# pipe (fd 1 closed: the capture file opens at 1; fd 0 closed: the stdin /dev/null opens at 0),
-# and `dup2(fd, fd)` is a no-op: closing `fd` then closed the redirect it had just made, so the
-# exec'd program started with that std fd closed and a capture read 0 bytes. lib/process.cyr's
-# `_proc_redirect` twin. CHANGELOG [6.7.15]
-fn _regression_redirect(fd, target): i64 {
-    sys_dup2(fd, target);
-    if (fd != target) { sys_close(fd); }
-    return 0;
-}
+# In the CHILD: point `target` (0 / 1 / 2) at `fd` and drop `fd` — unless `fd` already IS `target`. The name the check
+# driver (programs/checks/) and its gates know lib/io.cyr's `_io_redirect` by. CHANGELOG [6.7.15] [6.8.4]
+fn _regression_redirect(fd, target): i64 { return _io_redirect(fd, target); }
 
 # In the CHILD, before any redirect onto 0 / 1 / 2: move `fd` — one the PARENT opened for this
 # child — above 2 when it is one of them, and answer its number now. A parent started with fd 0
@@ -470,30 +438,19 @@ fn _regression_lift_fd(fd): i64 {
     return nfd;
 }
 
-# Decimal `v` (>= 0) at `p`; returns the byte after it.
-fn _regression_put_dec(p, v): i64 {
-    var tmp[24];
-    var n = 0;
-    if (v == 0) { store8(&tmp, 48); n = 1; }
-    while (v > 0) { store8(&tmp + n, 48 + v % 10); v = v / 10; n = n + 1; }
-    var i = 0;
-    while (i < n) { store8(p + i, load8(&tmp + n - 1 - i)); i = i + 1; }
-    return p + n;
-}
-
 # `/proc/<pid>/task` (tid == 0) or `/proc/<pid>/task/<tid>/children` into `out` (>= 64 B).
 fn _regression_proc_path(out, pid, tid): i64 {
     var p = out;
     var pre = "/proc/";
     var i = 0;
     while (load8(pre + i) != 0) { store8(p, load8(pre + i)); p = p + 1; i = i + 1; }
-    p = _regression_put_dec(p, pid);
+    p = _io_put_dec(p, pid);
     var mid = "/task";
     i = 0;
     while (load8(mid + i) != 0) { store8(p, load8(mid + i)); p = p + 1; i = i + 1; }
     if (tid > 0) {
         store8(p, 47); p = p + 1;
-        p = _regression_put_dec(p, tid);
+        p = _io_put_dec(p, tid);
         var tail = "/children";
         i = 0;
         while (load8(tail + i) != 0) { store8(p, load8(tail + i)); p = p + 1; i = i + 1; }
@@ -642,7 +599,7 @@ fn _regression_tree_kill_all(tb, n): i64 {
 fn _regression_proc_zombie(p): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     var path[48];
-    var e = _regression_put_dec(&path + 6, p);
+    var e = _io_put_dec(&path + 6, p);
     memcpy(&path, "/proc/", 6);
     memcpy(e, "/stat", 5);
     store8(e + 5, 0);
@@ -703,14 +660,14 @@ fn _regression_tree_sweep(tb, n, term): i64 {
 # Linux (6.8.1): when `pid` leads a group, whoever is still in it gets the KILL too, for what `pid`
 # started in its TERM trap before it exited has no parent /proc could list it under. This module's own
 # verbs make no group there (`_regression_child_guard`). lib/process.cyr's `_proc_kill_finish` twin.
-# CHANGELOG [6.8.1]
+# CHANGELOG [6.8.1] A group `pid` makes only after the TERM gets it as well. CHANGELOG [6.8.5]
 fn _regression_kill_tree(pid, stbuf): i64 {
     var tb = _regression_tree_take();     # this kill's own; with none, `pid` alone is ended
     var n = _regression_tree_collect(tb, pid);
     var tgt = pid;
-    var grp = sys_kill(0 - pid, 0) == 0;  # 1 while the group `pid` leads, when it does, has a member
+    var grp = 1;                          # 1 until `pid` is reaped and its group is empty, or was never made
     #ifdef CYRIUS_TARGET_MACOS
-    if (grp == 1) { tgt = 0 - pid; }
+    if (sys_kill(0 - pid, 0) == 0) { tgt = 0 - pid; }
     #endif
     sys_kill(tgt, 15);
     var got = 0;
@@ -773,7 +730,7 @@ var _regression_termed_n = 0;
 # no memory for it. The list is mapped once and kept (it was alloc()'d: CHANGELOG [6.8.1]); the caller
 # of a round of TERMs empties it (`_regression_termed_n` = 0).
 fn _regression_termed_add(p): i64 {
-    if (_regression_termed == 0) { _regression_termed = _regression_map(_REGRESSION_TREE_CAP * 8); }
+    if (_regression_termed == 0) { _regression_termed = _mmap_anon_upto(_REGRESSION_TREE_CAP * 8, ALLOC_MAX); }
     if (_regression_termed == 0) { return 0; }                       # CHANGELOG [6.6.10]
     if (_regression_termed_n >= _REGRESSION_TREE_CAP) { return 0; }
     var j = 0;
@@ -1291,7 +1248,7 @@ fn _regression_capture_refused(name, err, taken): i64 {
         var eb[32];
         var e3 = " (errno ";
         sys_write(2, e3, strlen(e3));
-        var q = _regression_put_dec(&eb, 0 - err);
+        var q = _io_put_dec(&eb, 0 - err);
         sys_write(2, &eb, q - &eb);
         sys_write(2, ")", 1);
     }
@@ -1377,7 +1334,7 @@ fn _regression_capture_read(fd, buf, buflen): i64 {
 # crashed before its summary, or exited nonzero after "0 failed", was recorded
 # as PASS. `regression_exec_capture` keeps its bytes-only public contract below.
 # [0] is also -2 when the deadline killed the child and -1 when its end was never observed
-# (`_regression_store_status`; 6.6.7).
+# (`_io_store_status`; 6.6.7).
 fn regression_exec_capture_status(bin_path, buf, buflen, envp, status_out): i64 {
     var out_fd = _regression_capture_open("audit_xc_");   # CYRIUS-2026-0036; unlinked (6.7.16)
     if (out_fd < 0) { store64(status_out, 0 - 1); store64(status_out + 8, 0); return 0; }
@@ -1403,7 +1360,7 @@ fn regression_exec_capture_status(bin_path, buf, buflen, envp, status_out): i64 
     }
     var stbuf[4];
     var reaped = _regression_wait_deadline(pid, &stbuf, _regression_timeout_ms());
-    _regression_store_status(status_out, reaped, load32(&stbuf));
+    _io_store_status(status_out, reaped, load32(&stbuf));
     return _regression_capture_read(out_fd, buf, buflen);
 }
 
@@ -1459,7 +1416,7 @@ fn regression_exec_with_arg_capture(bin_path, arg, buf, buflen, envp): i64 {
 }
 
 # `regression_exec_with_arg_capture` that also REPORTS HOW THE CHILD ENDED, in `status_out`'s
-# two slots (`_regression_store_status`: exit code · 128+sig · -2 the deadline · -1 nothing
+# two slots (`_io_store_status`: exit code · 128+sig · -2 the deadline · -1 nothing
 # ran or the end was never observed; [1] = 1 iff a signal killed it). ⛔ 6.6.8: the plain verb
 # threw the status away, so `_args_init_4kb_gate` accepted a child that printed its answer
 # and then hung or crashed. CHANGELOG [6.6.8]
@@ -1487,7 +1444,7 @@ fn regression_exec_with_arg_capture_status(bin_path, arg, buf, buflen, envp, sta
     }
     var stbuf[4];
     var reaped = _regression_wait_deadline(pid, &stbuf, _regression_timeout_ms());
-    _regression_store_status(status_out, reaped, load32(&stbuf));
+    _io_store_status(status_out, reaped, load32(&stbuf));
     return _regression_capture_read(out_fd, buf, buflen);
 }
 
@@ -1503,7 +1460,7 @@ fn regression_exec_with_arg_capture_both(bin_path, arg, buf, buflen, envp): i64 
 }
 
 # `regression_exec_with_arg_capture_both` that also REPORTS HOW THE CHILD ENDED, in
-# `status_out`'s two slots (`_regression_store_status`; -1 also when nothing could be
+# `status_out`'s two slots (`_io_store_status`; -1 also when nothing could be
 # spawned). ⛔ 6.6.7: the check driver's cyrlint fixture gates verified one run and counted
 # markers in a SECOND, unchecked one — a second run that crashed or was cut at the deadline
 # produced no markers, and the "marker ABSENT" rows passed on it. CHANGELOG [6.6.7]
@@ -1531,7 +1488,7 @@ fn regression_exec_with_arg_capture_both_status(bin_path, arg, buf, buflen, envp
     }
     var stbuf[4];
     var reaped = _regression_wait_deadline(pid, &stbuf, _regression_timeout_ms());
-    _regression_store_status(status_out, reaped, load32(&stbuf));
+    _io_store_status(status_out, reaped, load32(&stbuf));
     return _regression_capture_read(out_fd, buf, buflen);
 }
 #endif

@@ -30,7 +30,7 @@ include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/syscalls.cyr"
 include "lib/fnptr.cyr"
-include "lib/io.cyr"      # _io_keep_file and its slot
+include "lib/io.cyr"      # _io_keep_file and its slot, and what this reader shares with pwd.cyr and shadow.cyr
 include "lib/mmap.cyr"    # grp_setgroups's packed list
 
 # The largest /etc/group that is read: a longer one is "not readable" (-1), never the first part of it, which
@@ -65,48 +65,6 @@ fn _grp_load(): i64 {
     #endif
 }
 
-# Parse the gid field [p, end): one optional '-', then decimal digits that run to `end`. Writes
-# the value to `out` and returns 1; returns 0 — `out` untouched — for a field that is not one
-# number end to end, and the line is skipped. ⛔ 6.7.12 — the same defect as lib/pwd.cyr's
-# `_pwd_id_field`: a digit run read unchecked made Darwin's `nobody:*:-2:` gid 0, ahead of
-# `wheel`, so `grp_getgrgid(0)` answered nobody on both Macs. CHANGELOG [6.7.12]
-# Its range is `_pwd_id_field`'s: a gid of 2^64 was 0. CHANGELOG [6.8.3]
-fn _grp_id_field(p, end, out): i64 {
-    var i = 0;
-    var neg = 0;
-    if (p < end) {
-        if (load8(p) == 45) { neg = 1; i = 1; }     # '-'
-    }
-    var v = 0;
-    var nd = 0;
-    while (p + i < end) {
-        var c = load8(p + i);
-        if (c < 48) { return 0; }
-        if (c > 57) { return 0; }
-        v = v * 10 + (c - 48);
-        if (v > 4294967295) { return 0; }
-        nd = nd + 1;
-        i = i + 1;
-    }
-    if (nd == 0) { return 0; }
-    if (neg == 1) {
-        if (v > 2147483648) { return 0; }
-        v = 0 - v;
-    }
-    store64(out, v);
-    return 1;
-}
-
-fn _grp_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
-    var soff = load64(soff_ptr);
-    if (soff + n + 1 > strbufsz) { return 0 - 1; }
-    var dst = strbuf + soff;
-    memcpy(dst, p, n);
-    store8(dst + n, 0);
-    store64(soff_ptr, soff + n + 1);
-    return dst;
-}
-
 # Parse one /etc/group line. 1 when it is the record `matcher` takes, with
 # its first three fields (name / passwd / gid) in grrec; 0 on another record
 # or a malformed line, with grrec and strbuf untouched; -2 when strbuf is too
@@ -139,12 +97,12 @@ fn _grp_parse_header(line_start, line_end, matcher, ctx, grrec, strbuf, strbufsz
     var f2_e = load64(&field_starts + 24) - 1;   # gid
 
     var gid = 0;
-    if (_grp_id_field(f2_s, f2_e, &gid) == 0) { return 0; }   # not one number: malformed (6.7.12)
+    if (_io_id_field(f2_s, f2_e, &gid) == 0) { return 0; }   # not one number: malformed (6.7.12)
     if (fncall4(matcher, f0_s, f0_e - f0_s, gid, ctx) != 1) { return 0; }   # another's is not copied (lib/pwd.cyr)
 
-    var name_p = _grp_stash(f0_s, f0_e - f0_s, strbuf, &soff_store, strbufsz);
+    var name_p = _io_stash(f0_s, f0_e - f0_s, strbuf, &soff_store, strbufsz);
     if (name_p < 0) { return 0 - 2; }
-    var pass_p = _grp_stash(f1_s, f1_e - f1_s, strbuf, &soff_store, strbufsz);
+    var pass_p = _io_stash(f1_s, f1_e - f1_s, strbuf, &soff_store, strbufsz);
     if (pass_p < 0) { return 0 - 2; }
 
     store64(grrec,      gid);
@@ -175,21 +133,14 @@ fn _grp_find(matcher, ctx, grrec, strbuf, strbufsz): i64 {
     return 0;
 }
 
-fn _grp_match_gid(name, n, gid, ctx): i64 {
-    if (gid == ctx) { return 1; }
-    return 0;
-}
-
-fn _grp_match_name(name, n, gid, ctx): i64 { return _io_span_is(name, n, ctx); }
-
 # Look up a group record by numeric gid.
 fn grp_getgrgid(gid, grrec, strbuf, strbufsz): i64 {
-    return _grp_find(&_grp_match_gid, gid, grrec, strbuf, strbufsz);
+    return _grp_find(&_io_match_id, gid, grrec, strbuf, strbufsz);
 }
 
 # Look up a group record by name (null-terminated cstring).
 fn grp_getgrnam(name, grrec, strbuf, strbufsz): i64 {
-    return _grp_find(&_grp_match_name, name, grrec, strbuf, strbufsz);
+    return _grp_find(&_io_match_name, name, grrec, strbuf, strbufsz);
 }
 
 # v5.8.31 — GrpError variants (mirrors PwdError shape).
@@ -307,7 +258,7 @@ fn grp_getgrouplist(user, primary_gid, gid_buf, max): i64 {
                             gid_end = gid_end + 1;
                         }
                         var g = 0;
-                        if (_grp_id_field(gid_start, gid_end, &g) == 1) {   # malformed: skipped (6.7.12)
+                        if (_io_id_field(gid_start, gid_end, &g) == 1) {   # malformed: skipped (6.7.12)
                             if (g != primary_gid) {
                                 if (count >= max) { return 0 - 2; }
                                 store64(gid_buf + count * 8, g);
@@ -357,8 +308,7 @@ fn grp_setgroups(gids, n): i64 {
     #ifndef CYRIUS_TARGET_CX
     if (n == 0) { return sys_setgroups(0, 0); }
     # a mapping of its own, given back below: an alloc() here would stay with the program
-    if (n * 4 > ALLOC_MAX) { return 0 - 12; }
-    var list = mmap_anon(n * 4);
+    var list = _mmap_anon_upto(n * 4, ALLOC_MAX);
     if (list == 0) { return 0 - 12; }
     for (var i = 0; i < n; i += 1) { store32(list + i * 4, load64(gids + i * 8)); }
     var rc = sys_setgroups(n, list);

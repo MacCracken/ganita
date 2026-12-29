@@ -1,0 +1,174 @@
+# 07 — running sums that lose nothing: a clock, a blend and a distance
+#
+#   cyrius build docs/examples/07-exact-running-sums.cyr /tmp/ex07 && /tmp/ex07
+#
+# THE TROUBLE. A program that adds a small step to a large total, many times a
+# second, rounds at every addition, and mostly the same way. After an hour of
+# 144 frames a second an f64 clock is 78,414 ulp off, and a one-second blend in
+# f32 ends a frame late.
+#
+# THE ANSWER. A GanitaSum64, GanitaSum32 or GanitaSumProducts (1.6.0) is a whole
+# number wide enough for every value it can be given: adding, taking away and
+# comparing are exact, and it is rounded once, where it is read. It is a plain
+# struct of 280, 48 or 80 bytes: nothing is allocated, and it can stand in a
+# struct of yours.
+#
+# COMPARE THE SUM, NOT WHAT IT READS AS. Whether a step is due is for _cmp to
+# say: a sum just below 3600 reads as 3600.0, and is not there yet.
+#
+# Every result printed below is also CHECKED, and main returns 1 if any check
+# fails, so the CI step that runs the examples fails on a wrong answer, not only
+# on a crash.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/math.cyr"
+
+# The sums need no other file, in ganita or in stdlib; the f32 tier is here for
+# the plain f32 loop they are compared with.
+include "src/math_advanced.cyr"
+include "src/math_f32.cyr"
+include "src/exact_sum.cyr"
+
+# A game's clock, as a consumer writes one: the time that has passed, and the
+# size of a frame. A field that is a sum is given to the functions as it is.
+struct Clock {
+    elapsed: GanitaSum64;
+    frame: f64;
+    frames;
+}
+
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
+# Count a failed check and name it. Silent when ok is 1.
+fn expect(ok, what): i64 {
+    if (ok == 1) { return 0; }
+    FAILED = FAILED + 1;
+    syscall(1, 1, "  ^ FAIL: ", 10);
+    println(what);
+    return 0;
+}
+
+# Print a label of n bytes and an f64 with 12 decimals.
+fn show(label, n, v): i64 {
+    syscall(1, 1, label, n);
+    fmt_float(v, 12);
+    println("");
+    return 0;
+}
+
+# The bit pattern of an f64, untyped.
+fn bits(v: f64): i64 { return load64(&v); }
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
+}
+
+# Start a clock whose frame is `frame` seconds. A local sum is not zeroed.
+fn clock_start(c: *Clock, frame: f64): i64 {
+    ganita_sum64_clear(c.elapsed);
+    c.frame = frame;
+    c.frames = 0;
+    return 0;
+}
+
+# One frame passes.
+fn clock_tick(c: *Clock): i64 {
+    c.frames = c.frames + 1;
+    return ganita_sum64_add(c.elapsed, c.frame);
+}
+
+# Runs the three examples.
+fn main(): i64 {
+    alloc_init();
+
+    # --- a clock --------------------------------------------------------------
+    var clock: Clock;
+    var frame: f64 = 0.006944444444444444;              # the f64 nearest 1/144
+    clock_start(&clock, frame);
+    var plain: f64 = 0.0;
+    while (clock.frames < 518400) {                     # an hour
+        clock_tick(&clock);
+        plain = plain + frame;
+    }
+    println("an hour at 144 frames a second");
+    show("  plain f64      ", 17, bits(plain));
+    show("  GanitaSum64    ", 17, bits(ganita_sum64_f64(clock.elapsed)));
+    expect(bits(plain) == 0x40AC1FFFFFFECBC9, "the plain clock reads 3599.999999964119");
+    expect(ganita_sum64_f64(clock.elapsed) == 3600.0, "the exact clock reads 3600.0");
+    # The f64 1/144 is a little less than 1/144, so 518,400 of them are a little
+    # less than an hour, and one frame more is over it: both exactly.
+    expect(ganita_sum64_cmp(clock.elapsed, 3600.0) < 0, "an hour is not over yet");
+    clock_tick(&clock);
+    expect(ganita_sum64_cmp(clock.elapsed, 3600.0) > 0, "one frame later it is");
+    # A step of n frames at once is the same as n steps.
+    ganita_sum64_add_times(clock.elapsed, frame, 0 - 518401);
+    expect(ganita_sum64_cmp(clock.elapsed, 0.0) == 0, "every frame taken back: exactly 0");
+
+    # --- a blend --------------------------------------------------------------
+    # One second at 60 frames a second, in f32, whose nearest 1/60 is a little
+    # more than 1/60: the blend is over on frame 60.
+    var step: f32 = 0.016666668;
+    var blend: GanitaSum32;
+    ganita_sum32_clear(&blend);
+    var n = 0;
+    while (ganita_sum32_cmp(&blend, 1.0) < 0) {
+        ganita_sum32_add(&blend, step);
+        n = n + 1;
+    }
+    var t = 0;                                          # an f32's bits: +0
+    var one = f32_from(1.0);
+    var late = 0;
+    while (ganita_f32_lt(t, one) == 1) {
+        t = ganita_f32_add(t, step);
+        late = late + 1;
+    }
+    println("");
+    println("a blend of one second at 60 frames a second ends on frame");
+    syscall(1, 1, "  plain f32      ", 17); fmt_int(late); println("");
+    syscall(1, 1, "  GanitaSum32    ", 17); fmt_int(n); println("");
+    expect(late == 61, "plain f32 additions reach 1 on frame 61");
+    expect(n == 60, "the exact sum reaches 1 on frame 60");
+
+    # --- a distance -----------------------------------------------------------
+    # Speed times time, frame by frame. Neither the product nor the sum rounds,
+    # so going back the way it came ends exactly where it began.
+    var speed: f32 = 1.1;
+    var dt: f32 = 0.1;
+    var way: GanitaSumProducts;
+    ganita_sum_products_clear(&way);
+    for (var i = 0; i < 1000; i += 1) { ganita_sum_products_add(&way, speed, dt); }
+    println("");
+    println("1.1f x 0.1f, 1000 times");
+    show("  read as f64    ", 17, bits(ganita_sum_products_f64(&way)));
+    show("  read as f32    ", 17, f32_to(ganita_sum_products_f32(&way)));
+    expect(ganita_sum_products_f32(&way) == 0x42DC0001, "it reads as the f32 0x42DC0001");
+    expect(ganita_sum_products_cmp(&way, 110.0) > 0, "it is past 110, as 1.1f and 0.1f are past 1.1 and 0.1");
+    for (var j = 0; j < 1000; j += 1) { ganita_sum_products_sub(&way, speed, dt); }
+    expect(ganita_sum_products_cmp(&way, 0.0) == 0, "and all the way back is exactly 0");
+
+    # --- what is refused --------------------------------------------------------
+    # An infinity or a NaN has no place in a sum: -2, and the sum is as it was.
+    var inf = 0x7FF0000000000000;
+    var before: f64 = ganita_sum64_f64(clock.elapsed);
+    expect(ganita_sum64_add(clock.elapsed, inf) == 0 - 2, "an infinity is refused");
+    expect(ganita_sum64_f64(clock.elapsed) == before, "and changes nothing");
+
+    return verdict();
+}
+
+var r = main();
+syscall(SYS_EXIT, r);

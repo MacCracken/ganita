@@ -1092,6 +1092,40 @@ fn _io_read_whole(a, rb, path, max): i64 {
     return total;
 }
 
+# ── What lib/process.cyr and lib/regression.cyr do alike for a child they start: here, for both include this file and
+# neither the other. Each had its own copy until 6.8.4. CHANGELOG [6.8.4] ──
+
+# How a child ended, into `status_out`'s two i64 slots: [0] = exit code (0..255), 128+sig on a signal death, -2 when
+# `reaped` == 0 (the DEADLINE killed it: not the 137 of its own SIGKILL — "it never finished" is not "it crashed",
+# 6.6.6), -1 when `reaped` < 0 (waitpid never reaped the child, so `st` is not a status and is NOT decoded, 6.6.7);
+# [1] = 1 iff a signal killed the child (a crash — `exit(139)` and SIGSEGV both read 139 in slot 0).
+fn _io_store_status(status_out, reaped, st): i64 {
+    var code = 0 - 1;
+    var sig = 0;
+    if (reaped == 1) {
+        if (WIFEXITED(st) == 1) { code = WEXITSTATUS(st); }
+        if (WIFSIGNALED(st) == 1) { code = 128 + WTERMSIG(st); sig = 1; }
+    }
+    if (reaped == 0) { code = 0 - 2; }
+    store64(status_out, code);
+    store64(status_out + 8, sig);
+    return 0;
+}
+
+# (agnos has no dup2: a child's fds are set when it is spawned there.)
+#ifndef CYRIUS_TARGET_AGNOS
+# In a CHILD: point `target` (0 / 1 / 2) at `fd` and drop `fd` — unless `fd` already IS `target`. A parent
+# that started with a std fd closed hands that number to the next pipe or open (fds 0 and 1
+# closed: the capture pipe is (0, 1); fd 2 closed: the child's /dev/null opens at 2), and
+# `dup2(fd, fd)` is a no-op: closing `fd` then closed the redirect it had just made, so the
+# exec'd program started with that std fd closed and a capture read 0 bytes. CHANGELOG [6.7.15]
+fn _io_redirect(fd, target): i64 {
+    sys_dup2(fd, target);
+    if (fd != target) { sys_close(fd); }
+    return 0;
+}
+#endif
+
 # ── v6.4.57: portable crash-safe atomic write (thoth's model edit/create tools).
 # file_write_all is NOT crash-safe (O_TRUNC empties the target at open, so a short
 # write / crash leaves the user's file truncated). file_write_atomic writes to a
@@ -1114,25 +1148,17 @@ fn _io_pid(): i64 {
     #endif
 }
 
-# Append the decimal digits of a non-negative value to `buf` at `pos`; return the
-# new pos. No `%` (division-based; reverse-then-emit).
-fn _io_append_dec(buf, pos, val): i64 {
-    if (val == 0) { store8(buf + pos, 48); return pos + 1; }
-    var tmp[24];
+# Write `v` (>= 0; nothing for a negative one) in decimal at `p`, no NUL after it; the byte after its last digit. For
+# the temp name below, and for the /proc paths and messages of lib/process.cyr and lib/regression.cyr, each of which had
+# its own until 6.8.4. CHANGELOG [6.8.4]
+fn _io_put_dec(p, v): i64 {
+    var t[24];
     var n = 0;
-    var v = val;
-    while (v > 0) {
-        var q = v / 10;
-        store8(&tmp + n, 48 + (v - q * 10));
-        n += 1;
-        v = q;
-    }
-    while (n > 0) {
-        n -= 1;
-        store8(buf + pos, load8(&tmp + n));
-        pos += 1;
-    }
-    return pos;
+    if (v == 0) { store8(&t, 48); n = 1; }
+    while (v > 0) { store8(&t + n, 48 + v % 10); v = v / 10; n += 1; }
+    var i = 0;
+    while (i < n) { store8(p + i, load8(&t + n - 1 - i)); i += 1; }
+    return p + n;
 }
 
 # Build "<path>.cyrtmp.<pid>.<ctr>" into a freshly alloc'd, NUL-terminated buffer.
@@ -1144,13 +1170,11 @@ fn _io_tmp_name(path): i64 {
     if (buf == 0) { return 0; }   # v6.6.8: was memcpy'd through unchecked
     memcpy(buf, path, plen);
     memcpy(buf + plen, ".cyrtmp.", 8);
-    var pos = plen + 8;
-    pos = _io_append_dec(buf, pos, _io_pid());
-    store8(buf + pos, 46);   # '.'
-    pos += 1;
+    var p = _io_put_dec(buf + plen + 8, _io_pid());
+    store8(p, 46);   # '.'
     _io_atomic_ctr += 1;
-    pos = _io_append_dec(buf, pos, _io_atomic_ctr);
-    store8(buf + pos, 0);
+    p = _io_put_dec(p + 1, _io_atomic_ctr);
+    store8(p, 0);
     return buf;
 }
 
@@ -1964,8 +1988,7 @@ fn _io_keep(n): i64 {
     #endif
     #ifndef CYRIUS_TARGET_CX
     #ifndef CYRIUS_TARGET_AGNOS
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
+    return _mmap_anon_upto(n, ALLOC_MAX);
     #endif
     #endif
 }
@@ -2114,6 +2137,67 @@ fn _io_span_is(p, n, s): i64 {
     if (load8(s + n) != 0) { return 0; }
     return 1;
 }
+
+# What the three readers do alike with a field. Each of lib/pwd.cyr, grp.cyr and shadow.cyr had its own copy until
+# 6.8.4. CHANGELOG [6.8.4]
+
+# Parse a uid or gid field [p, end): one optional '-', then decimal digits that run to `end`.
+# Writes the value to `out` and returns 1; returns 0 — `out` untouched — for a field that is not
+# one number end to end (empty, a lone '-', any other byte), and the caller skips the line.
+# ⛔ 6.7.12 — this read a digit run and stopped at the first non-digit, unchecked, so Darwin's
+# first record `nobody:*:-2:-2:…` parsed as uid 0 gid 0 and answered `pwd_getpwuid(0)` on both
+# Macs, and its group `nobody:*:-2:` answered `grp_getgrgid(0)` ahead of `wheel`; nobody keeps its
+# own -2 now (`id -u nobody` there). The value travels through `out`: the old packed
+# `(v << 32) | span` return could not carry a negative value. CHANGELOG [6.7.12]
+# ⛔ 6.8.3 — a number that is no id is no field either: an id is 0 .. 4294967295, or down to -2147483648 in the signed
+# form. 18446744073709551616 (2^64) wrapped to 0, so the user of such a line was who pwd_getpwuid(0) answered, and
+# 4294967296 is what a 32-bit id of 0 reads as. CHANGELOG [6.8.3]
+fn _io_id_field(p, end, out): i64 {
+    var i = 0;
+    var neg = 0;
+    if (p < end) {
+        if (load8(p) == 45) { neg = 1; i = 1; }     # '-'
+    }
+    var v = 0;
+    var nd = 0;
+    while (p + i < end) {
+        var c = load8(p + i);
+        if (c < 48) { return 0; }                   # '0'
+        if (c > 57) { return 0; }                   # '9'
+        v = v * 10 + (c - 48);
+        if (v > 4294967295) { return 0; }
+        nd = nd + 1;
+        i = i + 1;
+    }
+    if (nd == 0) { return 0; }
+    if (neg == 1) {
+        if (v > 2147483648) { return 0; }
+        v = 0 - v;
+    }
+    store64(out, v);
+    return 1;
+}
+
+# Copy the `n` bytes at `p` into the caller's `strbuf` at the offset in `soff_ptr`, end them with a NUL and move the
+# offset past it. The copy's address, or -1 when it does not fit in `strbufsz` bytes.
+fn _io_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
+    var soff = load64(soff_ptr);
+    if (soff + n + 1 > strbufsz) { return 0 - 1; }
+    var dst = strbuf + soff;
+    memcpy(dst, p, n);
+    store8(dst + n, 0);
+    store64(soff_ptr, soff + n + 1);
+    return dst;
+}
+
+# A lookup's test of one record, lib/pwd.cyr's and grp.cyr's: 1 when the record's id is `ctx` ...
+fn _io_match_id(name, n, id, ctx): i64 {
+    if (id == ctx) { return 1; }
+    return 0;
+}
+
+# ... and 1 when its name, the `n` bytes at `name`, is the C string `ctx`.
+fn _io_match_name(name, n, id, ctx): i64 { return _io_span_is(name, n, ctx); }
 
 # `n` bytes for the environment block.
 fn _env_map(n): i64 { return _io_keep(n); }

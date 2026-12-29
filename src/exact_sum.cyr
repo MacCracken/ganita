@@ -1,0 +1,382 @@
+# ganita exact_sum — running sums that lose nothing (1.6.0).
+#
+# WHY THIS EXISTS. A clock adds a small time to a large one, many times a second, for hours. Every addition rounds,
+# mostly the same way: 1/144 added 518,400 times is 3599.999999964119, and 0.1 added ten times never reaches 1. A sum
+# here is exact: it is added to, taken from and compared without any rounding, and rounded once where it is read.
+# Asked for by kiran (docs/development/issues/archived/2026-12-29-exact-running-sums.md), whose src/sum.cyr, under
+# ganita's own licence, this is built from.
+#
+# WHAT A SUM IS. A whole number in two's complement, the lowest word first, in units of the smallest bit that any
+# input can have, and wide enough for the largest:
+#
+#     GanitaSum32          binary32 values                  6 words, units of 2^-149     room for 2^106 of the largest
+#     GanitaSumProducts    products of two binary32 values 10 words, units of 2^-298     room for 2^85
+#     GanitaSum64          binary64 values, n at a time    35 words, units of 2^-1074    room for 2^141
+#
+# The room is more than a program can use up, and is not checked: a sum past it wraps. Only integer operations, so
+# every target gives the same bits; nothing is allocated, and no stdlib leaf is needed. Not arbitrary precision: the
+# width is fixed, binary32 and binary64 go in and come out.
+#
+# HOW TO HOLD ONE. In a local variable (`var t: GanitaSum64;`, given as `&t`), a field of a struct (`c.t`, given as it
+# is), or any memory of sizeof(GanitaSum64) bytes. All bits 0 is the sum 0, so zeroed memory is ready; a local variable
+# is not zeroed, so clear it first. A sum can be copied like any struct (cyrius 6.7.8 does not copy one through a
+# pointer, `var c: GanitaSum64 = *s;`; 6.7.15 does). While one thread writes a sum, no other may use it; threads that
+# only read or compare one can share it.
+#
+# CALLING CONVENTION. As the correctly rounded tier's (src/crmath_api.cyr's header): `x: f64` and `x: f32` take a typed
+# value or its bit pattern in an untyped one. A sum read as binary64 is an f64; read as binary32 it is the pattern in
+# the low half of an i64, as in the rest of the f32 tier. A typed f64 given to an `x: f32` is rounded to binary32 on
+# the way in: what is exact is the sum of what arrives.
+#
+# FAILURES (docs/adr/0001-failure-vocabulary.md). What writes to a sum returns 0, or -2 for an infinity, a NaN or a
+# null sum, and then changes nothing. A comparison returns -1, 0 or 1, or -2 for a NaN or a null sum. A null sum reads
+# as a NaN.
+
+# The words are fields of their own, not an i64[N]: cyrius takes an array in a struct from 6.7.22, and this bundle
+# builds from 6.7.8 on. Only the functions below read them.
+
+# A running sum of binary32 values, exact.
+struct GanitaSum32 {
+    w0; w1; w2; w3; w4; w5;
+}
+# A running sum of products of two binary32 values, exact.
+struct GanitaSumProducts {
+    w0; w1; w2; w3; w4; w5; w6; w7; w8; w9;
+}
+# A running sum of binary64 values, exact.
+struct GanitaSum64 {
+    w0; w1; w2; w3; w4; w5; w6; w7; w8; w9; w10; w11; w12; w13; w14; w15; w16; w17; w18; w19; w20;
+    w21; w22; w23; w24; w25; w26; w27; w28; w29; w30; w31; w32; w33; w34;
+}
+
+const _GSUM_SIGN = 0x8000000000000000;
+
+# ================================================================
+# Whole numbers of `many` words at w, the lowest first
+# ================================================================
+
+# Sets the many words at w to 0.
+fn _gsum_zero(w, many): i64 {
+    for (var k = 0; k < many; k += 1) { store64(w + k * 8, 0); }
+    return 0;
+}
+
+# Adds x and the carry (0 or 1) to the word at p. Returns the carry out of it.
+fn _gsum_carry(p, x, carry): i64 {
+    var s = load64(p) + x;
+    var over = (s ^ _GSUM_SIGN) < (x ^ _GSUM_SIGN);        # the unsigned s < x: the addition wrapped
+    s = s + carry;
+    store64(p, s);
+    if (carry == 1 && s == 0) { return 1; }
+    return over;
+}
+
+# Adds the 128-bit high:low, shifted up by `at` places, or takes it away with minus = 1. It reaches over three words
+# from word at / 64 on, which must exist: with at <= 64·(many - 3) + 63 they do.
+fn _gsum_put(w, many, low, high, at, minus): i64 {
+    var p = w + (at >> 6) * 8;
+    var by = at & 63;
+    var top = 0;
+    if (by != 0) {
+        top = high >> (64 - by);
+        high = (high << by) | (low >> (64 - by));
+        low = low << by;
+    }
+    # Taking away is adding what makes it 0, ~x + 1, whose words above the three are all ones.
+    var ones = 0 - minus;
+    var carry = _gsum_carry(p, low ^ ones, minus);
+    carry = _gsum_carry(p + 8, high ^ ones, carry);
+    carry = _gsum_carry(p + 16, top ^ ones, carry);
+    p = p + 24;
+    # A word of ones that meets a carry stays as it is, and so does a 0 that meets none: nothing changes from there up.
+    while (carry != minus && p < w + many * 8) {
+        carry = _gsum_carry(p, ones, carry);
+        p = p + 8;
+    }
+    return 0;
+}
+
+# How the number at w compares with m, `at` places up, negated with minus = 1: -1, 0 or 1. Two numbers in two's
+# complement compare as their highest words that differ do; the topmost has the sign, the ones below it have none.
+# Nothing is copied or written, and it mostly ends in the first word that m reaches.
+fn _gsum_cmp(w, many, m, at, minus): i64 {
+    # m's words from word `low` on: two, and its sign, which every word above repeats. Below them it has none.
+    var d: i64[3];
+    _gsum_zero(&d, 3);
+    _gsum_put(&d, 3, m, 0, at & 63, minus);
+    var low = at >> 6;
+    for (var k = many - 1; k >= 0; k -= 1) {
+        var v = load64(w + k * 8);
+        var u = 0;
+        if (k >= low) { u = if (k < low + 2) { d[k - low] } else { d[2] }; }
+        if (v != u) {
+            if (k < many - 1) {
+                v = v ^ _GSUM_SIGN;
+                u = u ^ _GSUM_SIGN;
+            }
+            if (v < u) { return 0 - 1; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+# Word k of the number's magnitude, whose lowest word that is not 0 is z; fill is 0 for a number >= 0 and all ones for
+# one below 0. -x is ~x + 1, and the 1 stops at word z: 0 below it, -w there, ~w above. So no copy is made.
+fn _gsum_mag(w, z, fill, k): i64 {
+    if (k < z) { return 0; }
+    var v = load64(w + k * 8) ^ fill;
+    if (k == z) { return v - fill; }
+    return v;
+}
+
+# The place of the highest bit of x, 0 to 63; x is not 0.
+fn _gsum_top_bit(x): i64 {
+    var n = 0;
+    for (var half = 32; half > 0; half = half >> 1) {
+        if ((x >> half) != 0) {
+            x = x >> half;
+            n = n + half;
+        }
+    }
+    return n;
+}
+
+# The pattern, without its sign, of the number of a binary format nearest to the sum, ties to even. The format has
+# `digits` significant bits, its smallest subnormal is `floor` places above the sum's unit (below it when negative),
+# and its largest numbers have the exponent field most + 1. Past them it is an infinity, as IEEE 754 rounds.
+fn _gsum_round(w, many, digits, floor, most): i64 {
+    var z = 0;
+    while (z < many && load64(w + z * 8) == 0) { z = z + 1; }
+    if (z == many) { return 0; }
+    var fill = 0 - (load64(w + (many - 1) * 8) >> 63);
+    var t = many - 1;                                      # the highest word of the magnitude that is not 0
+    while (t > z && load64(w + t * 8) == fill) { t = t - 1; }
+    # The place of the last bit that is kept.
+    var low = 64 * t + _gsum_top_bit(_gsum_mag(w, z, fill, t)) - digits + 1;
+    if (low < floor) { low = floor; }
+    if (low - floor > most) { return (most + 2) << (digits - 1); }
+    # The leading bit adds the 1 that the exponent field lacks, and so does a carry into the next power of 2.
+    var exponent = (low - floor) << (digits - 1);
+    if (low <= 0) { return exponent + (_gsum_mag(w, z, fill, 0) << (0 - low)); }      # every bit is kept
+    var k = low >> 6;
+    var by = low & 63;
+    var m = _gsum_mag(w, z, fill, k) >> by;
+    if (by != 0 && k < t) { m = m | (_gsum_mag(w, z, fill, k + 1) << (64 - by)); }
+    # The first bit that goes, and whether anything stands behind it.
+    k = (low - 1) >> 6;
+    by = (low - 1) & 63;
+    var v = _gsum_mag(w, z, fill, k);
+    if (((v >> by) & 1) == 1) {
+        if (z < k || (v & ((1 << by) - 1)) != 0 || (m & 1) == 1) { m = m + 1; }
+    }
+    return exponent + m;
+}
+
+# The sum as the nearest binary32, as bits: floor is the place of 2^-149. A sum below 0 that rounds to 0 is -0.
+fn _gsum_f32(w, many, floor): i64 {
+    if (w == 0) { return 0x7FC00000; }
+    return _gsum_round(w, many, 24, floor, 253) | ((load64(w + (many - 1) * 8) >> 63) << 31);
+}
+
+# The sum as the nearest binary64: floor is the place of 2^-1074.
+fn _gsum_f64(w, many, floor): f64 {
+    var b = 0x7FF8000000000000;
+    if (w != 0) { b = _gsum_round(w, many, 53, floor, 2045) | (load64(w + (many - 1) * 8) & _GSUM_SIGN); }
+    var r: f64 = b;
+    return r;
+}
+
+# ================================================================
+# Numbers into words
+# ================================================================
+
+# Adds x to the many words at w, `up` places above units of 2^-149, or takes it away with minus = 1. Returns 0, or -2
+# with nothing changed for an infinity, a NaN or a null w.
+fn _gsum_put32(w, many, up, x: f32, minus): i64 {
+    var b = load32(&x);
+    var e = (b >> 23) & 0xFF;
+    if (w == 0 || e == 0xFF) { return 0 - 2; }
+    var m = b & 0x7FFFFF;
+    if (e != 0) {
+        m = m | 0x800000;
+        e = e - 1;
+    }
+    return _gsum_put(w, many, m, 0, e + up, minus ^ (b >> 31));
+}
+
+# Adds x·y to the 10 words at w, or takes it away with minus = 1. Returns as _gsum_put32.
+fn _gsum_put_product(w, x: f32, y: f32, minus): i64 {
+    var a = load32(&x);
+    var b = load32(&y);
+    var e = (a >> 23) & 0xFF;
+    var f = (b >> 23) & 0xFF;
+    if (w == 0 || e == 0xFF || f == 0xFF) { return 0 - 2; }
+    var m = a & 0x7FFFFF;
+    var n = b & 0x7FFFFF;
+    if (e != 0) {
+        m = m | 0x800000;
+        e = e - 1;
+    }
+    if (f != 0) {
+        n = n | 0x800000;
+        f = f - 1;
+    }
+    return _gsum_put(w, 10, m * n, 0, e + f, minus ^ ((a ^ b) >> 31));
+}
+
+# Adds x·n to the 35 words at w, or takes it away with minus = 1; n is unsigned, up to 2^63. Returns as _gsum_put32.
+fn _gsum_put64(w, x: f64, n, minus): i64 {
+    var b = load64(&x);
+    var e = (b >> 52) & 0x7FF;
+    if (w == 0 || e == 0x7FF) { return 0 - 2; }
+    var m = b & 0xFFFFFFFFFFFFF;
+    if (e != 0) {
+        m = m | 0x10000000000000;
+        e = e - 1;
+    }
+    # The 53 bits of m by the 64 of n, in halves of 32: the middle column stays below 2^63 + 2^54.
+    var n0 = n & 0xFFFFFFFF;
+    var n1 = n >> 32;
+    var c = (m & 0xFFFFFFFF) * n0;
+    var mid = (m & 0xFFFFFFFF) * n1 + (m >> 32) * n0 + (c >> 32);
+    return _gsum_put(w, 35, (mid << 32) | (c & 0xFFFFFFFF), (m >> 32) * n1 + (mid >> 32), e, minus ^ (b >> 63));
+}
+
+# How every sum compares with what is no finite number, by its fraction bits and its sign: -1 below +∞, 1 above -∞, -2
+# for a NaN.
+fn _gsum_cmp_special(fraction, negative): i64 {
+    if (fraction != 0) { return 0 - 2; }
+    if (negative == 1) { return 1; }
+    return 0 - 1;
+}
+
+# How the many words at w, `up` places below units of 2^-149, compare with x: -1, 0 or 1, or -2 for a NaN or a null w.
+fn _gsum_cmp32(w, many, up, x: f32): i64 {
+    if (w == 0) { return 0 - 2; }
+    var b = load32(&x);
+    var e = (b >> 23) & 0xFF;
+    var m = b & 0x7FFFFF;
+    if (e == 0xFF) { return _gsum_cmp_special(m, b >> 31); }
+    if (e != 0) {
+        m = m | 0x800000;
+        e = e - 1;
+    }
+    return _gsum_cmp(w, many, m, e + up, b >> 31);
+}
+
+# ================================================================
+# Sums of binary32 values
+# ================================================================
+
+# Makes the sum 0. Returns 0, or -2 for a null s.
+fn ganita_sum32_clear(s: *GanitaSum32): i64 {
+    if (s == 0) { return 0 - 2; }
+    return _gsum_zero(s, 6);
+}
+
+# Adds x, exactly. Returns 0, or -2 with s unchanged for an infinity, a NaN or a null s.
+fn ganita_sum32_add(s: *GanitaSum32, x: f32): i64 { return _gsum_put32(s, 6, 0, x, 0); }
+
+# Takes x away, exactly: what was added and is taken away leaves nothing behind. Returns as ganita_sum32_add.
+fn ganita_sum32_sub(s: *GanitaSum32, x: f32): i64 { return _gsum_put32(s, 6, 0, x, 1); }
+
+# Compares the sum with x, exactly: -1 when it is less, 0 when it is x, 1 when it is more; an infinite x is past every
+# sum. -2 for a NaN or a null s, so `>= 0` asks whether x is reached and is never true of a NaN; for "less" test
+# `== 0 - 1`.
+#must_use
+fn ganita_sum32_cmp(s: *GanitaSum32, x: f32): i64 { return _gsum_cmp32(s, 6, 0, x); }
+
+# The binary32 value nearest to the sum, as bits: rounded once, ties to even, ±∞ past the largest. A sum of 0 is +0;
+# 0x7FC00000 (a NaN) for a null s.
+#must_use
+fn ganita_sum32_f32(s: *GanitaSum32): i64 { return _gsum_f32(s, 6, 0); }
+
+# The binary64 value nearest to the sum, rounded once, ties to even. A sum of 0 is +0; a NaN for a null s.
+#must_use
+fn ganita_sum32_f64(s: *GanitaSum32): f64 {
+    var r: f64 = _gsum_f64(s, 6, 0 - 925);
+    return r;
+}
+
+# ================================================================
+# Sums of products of two binary32 values
+# ================================================================
+
+# Makes the sum 0. Returns 0, or -2 for a null s.
+fn ganita_sum_products_clear(s: *GanitaSumProducts): i64 {
+    if (s == 0) { return 0 - 2; }
+    return _gsum_zero(s, 10);
+}
+
+# Adds x·y, exactly: neither the product nor the sum is rounded. Returns 0, or -2 with s unchanged when x or y is an
+# infinity or a NaN (0·∞ too), or s is null.
+fn ganita_sum_products_add(s: *GanitaSumProducts, x: f32, y: f32): i64 { return _gsum_put_product(s, x, y, 0); }
+
+# Takes x·y away, exactly. Returns as ganita_sum_products_add.
+fn ganita_sum_products_sub(s: *GanitaSumProducts, x: f32, y: f32): i64 { return _gsum_put_product(s, x, y, 1); }
+
+# Compares the sum with x, exactly, as ganita_sum32_cmp.
+#must_use
+fn ganita_sum_products_cmp(s: *GanitaSumProducts, x: f32): i64 { return _gsum_cmp32(s, 10, 149, x); }
+
+# The binary32 value nearest to the sum, as bits, as ganita_sum32_f32; a sum below 0 that rounds to 0 is -0.
+#must_use
+fn ganita_sum_products_f32(s: *GanitaSumProducts): i64 { return _gsum_f32(s, 10, 149); }
+
+# The binary64 value nearest to the sum, as ganita_sum32_f64.
+#must_use
+fn ganita_sum_products_f64(s: *GanitaSumProducts): f64 {
+    var r: f64 = _gsum_f64(s, 10, 0 - 776);
+    return r;
+}
+
+# ================================================================
+# Sums of binary64 values
+# ================================================================
+
+# Makes the sum 0. Returns 0, or -2 for a null s.
+fn ganita_sum64_clear(s: *GanitaSum64): i64 {
+    if (s == 0) { return 0 - 2; }
+    return _gsum_zero(s, 35);
+}
+
+# Adds x, exactly. Returns 0, or -2 with s unchanged for an infinity, a NaN or a null s.
+fn ganita_sum64_add(s: *GanitaSum64, x: f64): i64 { return _gsum_put64(s, x, 1, 0); }
+
+# Takes x away, exactly: what was added and is taken away leaves nothing behind. Returns as ganita_sum64_add.
+fn ganita_sum64_sub(s: *GanitaSum64, x: f64): i64 { return _gsum_put64(s, x, 1, 1); }
+
+# Adds x·n, exactly, for any i64 n: what n calls of ganita_sum64_add leave, at the cost of one. A negative n takes x
+# away -n times. Returns as ganita_sum64_add.
+fn ganita_sum64_add_times(s: *GanitaSum64, x: f64, n): i64 {
+    if (n < 0) { return _gsum_put64(s, x, 0 - n, 1); }
+    return _gsum_put64(s, x, n, 0);
+}
+
+# Compares the sum with x, exactly, as ganita_sum32_cmp.
+#must_use
+fn ganita_sum64_cmp(s: *GanitaSum64, x: f64): i64 {
+    if (s == 0) { return 0 - 2; }
+    var b = load64(&x);
+    var e = (b >> 52) & 0x7FF;
+    var m = b & 0xFFFFFFFFFFFFF;
+    if (e == 0x7FF) { return _gsum_cmp_special(m, b >> 63); }
+    if (e != 0) {
+        m = m | 0x10000000000000;
+        e = e - 1;
+    }
+    return _gsum_cmp(s, 35, m, e, b >> 63);
+}
+
+# The binary32 value nearest to the sum, as bits, as ganita_sum32_f32: rounded once, not by way of binary64. A sum
+# below 0 that rounds to 0 is -0.
+#must_use
+fn ganita_sum64_f32(s: *GanitaSum64): i64 { return _gsum_f32(s, 35, 925); }
+
+# The binary64 value nearest to the sum, as ganita_sum32_f64.
+#must_use
+fn ganita_sum64_f64(s: *GanitaSum64): f64 {
+    var r: f64 = _gsum_f64(s, 35, 0);
+    return r;
+}

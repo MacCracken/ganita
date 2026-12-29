@@ -380,6 +380,15 @@ fn _fd_write_nosigpipe(fd, buf, n): i64 {
     return sys_write(fd, buf, n);
 }
 
+# The bytes of the NUL-terminated string at `s`, its NUL not counted. For a module that includes this file and not
+# lib/string.cyr, whose names (strlen here) it would hand to every program that includes it: lib/args.cyr's Linux arm
+# and lib/sys.cyr, each with its own until 6.8.4. CHANGELOG [6.8.4]
+fn _sys_cstr_len(s): i64 {
+    var n = 0;
+    while (load8(s + n) != 0) { n = n + 1; }
+    return n;
+}
+
 # ── The auxiliary vector (6.7.21) ──
 # The kernel hands every Linux process its auxv: (tag, value) u64 pairs ending in AT_NULL (0),
 # laid out on the initial stack right above envp's NULL — [sp0] = argc, argv[], NULL, envp[], NULL,

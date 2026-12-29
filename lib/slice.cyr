@@ -6,23 +6,18 @@
 #   offset 0: ptr (i64) — pointer to first element
 #   offset 8: len (i64) — element count
 #
-# v5.8.15 §7: bounds-aware indexing — `s[i]` on a slice-typed
-# local lowers to `_slice_idx_get_W(&s, i)` where W is the
-# element byte-width tracked at PARSE_VAR time (v5.8.14 §6's
-# GSLICE_W). Each helper reads s.len, traps on out-of-range
-# (idx < 0 OR idx >= len), then loads the element via the
-# correct sized load. Bounds checks are default-on for safety;
-# the slice_unchecked_get_W variants opt out for perf hot
-# paths (consumer's responsibility to guarantee in-range).
-#
-# Element-width selection happens at parse time — each `s[i]`
-# call site emits a call to the helper matching s's element
-# width (1/2/4/8/16). On bounds violation, helpers print
-# `slice bounds violation\n` to stderr and exit 134.
-# 6.7.8: an [i8] / [i16] / [i32] element is read through
-# `_slice_idx_addr` (below) and loaded SIGN-extended by the
-# compiler, as a typed array's / a field's is; the getters
-# below zero-extend (u8 / u16 / u32).
+# v5.8.15 §7: bounds-aware indexing — `s[i]` and `s[i] = v` on
+# a slice-typed local compare i with 0 and with s.len, in every
+# build. 6.8.5: the compiler writes the two compares and the
+# load or store of the element where the access stands, at the
+# element's width (1/2/4/8/16; an [i8] / [i16] / [i32] element
+# sign-extended); it was a call of a `_slice_idx_*` fn below.
+# What it takes from this file is `_slice_bounds_trap`: an index
+# out of range prints `slice bounds violation\n` to stderr and
+# exits 134. The `_slice_idx_*` fns do the same for a slice
+# reached through its address, the slice_unchecked_get_W ones
+# with no check (the caller guarantees the range).
+# CHANGELOG [6.8.5]
 
 include "lib/syscalls.cyr"
 # 6.6.9: slice_copy_bytes / slice_eq_bytes call memcpy / memeq (string.cyr); this file included
@@ -40,7 +35,7 @@ include "lib/string.cyr"
 #   var data[5];
 #   store8(&data, 65);  store8(&data + 1, 66);  ...
 #   var s: [u8] = 0;
-#   slice_set(&s, &data, 5);
+#   slice_set(&s, &data, 5);     # with `var data: u8[5]`: `var s: [u8] = &data;` (6.8.5)
 #   var p = slice_ptr(&s);   # &data   (s.ptr in the declaring fn)
 #   var n = slice_len(&s);   # 5       (s.len)
 #   var first = s[0];        # 65, checked against s.len
@@ -173,34 +168,32 @@ fn vec_as_slice(dst, v): i64 {
 #
 # Each `_slice_idx_get_W` helper takes (s_addr, idx), validates
 # idx is in [0, s.len), and returns the element via the W-byte
-# load. PARSE_FACTOR's slice-subscript path emits a call to the
-# helper matching the slice's tracked element width (GSLICE_W
-# from v5.8.14 §6). On out-of-range, prints to stderr and
-# exits 134.
+# load. On out-of-range, prints to stderr and exits 134. The
+# compiler called them for `s[i]` until 6.8.5; a program may.
 #
 # `slice_unchecked_get_W` variants skip the bounds check —
 # consumer must guarantee 0 <= idx < s.len. Faster but unsafe.
 
+# Where every index out of a slice's range ends, `s[i]`'s own too: the compiler calls it by its name, with no argument.
 fn _slice_bounds_trap(): i64 {
     sys_write(2, "slice bounds violation\n", 23);
     sys_exit(134);
     return 0;
 }
 
-# Width-1: u8 elements. Returns zero-extended byte value (an [i8]
-# read goes through _slice_idx_addr, sign-extended — 6.7.8).
+# Width-1: u8 elements. Returns zero-extended byte value.
 fn _slice_idx_get_1(s_addr, idx): i64 {
     if (idx < 0 || idx >= load64(s_addr + 8)) { _slice_bounds_trap(); }
     return load8(load64(s_addr) + idx);
 }
 
-# Width-2: u16 elements (an [i16] read: _slice_idx_addr, 6.7.8).
+# Width-2: u16 elements.
 fn _slice_idx_get_2(s_addr, idx): i64 {
     if (idx < 0 || idx >= load64(s_addr + 8)) { _slice_bounds_trap(); }
     return load16(load64(s_addr) + idx * 2);
 }
 
-# Width-4: u32 elements (an [i32] read: _slice_idx_addr, 6.7.8).
+# Width-4: u32 elements.
 fn _slice_idx_get_4(s_addr, idx): i64 {
     if (idx < 0 || idx >= load64(s_addr + 8)) { _slice_bounds_trap(); }
     return load32(load64(s_addr) + idx * 4);
@@ -220,10 +213,8 @@ fn _slice_idx_get_16(s_addr, idx): i64 {
     return load64(s_addr) + idx * 16;
 }
 
-# 6.7.8 (C2-6a): the ADDRESS of element `idx` of a slice whose elements are `w` bytes (1, 2, 4 or
-# 8), checked as the getters check a read. `s[i] = v`, `s[i] OP= v` and a for step store through
-# it (the compiler emits the call), so a slice write is bounds-checked in every mode, as a read is;
-# an [i8] / [i16] / [i32] read loads through it too, sign-extended (6.7.8, C2-6c).
+# 6.7.8 (C2-6a): the ADDRESS of element `idx` of a slice whose elements are `w` bytes, checked as
+# the getters check a read.
 fn _slice_idx_addr(s_addr, idx, w): i64 {
     if (idx < 0 || idx >= load64(s_addr + 8)) { _slice_bounds_trap(); }
     return load64(s_addr) + idx * w;

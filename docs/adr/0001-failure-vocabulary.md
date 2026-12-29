@@ -1,6 +1,6 @@
 # ADR 0001 — One failure vocabulary across the matrix and linalg surface
 
-**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0, 1.4.1, 1.5.0 and 1.5.3, see the end)
+**Status**: Accepted (amended at 1.2.12, 1.3.0, 1.3.1, 1.4.0, 1.4.1, 1.5.0, 1.5.3 and 1.6.0, see the end)
 **Date**: 2026-09-07
 **Version**: 1.2.3
 
@@ -248,3 +248,18 @@ writes nothing after it.
   not an allocation failure, for it takes no memory, and its `-3` is not non-convergence.
 - The errno, not one code for "not written", because cyrius's own print helpers answer it since
   6.8.3, so one test serves both, and because the caller can act on the difference.
+
+## Amendment — 1.6.0 (2026-12-29)
+
+**The exact running sums follow it** ([ADR 0009](0009-exact-sums-are-fixed-width-integers.md)). What
+writes to a sum is a status function: `0`, or `-2` for an infinity, a NaN or a null sum, with nothing
+changed. It never returns `-1` or `-3`.
+
+- **A comparison (`_cmp`) returns `-1`, `0` or `1` as an answer**, so `< 0` is not its failure test: `-2`
+  is, for a NaN or a null sum. `-1` there is "less", not an allocation failure. The common question, "is x
+  reached", is `>= 0`, which no failure passes.
+- **A null sum reads as a NaN**, `0x7FF8000000000000`, or the pattern `0x7FC00000` in binary32.
+
+**`ganita_mat_is_symmetric` is a `bool`** (and its alias). It answers what it did, `true` and `false`
+reading as the integers `1` and `0`, so no caller's test changes; a caller may now bind it to a `bool`.
+A failure is still `false`.

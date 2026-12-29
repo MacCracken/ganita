@@ -23,11 +23,10 @@
 # while mkdir and open worked on the same path (wine does not enforce MAX_PATH). The 509/511-byte
 # caps that stood in front of the old widen are gone with it.
 #
-# Self-contained on purpose: lib/fs.cyr's dependency contract is
-# string/alloc/str/vec/syscalls — it does NOT pull in args.cyr or process_win.cyr,
-# so this file carries its own UTF-16 → UTF-8 helper rather than reusing
-# _args_w2u8 (which would force every fs.cyr consumer to also include that module,
-# FATAL under --strict). _fs_narrow mirrors lib/args.cyr::_args_w2u8.
+# lib/fs.cyr's dependency contract is string/alloc/str/vec/syscalls — it does NOT pull in args.cyr
+# or process_win.cyr. A name's UTF-16 → UTF-8 is lib/utf16.cyr's, a file of that one fn, which
+# args.cyr uses too (6.8.4; it had a copy here).
+include "lib/utf16.cyr"
 
 # WIN32_FIND_DATAW field offsets (pack=4): dwFileAttributes@0, cFileName@44
 # (WCHAR[260]); total sizeof = 592. FILE_ATTRIBUTE_DIRECTORY = 0x10.
@@ -74,70 +73,6 @@ fn _fs_zpath(path: Str, star, dst, cap): i64 {
     return out;
 }
 
-# Convert ONE UTF-16LE NUL-terminated wide string at `w` into UTF-8 in `dst`
-# (≤ cap bytes), NUL-terminated; returns bytes written EXCLUDING the NUL.
-# Surrogate pairs (U+10000+) decode to 4-byte UTF-8. Mirror of
-# lib/args.cyr::_args_w2u8 (kept local so fs.cyr stays decoupled from args.cyr).
-fn _fs_narrow(w, dst, cap): i64 {
-    var i = 0;
-    var o = 0;
-    var lo = 0;
-    var hi = 0;
-    var cu = 0;
-    var cp = 0;
-    var lo2 = 0;
-    var hi2 = 0;
-    var cu2 = 0;
-    var done = 0;
-    while (done == 0) {
-        lo = load8(w + i);
-        hi = load8(w + i + 1);
-        cu = lo | (hi << 8);
-        if (cu == 0) {
-            done = 1;
-        } else {
-            cp = cu;
-            i = i + 2;
-            if (cu >= 0xD800) {
-                if (cu <= 0xDBFF) {
-                    lo2 = load8(w + i);
-                    hi2 = load8(w + i + 1);
-                    cu2 = lo2 | (hi2 << 8);
-                    if (cu2 >= 0xDC00) {
-                        if (cu2 <= 0xDFFF) {
-                            cp = 0x10000 + ((cu - 0xD800) << 10) + (cu2 - 0xDC00);
-                            i = i + 2;
-                        }
-                    }
-                }
-            }
-            if (o + 5 < cap) {
-                if (cp < 0x80) {
-                    store8(dst + o, cp);
-                    o = o + 1;
-                } elif (cp < 0x800) {
-                    store8(dst + o, 0xC0 | (cp >> 6));
-                    store8(dst + o + 1, 0x80 | (cp & 0x3F));
-                    o = o + 2;
-                } elif (cp < 0x10000) {
-                    store8(dst + o, 0xE0 | (cp >> 12));
-                    store8(dst + o + 1, 0x80 | ((cp >> 6) & 0x3F));
-                    store8(dst + o + 2, 0x80 | (cp & 0x3F));
-                    o = o + 3;
-                } else {
-                    store8(dst + o, 0xF0 | (cp >> 18));
-                    store8(dst + o + 1, 0x80 | ((cp >> 12) & 0x3F));
-                    store8(dst + o + 2, 0x80 | ((cp >> 6) & 0x3F));
-                    store8(dst + o + 3, 0x80 | (cp & 0x3F));
-                    o = o + 4;
-                }
-            }
-        }
-    }
-    store8(dst + o, 0);
-    return o;
-}
-
 # The Windows arm of fs.cyr's `_fs_list` (dir_list / dir_list_checked / the walkers sit on it):
 # every entry but `.` and `..` through `_fs_entry`. 0, or -1 when the directory could not be
 # enumerated.
@@ -171,7 +106,7 @@ fn _fs_list(path: Str, names, types, join): i64 {
     var name8[1056];
     var more = 1;
     while (more != 0) {
-        var nl = _fs_narrow(&fd + 44, &name8, 1056);   # cFileName (UTF-16) → UTF-8
+        var nl = _utf16_to_utf8(&fd + 44, &name8, 1056);   # cFileName (UTF-16) → UTF-8
         var skip = 0;
         if (load8(&name8) == 46) {
             if (load8(&name8 + 1) == 0) { skip = 1; }
@@ -214,7 +149,7 @@ fn _dir_list_into_win(path: Str, scratch, names, names_cap, offs, max_entries): 
     var npos = 0;
     var more = 1;
     while (more != 0) {
-        var nl = _fs_narrow(scratch + 44, &name8, 1056);
+        var nl = _utf16_to_utf8(scratch + 44, &name8, 1056);
         var skip = 0;
         if (load8(&name8) == 46) {
             if (nl == 1) { skip = 1; }

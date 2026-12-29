@@ -1,6 +1,6 @@
 # 0006 — The correctly rounded tier is opt-in `_cr` names, vendored from sibling tags
 
-**Status**: Accepted (amended at 1.3.1, 1.5.1 and 1.5.2, see the end)
+**Status**: Accepted (amended at 1.3.1, 1.5.1, 1.5.2 and 1.6.0, see the end)
 **Date**: 2026-12-07
 **Version**: 1.3.0
 
@@ -172,3 +172,16 @@ untyped.
   in ganita changed: the parameters were `f64` already. `f32_to` gives the same value on every
   toolchain, so code that must build on an older one keeps it. An untyped value still crosses by its
   bits, and a binary32 function's i64 result is still a pattern, never to be bound to an f64.
+
+## Amended at 1.6.0
+
+- **hypot_cr and a signalling NaN beside an infinity** (roadmap G-19). hypot(±∞, y) = +∞ holds for every y
+  that is not a signalling NaN (IEEE 754-2019 §9.2.1); through 1.5.3 both `hypot_cr` forms gave +∞ for that one
+  too. They return it quieted now, sign and payload kept, as glibc's `hypot` does and as 1.5.1 settled for
+  `pow_cr`. The test is ganita's own, in `src/crmath_api.cyr`, made only under an infinite result, and in the
+  binary32 form on the binary32 bits, because widening quiets the NaN. Plain `ganita_f64_hypot` and
+  `ganita_f32_hypot` keep +∞ (C99 Annex F), so `ganita_f32_hypot` and `ganita_f32_hypot_cr` now differ in that
+  one case.
+- **`ganita_f32_tanh_fast` is typed** (roadmap G-13): `x: f32`, as every binary32 function of the tier, so the
+  "untyped" sentence of *Typed signatures* above holds for `ganita_f64_tanh_fast` alone.
+  [ADR 0007](0007-tanh-fast-is-opt-in.md)'s 1.6.0 amendment has what changes for a caller.

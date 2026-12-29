@@ -36,7 +36,7 @@ include "lib/str.cyr"
 # path_which reads PATH and stats each candidate through it (env_block, xstat). io.cyr includes
 # nothing of this module, so there is no cycle. CHANGELOG [6.7.16] [6.7.20]
 include "lib/io.cyr"
-# The process-tree lists are private mappings (mmap_anon): `_proc_map`. CHANGELOG [6.8.1]
+# The process-tree lists are private mappings: `_mmap_anon_upto`. CHANGELOG [6.8.1]
 include "lib/mmap.cyr"
 
 # v6.0.51: Win32 has no fork/exec — the Windows process surface lives in a
@@ -579,25 +579,6 @@ fn _proc_is_pid(p): i64 {
 }
 
 #ifdef CYRIUS_TARGET_LINUX
-# `n` zeroed bytes for a list of processes: a private anonymous mapping, 0 when refused. Never
-# alloc(): see _PROC_TREE_CAP above. The heap's single-allocation bound, ALLOC_MAX, still applies.
-# CHANGELOG [6.8.1]
-fn _proc_map(n): i64 {
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
-}
-
-# Append `v` (>= 0) in decimal at `p`; returns the byte after it.
-fn _proc_put_dec(p, v): i64 {
-    var t[24];
-    var n = 0;
-    if (v == 0) { store8(&t, 48); n = 1; }
-    while (v > 0) { store8(&t + n, 48 + v % 10); v = v / 10; n += 1; }
-    var i = 0;
-    while (i < n) { store8(p + i, load8(&t + n - 1 - i)); i += 1; }
-    return p + n;
-}
-
 fn _proc_put_str(p, s): i64 {
     var i = 0;
     while (load8(s + i) != 0) { store8(p + i, load8(s + i)); i += 1; }
@@ -619,9 +600,9 @@ fn _proc_tree_has(tb, n, p): i64 {
 # tree block `tb` from index `n`; the new count.
 fn _proc_tree_add(tb, pid, tid, n): i64 {
     var path[80];
-    var e = _proc_put_dec(_proc_put_str(&path, "/proc/"), pid);
+    var e = _io_put_dec(_proc_put_str(&path, "/proc/"), pid);
     e = _proc_put_str(e, "/task");
-    if (tid > 0) { e = _proc_put_str(_proc_put_dec(_proc_put_str(e, "/"), tid), "/children"); }
+    if (tid > 0) { e = _proc_put_str(_io_put_dec(_proc_put_str(e, "/"), tid), "/children"); }
     store8(e, 0);
     var fd = sys_open(&path, 0, 0);
     if (fd < 0) { return n; }
@@ -668,7 +649,7 @@ fn _proc_tree_add(tb, pid, tid, n): i64 {
 # snapshotted and the kill ends the direct child alone. CHANGELOG [6.6.10] [6.8.1]
 fn _proc_tree_new(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
-    return _proc_map(_PROC_TREE_SIZE);
+    return _mmap_anon_upto(_PROC_TREE_SIZE, ALLOC_MAX);
     #endif
     #ifndef CYRIUS_TARGET_LINUX
     return 0;
@@ -726,7 +707,7 @@ fn _proc_tree_late(tb, root, n): i64 {
 fn _proc_zombie(p): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     var path[48];
-    var e = _proc_put_str(_proc_put_dec(_proc_put_str(&path, "/proc/"), p), "/stat");
+    var e = _proc_put_str(_io_put_dec(_proc_put_str(&path, "/proc/"), p), "/stat");
     store8(e, 0);
     var b[512];
     var fd = sys_open(&path, 0, 0);
@@ -789,8 +770,8 @@ fn _proc_snap_sweep(snap, n, sig): i64 {
 #   macOS: there is no /proc, so "the tree" is `pid`'s PROCESS GROUP — the whole group gets
 #          one TERM, then one KILL. That covers the tree when the child called setsid() before
 #          exec (this module's verbs do when a deadline is set; cbt's batch runner and
-#          lib/async_macos.cyr's async_run_process always do). A child that does not lead a
-#          group of its own is ended alone.
+#          lib/async_macos.cyr's async_run_process and async_timeout always do). A child that does not lead a
+#          group of its own is ended alone, and what called setsid() itself is out of reach.
 # Not defined on Windows (a process there is a HANDLE; process_win.cyr ends a tree through a
 # Job object). The agnos peer defines it on kill#16's tree bit.
 # 6.6.10: public. It was the private `_proc_kill_tree` (6.6.8), so every other deadline in the
@@ -832,10 +813,13 @@ fn _proc_kill_group(pid, stbuf): i64 {
 #   got   0 until `pid` is reaped; 1 reaped into the caller's status buffer; 2 waitpid failed.
 #   n, snap   the /proc descendant snapshot (Linux, `grp` 0): `n` entries at `snap`, a tree block of
 #         this kill's own from begin to finish (0: none). A begun kill must be finished: that unmaps it.
-#   group   (`grp` 0) 1 while `pid`'s process group, when it leads one, has a member: the finish KILLs
+#   group   1 until `pid` is reaped and its process group is empty, or was never made: the finish KILLs
 #         that group. ⛔ 6.8.1 — a command that started a process in its TERM trap and then exited left it
 #         running: with the command reaped nothing lists it any more. 0 once the group is seen empty,
 #         for then its number can be a stranger's. CHANGELOG [6.8.1]
+#         ⛔ 6.8.5 — not asked at the TERM: a child whose limit is over before it has called setsid(), and
+#         which ignores the TERM, makes its group after that, and what it left there ran on. While `pid` is not
+#         reaped no other process can lead a group of that number. CHANGELOG [6.8.5]
 const _PROC_KILL_STATE = 48;
 
 # Begin ending `pid`: with `grp` 1 target its process group when it leads one, else snapshot its
@@ -845,7 +829,7 @@ fn _proc_kill_begin(ks, pid, grp): i64 {
     store64(ks + 16, 0);
     store64(ks + 24, 0);
     store64(ks + 32, 0);
-    store64(ks + 40, 0);
+    store64(ks + 40, 1);
     var tgt = pid;
     if (grp == 1) {
         if (sys_kill(0 - pid, 0) == 0) { tgt = 0 - pid; }
@@ -853,7 +837,6 @@ fn _proc_kill_begin(ks, pid, grp): i64 {
         var tb = _proc_tree_new();
         store64(ks + 24, _proc_tree_collect(tb, pid));
         store64(ks + 32, tb);
-        if (sys_kill(0 - pid, 0) == 0) { store64(ks + 40, 1); }
     }
     store64(ks + 8, tgt);
     sys_kill(tgt, 15);
@@ -874,11 +857,7 @@ fn _proc_kill_step(ks, stbuf): i64 {
     }
     if (load64(ks + 16) == 0) { _proc_snap_sweep(load64(ks + 32), load64(ks + 24), 0); return 0; }
     if (load64(ks + 40) == 1) { if (sys_kill(0 - pid, 0) != 0) { store64(ks + 40, 0); } }
-    var tgt = load64(ks + 8);
-    if (tgt != pid) {
-        if (sys_kill(tgt, 0) != 0) { return 1; }
-        return 0;
-    }
+    if (load64(ks + 8) != pid) { return load64(ks + 40) == 0; }
     if (_proc_snap_sweep(load64(ks + 32), load64(ks + 24), 15) == 0) { return 1; }
     return 0;
 }
@@ -888,13 +867,11 @@ fn _proc_kill_step(ks, stbuf): i64 {
 # snapshot. Returns 0. The caller must not waitpid `pid` again.
 fn _proc_kill_finish(ks, stbuf): i64 {
     var pid = load64(ks);
-    var tgt = load64(ks + 8);
     var snap = load64(ks + 32);
     var root = pid;
     if (load64(ks + 16) != 0) { root = 0; }
     var n = _proc_tree_late(snap, root, load64(ks + 24));
     _proc_snap_sweep(snap, n, 9);
-    if (tgt != pid) { sys_kill(tgt, 9); }
     if (load64(ks + 40) == 1) { sys_kill(0 - pid, 9); }
     if (load64(ks + 16) == 0) { sys_kill(pid, 9); sys_waitpid(pid, stbuf, 0); }
     _proc_snap_sweep(snap, n, 0);
@@ -995,8 +972,8 @@ var _proc_sr_open = 0;      # 1 between a SUCCESSFUL begin and its end — end d
 # the caller then runs without one, exactly as before 6.6.10.
 fn _proc_subreap_begin(): i64 {
     #ifdef CYRIUS_TARGET_LINUX
-    if (_proc_sr_tree == 0) { _proc_sr_tree = _proc_map(_PROC_TREE_SIZE); }
-    if (_proc_sr_pre == 0) { _proc_sr_pre = _proc_map(_PROC_TREE_CAP * 8); }
+    if (_proc_sr_tree == 0) { _proc_sr_tree = _mmap_anon_upto(_PROC_TREE_SIZE, ALLOC_MAX); }
+    if (_proc_sr_pre == 0) { _proc_sr_pre = _mmap_anon_upto(_PROC_TREE_CAP * 8, ALLOC_MAX); }
     if (_proc_sr_tree == 0 || _proc_sr_pre == 0) { return 0 - 1; }
     var cur[8];
     store64(&cur, 0);
@@ -1173,17 +1150,6 @@ fn _exec3(cmd, arg1, arg2): i64 {
     sys_exit(127);
 }
 
-# Point `target` (0 / 1 / 2) at `fd` and drop `fd` — unless `fd` already IS `target`. A parent
-# that started with a std fd closed hands that number to the next pipe or open (fds 0 and 1
-# closed: the capture pipe is (0, 1); fd 2 closed: the child's /dev/null opens at 2), and
-# `dup2(fd, fd)` is a no-op: closing `fd` then closed the redirect it had just made, so the
-# exec'd program started with that std fd closed and a capture read 0 bytes. CHANGELOG [6.7.15]
-fn _proc_redirect(fd, target): i64 {
-    sys_dup2(fd, target);
-    if (fd != target) { sys_close(fd); }
-    return 0;
-}
-
 # Run a command and wait for it. Returns Result(exit_code).
 fn run(cmd, arg1, arg2): Result {
     var _pg_ppid = sys_getpid();
@@ -1219,9 +1185,9 @@ fn run_capture(cmd, arg1, arg2, buf, buflen): Result {
     if (pid == 0) {
         _proc_child_guard(_pg_ppid);
         sys_close(read_fd);
-        _proc_redirect(write_fd, 1);
+        _io_redirect(write_fd, 1);
         var devnull = sys_open("/dev/null", 1, 0);   # 1 = O_WRONLY (Linux/macOS native; PE backend reroutes)
-        if (devnull >= 0) { _proc_redirect(devnull, 2); }
+        if (devnull >= 0) { _io_redirect(devnull, 2); }
         _exec3(cmd, arg1, arg2);
     }
     sys_close(write_fd);
@@ -1346,7 +1312,7 @@ fn _proc_exec_wait(cmd, argv, envp, quiet: bool): i64 {
         _proc_child_guard(_pg_ppid);
         if (quiet) {
             var devnull = sys_open("/dev/null", 1, 0);   # 1 = O_WRONLY (mirrors run_capture)
-            if (devnull >= 0) { _proc_redirect(devnull, 2); }
+            if (devnull >= 0) { _io_redirect(devnull, 2); }
         }
         sys_execve(cmd, argv, envp);
         sys_exit(127);
@@ -1376,9 +1342,9 @@ fn _proc_capture(cmd, argv, envp, buf, buflen, status_out): i64 {
     if (pid == 0) {
         _proc_child_guard(_pg_ppid);
         sys_close(rfd);
-        _proc_redirect(wfd, 1);
+        _io_redirect(wfd, 1);
         var devnull = sys_open("/dev/null", 1, 0);   # 1 = O_WRONLY (mirrors run_capture)
-        if (devnull >= 0) { _proc_redirect(devnull, 2); }
+        if (devnull >= 0) { _io_redirect(devnull, 2); }
         sys_execve(cmd, argv, envp);
         sys_exit(127);
     }
@@ -1398,7 +1364,7 @@ fn _proc_capture(cmd, argv, envp, buf, buflen, status_out): i64 {
         _proc_end_cut_group(pid);
     }
     if (cut == 2 && reaped == 1) { reaped = 0 - 1; }
-    _proc_store_status(status_out, reaped, load32(&stbuf));
+    _io_store_status(status_out, reaped, load32(&stbuf));
     return total;
 }
 
@@ -1416,25 +1382,6 @@ fn exec_vec(args): i64 {
     var envp = _proc_no_env();
     if (envp == 0) { return 0 - 1; }
     return _proc_exec_wait(vec_get(args, 0), argv, envp, false);
-}
-
-# Decode a wait(2) status word into `status_out`'s two i64 slots (the shape
-# lib/regression.cyr's `regression_exec_capture_status` uses): [0] = exit code (0..255),
-# 128+sig on a signal death, -2 when `reaped` == 0 (the deadline killed it), -1 when
-# `reaped` < 0 (waitpid never reaped the child, so `st` is not a status and is NOT decoded);
-# [1] = 1 iff a signal killed the child (a crash — `exit(139)` and SIGSEGV both read 139 in
-# slot 0).
-fn _proc_store_status(status_out, reaped, st): i64 {
-    var code = 0 - 1;
-    var sig = 0;
-    if (reaped == 1) {
-        if (WIFEXITED(st) == 1) { code = WEXITSTATUS(st); }
-        if (WIFSIGNALED(st) == 1) { code = 128 + WTERMSIG(st); sig = 1; }
-    }
-    if (reaped == 0) { code = 0 - 2; }
-    store64(status_out, code);
-    store64(status_out + 8, sig);
-    return 0;
 }
 
 # Run command with cstr args vec, capture stdout, and REPORT HOW IT ENDED. Returns bytes
@@ -1738,10 +1685,10 @@ fn _proc_feed_pump(fs, pid, data, n, buf, cap, stbuf): i64 {
 
 # The child of exec_feed: stdin from `ifd`, stderr into `efd`, stdout to /dev/null. Never returns.
 fn _proc_feed_child(ifd, efd, prog, argv, envp): i64 {
-    _proc_redirect(ifd, 0);
-    _proc_redirect(efd, 2);
+    _io_redirect(ifd, 0);
+    _io_redirect(efd, 2);
     var devnull = sys_open("/dev/null", 1, 0);                   # 1 = O_WRONLY (mirrors run_capture)
-    if (devnull >= 0) { _proc_redirect(devnull, 1); }
+    if (devnull >= 0) { _io_redirect(devnull, 1); }
     sys_execve(prog, argv, envp);
     sys_exit(127);
 }
@@ -1798,7 +1745,7 @@ fn exec_feed(args, data, n, err_buf, err_cap, err_len_out, status_out): i64 {
     store32(&stbuf, 0 - 1);
     var reaped = _proc_feed_pump(&fs, pid, data, n, err_buf, err_cap, &stbuf);
     if (err_len_out != 0) { store64(err_len_out, load64(&fs + 32)); }
-    _proc_store_status(status_out, reaped, load32(&stbuf));
+    _io_store_status(status_out, reaped, load32(&stbuf));
     return load64(&fs + 24);
 }
 

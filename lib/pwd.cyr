@@ -39,7 +39,7 @@
 include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/syscalls.cyr"
-include "lib/io.cyr"      # _io_keep_file and its slot
+include "lib/io.cyr"      # _io_keep_file and its slot, and what this reader shares with grp.cyr and shadow.cyr
 
 # The largest /etc/passwd that is read. A longer one is "not readable" (-1 from every lookup), never the
 # first part of it: that answered "no such user" for an account past the cut. CHANGELOG [6.8.3]
@@ -75,56 +75,6 @@ fn _pwd_load(): i64 {
     if (_io_keep_file("/etc/passwd", &_pwd_slot, PWD_BUF_MAX) <= 0) { return 0; }
     return load64(&_pwd_slot);
     #endif
-}
-
-# Parse the uid / gid field [p, end): one optional '-', then decimal digits that run to `end`.
-# Writes the value to `out` and returns 1; returns 0 — `out` untouched — for a field that is not
-# one number end to end (empty, a lone '-', any other byte), and the caller skips the line.
-# ⛔ 6.7.12 — this read a digit run and stopped at the first non-digit, unchecked, so Darwin's
-# first record `nobody:*:-2:-2:…` parsed as uid 0 gid 0 and answered `pwd_getpwuid(0)` on both
-# Macs; nobody keeps its own -2 now (`id -u nobody` there). The value travels through `out`: the
-# old packed `(v << 32) | span` return could not carry a negative value. CHANGELOG [6.7.12]
-# ⛔ 6.8.3 — a number that is no id is no field either: an id is 0 .. 4294967295, or down to -2147483648 in the signed
-# form. 18446744073709551616 (2^64) wrapped to 0, so the user of such a line was who pwd_getpwuid(0) answered, and
-# 4294967296 is what a 32-bit id of 0 reads as. CHANGELOG [6.8.3]
-fn _pwd_id_field(p, end, out): i64 {
-    var i = 0;
-    var neg = 0;
-    if (p < end) {
-        if (load8(p) == 45) { neg = 1; i = 1; }     # '-'
-    }
-    var v = 0;
-    var nd = 0;
-    while (p + i < end) {
-        var c = load8(p + i);
-        if (c < 48) { return 0; }                   # '0'
-        if (c > 57) { return 0; }                   # '9'
-        v = v * 10 + (c - 48);
-        if (v > 4294967295) { return 0; }
-        nd = nd + 1;
-        i = i + 1;
-    }
-    if (nd == 0) { return 0; }
-    if (neg == 1) {
-        if (v > 2147483648) { return 0; }
-        v = 0 - v;
-    }
-    store64(out, v);
-    return 1;
-}
-
-# Copy bytes [p, p+n) to strbuf at offset *soff, null-terminate,
-# return the pre-increment offset (pointer into strbuf) or -1 on
-# overflow. Updates soff in place via out-param semantics: caller
-# must read the side-effect via load64(&soff).
-fn _pwd_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
-    var soff = load64(soff_ptr);
-    if (soff + n + 1 > strbufsz) { return 0 - 1; }
-    var dst = strbuf + soff;
-    memcpy(dst, p, n);
-    store8(dst + n, 0);
-    store64(soff_ptr, soff + n + 1);
-    return dst;
 }
 
 # Parse one /etc/passwd line starting at `line_start` (inclusive),
@@ -173,22 +123,22 @@ fn _pwd_parse_line(line_start, line_end, matcher, ctx, pwrec, strbuf, strbufsz):
     # Parse uid / gid — a field that is not one number is a malformed line (6.7.12)
     var uid = 0;
     var gid = 0;
-    if (_pwd_id_field(f2_s, f2_e, &uid) == 0) { return 0; }
-    if (_pwd_id_field(f3_s, f3_e, &gid) == 0) { return 0; }
+    if (_io_id_field(f2_s, f2_e, &uid) == 0) { return 0; }
+    if (_io_id_field(f3_s, f3_e, &gid) == 0) { return 0; }
 
     # Another user's record is not copied: a long one before the one asked for was -2 (6.8.3)
     if (fncall4(matcher, f0_s, f0_e - f0_s, uid, ctx) != 1) { return 0; }
 
     # Stash strings
-    var name_p  = _pwd_stash(f0_s, f0_e - f0_s, strbuf, soff_ptr, strbufsz);
+    var name_p  = _io_stash(f0_s, f0_e - f0_s, strbuf, soff_ptr, strbufsz);
     if (name_p < 0) { return 0 - 2; }
-    var pass_p  = _pwd_stash(f1_s, f1_e - f1_s, strbuf, soff_ptr, strbufsz);
+    var pass_p  = _io_stash(f1_s, f1_e - f1_s, strbuf, soff_ptr, strbufsz);
     if (pass_p < 0) { return 0 - 2; }
-    var gecos_p = _pwd_stash(f4_s, f4_e - f4_s, strbuf, soff_ptr, strbufsz);
+    var gecos_p = _io_stash(f4_s, f4_e - f4_s, strbuf, soff_ptr, strbufsz);
     if (gecos_p < 0) { return 0 - 2; }
-    var dir_p   = _pwd_stash(f5_s, f5_e - f5_s, strbuf, soff_ptr, strbufsz);
+    var dir_p   = _io_stash(f5_s, f5_e - f5_s, strbuf, soff_ptr, strbufsz);
     if (dir_p < 0) { return 0 - 2; }
-    var shell_p = _pwd_stash(f6_s, f6_e - f6_s, strbuf, soff_ptr, strbufsz);
+    var shell_p = _io_stash(f6_s, f6_e - f6_s, strbuf, soff_ptr, strbufsz);
     if (shell_p < 0) { return 0 - 2; }
 
     # Fill pwrec
@@ -238,21 +188,14 @@ fn _pwd_find(matcher, ctx, pwrec, strbuf, strbufsz): i64 {
     return 0;
 }
 
-fn _pwd_match_uid(name, n, uid, ctx): i64 {
-    if (uid == ctx) { return 1; }
-    return 0;
-}
-
-fn _pwd_match_name(name, n, uid, ctx): i64 { return _io_span_is(name, n, ctx); }
-
 # Look up a record by numeric uid.
 fn pwd_getpwuid(uid, pwrec, strbuf, strbufsz): i64 {
-    return _pwd_find(&_pwd_match_uid, uid, pwrec, strbuf, strbufsz);
+    return _pwd_find(&_io_match_id, uid, pwrec, strbuf, strbufsz);
 }
 
 # Look up a record by username (null-terminated cstring).
 fn pwd_getpwnam(name, pwrec, strbuf, strbufsz): i64 {
-    return _pwd_find(&_pwd_match_name, name, pwrec, strbuf, strbufsz);
+    return _pwd_find(&_io_match_name, name, pwrec, strbuf, strbufsz);
 }
 
 # v5.8.31 — PwdError variants. Maps the int-return contract:

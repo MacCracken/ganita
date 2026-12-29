@@ -1181,8 +1181,9 @@ fn fd_restore_flags(fd, saved): i64 { return 0 - 38; }
 # The calling thread's last Winsock error, negated: -WSAGetLastError (0xF024). WSAGetLastError
 # returns a C `int` and the reroute defines only eax (no extension in the emitter), so the
 # value is masked to 32 bits before it is negated. Never 0: a failure must not read as
-# success. Same contract as lib/net.cyr's _net_wsa_err, which this file cannot include.
-# CHANGELOG [6.6.16]
+# success. Read it straight after the failing call: it is per thread, and the next Winsock call
+# resets it. lib/net.cyr, tls_native_conn.cyr and async_win.cyr read it here too; each had its own
+# until 6.8.4. CHANGELOG [6.6.16] [6.8.4]
 fn _sw_wsa_err(): i64 {
     var e = syscall(61476) & 0xFFFFFFFF;            # WSAGetLastError (0xF024)
     if (e == 0) { return 0 - 1; }
@@ -1415,6 +1416,10 @@ fn sys_reboot(cmd): i64 { return 0 - 38; }
 
 # Change the calling thread's signal mask. Declines: Windows has no POSIX signals.
 fn sys_sigprocmask(how, set, oldset): i64 { return 0 - 38; }
+# The signals that wait to be delivered. Declines, same reason as sys_sigprocmask.
+fn sys_sigpending(set): i64 { return 0 - 38; }
+# Take a pending signal, or wait for one. Declines AT ONCE, same reason as sys_sigprocmask.
+fn sys_sigtimedwait(set, info, timeout): i64 { return 0 - 38; }
 # Read signals from a descriptor. Declines, same reason as sys_sigprocmask.
 fn sys_signalfd(fd, mask, flags): i64 { return 0 - 38; }
 # Wait for a signal. Declines AT ONCE, same reason as sys_sigprocmask: a loop on it must test the
@@ -1784,6 +1789,20 @@ fn _win_put_char(wbuf, o, p): i64 {
     return _win_wput(wbuf, o, cp);
 }
 
+# Append the NUL-terminated UTF-8 cstr `src` to the UTF-16LE command line, environment block or name in `wbuf` at byte
+# offset `woff`: each character as `_win_put_char` puts it, so a cyrius child's getenv reads the UTF-8 the parent set
+# (6.7.19's a13; every byte was zero-extended). Returns the new offset; writes no NUL. ⚠ It looks at no bound: a
+# character never takes more units than bytes, so a buffer sized from `strlen` holds it. lib/process_win.cyr and
+# lib/async_win.cyr had a copy each until 6.8.4. CHANGELOG [6.7.19] [6.8.4]
+fn _w_append_cstr(wbuf, woff, src): i64 {
+    var i = 0;
+    while (load8(src + i) != 0) {
+        woff = _win_put_char(wbuf, woff, src + i);
+        i = i + _win_u8_step(src + i);
+    }
+    return woff;
+}
+
 # ⛔ 6.7.19 (a13) — AN ENVIRONMENT VALUE IS UTF-16 TOO. The block a parent hands a child
 # (`_win_wenvblock_vec`, lib/process_win.cyr; `_asw_wenvblock`, lib/async_win.cyr) zero-extended
 # every byte, and getenv read through GetEnvironmentVariableA, which answers in the ANSI code page:
@@ -1793,20 +1812,14 @@ fn _win_put_char(wbuf, o, p): i64 {
 # (`_win_u8_from_wide`). CHANGELOG [6.7.19]
 
 # A UTF-16LE copy, NUL-terminated, of the NUL-terminated UTF-8 cstr `s` on the heap: each well-formed
-# UTF-8 sequence as its character, any other byte as its Latin-1 unit (`_win_put_char`). 0 when the
+# UTF-8 sequence as its character, any other byte as its Latin-1 unit (`_w_append_cstr`). 0 when the
 # heap cannot hold it. A character never takes more units than bytes, so `strlen` sizes it.
 fn _win_wide(s): i64 {
     var n = 0;
     while (load8(s + n) != 0) { n = n + 1; }
     var w = alloc(n * 2 + 2);
     if (w == 0) { return 0; }
-    var o = 0;
-    var i = 0;
-    while (load8(s + i) != 0) {
-        o = _win_put_char(w, o, s + i);
-        i = i + _win_u8_step(s + i);
-    }
-    _win_wput(w, o, 0);
+    _win_wput(w, _w_append_cstr(w, 0, s), 0);
     return w;
 }
 

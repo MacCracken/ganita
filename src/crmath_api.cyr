@@ -40,9 +40,10 @@
 #   f32 slot but an infinity's or a NaN's pattern (0x7F800000), and in an f64 slot for a non-zero one below 2^52: 0
 #   and a binary64 pattern pass silently. (Before, 2^52 was the line in an f32 slot too.) Pass a variable or a float
 #   expression.
-# ganita_f64_tanh_fast and ganita_f32_tanh_fast (end of file) are UNTYPED, unlike their `_cr` twins: a typed f64
-# given to ganita_f32_tanh_fast is read by its low 32 bits, not narrowed, and ganita_f64_tanh_fast's result bound to
-# an f32 keeps its low 32 bits. tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
+# ganita_f64_tanh_fast (end of file) is UNTYPED, unlike its `_cr` twin: its result bound to an f32 keeps its low 32
+# bits, and a typed f32 given to it is read by its bits. ganita_f32_tanh_fast takes `x: f32` as the binary32 functions
+# do from 1.6.0 (roadmap G-13); through 1.5.3 it was untyped too, and read a typed f64 by its low 32 bits.
+# tests/crmath.tcyr calls every function both ways, on x86_64 and aarch64.
 #
 # NaN RESULTS (1.3.2, roadmap G-17). A NaN argument comes back QUIET, sign and payload kept, as from the rest of
 # ganita (IEEE 754 §6.2): the binary64 functions pass their kernel's result through _gcr_api_quiet, which sets bit 51
@@ -50,8 +51,9 @@
 # (pow(+1, NaN) = 1 for a quiet NaN); the binary32 forms widen their arguments, which quiets them. Through 1.3.1 the
 # binary64 functions and ganita_f64_tanh_fast returned a signalling NaN argument as it was. pow's two rules that
 # answer 1 whatever the other operand hold for a QUIET NaN only (IEEE 754-2019 §9.2.1; 1.5.1): pow(sNaN, ±0) and
-# pow(+1, sNaN) are that NaN quieted, in both formats, where through 1.5.0 they were 1. Plain ganita_f64_pow keeps 1
-# there (C99 Annex F, which does not tell the two kinds of NaN apart).
+# pow(+1, sNaN) are that NaN quieted, in both formats, where through 1.5.0 they were 1. hypot's rule that answers +∞
+# whatever the other operand is held to a quiet NaN the same way (1.6.0). Plain ganita_f64_pow and ganita_f64_hypot
+# keep 1 and +∞ there (C99 Annex F, which does not tell the two kinds of NaN apart).
 #
 # ACCURACY, binary64. kimiya's, pramana's and ushma's functions are two-phase (Ziv): a fast path with a proven
 # error bound and a rounding test, then a triple-double accurate path (below 2^-135 relative by its operation
@@ -223,17 +225,18 @@ fn ganita_f64_atan2_cr(y: f64, x: f64): f64 {
     return r;
 }
 
-# √(x² + y²), correctly rounded, with no intermediate overflow or underflow; an exact midpoint (a Pythagorean triple
-# with a 54-bit odd hypotenuse) rounds to even. +∞ when either is infinite (even with a NaN), else a NaN when either
-# is NaN: x's if x is one, else y's, quieted (sign and payload kept), the same bits on every target (1.3.1: two NaN
-# arguments are settled here, before impetus's x + y, where x86_64 returns the first NaN and aarch64 a signalling
-# one); |x| when y is 0. (impetus's `_im_cr_hypot`.) Its slow path (results below 2^-1021, exact ties, and the rare
-# pairs its phase 1 cannot decide, as hypot(1, 2^-26)) adds 1 to `_gcr_im_hypot_slow_calls`, impetus's TEST
-# INSTRUMENTATION, vendored with it (tests/crmath.tcyr and scripts/oracle/cr_verify.py read it): a plain global, so
-# not thread-safe (concurrent slow-path calls lose counts) and the library's only global written at run time. It
-# never feeds a result; it waits on impetus to move it out of the shipped code. The +∞ holds beside a SIGNALLING
-# NaN too, where IEEE 754-2019 §9.2.1 (and glibc's hypot) gives a quiet NaN, as pow_cr's rules do from 1.5.1: open,
-# roadmap G-19.
+# √(x² + y²), correctly rounded, with no intermediate overflow or underflow; an exact midpoint (a Pythagorean
+# triple with a 54-bit odd hypotenuse) rounds to even. +∞ when either is infinite, even with a quiet NaN; else a NaN
+# when either is NaN: x's if x is one, else y's, quieted (sign and payload kept), the same bits on every target
+# (1.3.1: two NaN arguments are settled here, before impetus's x + y, where x86_64 returns the first NaN and aarch64 a
+# signalling one); |x| when y is 0. A SIGNALLING NaN beside an infinity gives that NaN quieted (IEEE 754-2019 §9.2.1,
+# as glibc's hypot; 1.6.0, roadmap G-19), +∞ through 1.5.3: looked for only under an infinite result, as pow_cr
+# looks under a 1. Plain ganita_f64_hypot keeps +∞ there (C99 Annex F, which does not tell the two kinds of NaN
+# apart). (impetus's `_im_cr_hypot`.) Its slow path (results below 2^-1021, exact ties, and the rare pairs its phase 1
+# cannot decide, as hypot(1, 2^-26)) adds 1 to `_gcr_im_hypot_slow_calls`, impetus's TEST INSTRUMENTATION, vendored
+# with it (tests/crmath.tcyr and scripts/oracle/cr_verify.py read it): a plain global, so not thread-safe (concurrent
+# slow-path calls lose counts) and the library's only global written at run time. It never feeds a result; it waits on
+# impetus to move it out of the shipped code.
 #must_use
 fn ganita_f64_hypot_cr(x: f64, y: f64): f64 {
     var ux = load64(&x);
@@ -244,6 +247,12 @@ fn ganita_f64_hypot_cr(x: f64, y: f64): f64 {
         }
     }
     var r: f64 = _gcr_im_hypot(x, y);
+    if (load64(&r) == 0x7FF0000000000000) {
+        var qx: f64 = _gcr_api_quiet(x);                        # differs from x only when x is signalling
+        if (load64(&qx) != ux) { return qx; }
+        var qy: f64 = _gcr_api_quiet(y);
+        if (load64(&qy) != load64(&y)) { return qy; }
+    }
     return r;
 }
 
@@ -596,17 +605,27 @@ fn _gcr_hypotf_side(x: f64, y: f64, m: f64): i64 {
 }
 
 # √(x² + y²), correctly rounded to binary32, as bits: impetus's correctly rounded binary64 hypot of the widened
-# arguments, narrowed, and a binary64 result on a binary32 midpoint settled exactly (_gcr_hypotf_side), so exact
-# ties round to even. The specials are the binary64 function's (+∞ when either is infinite, even with a NaN; else
-# x's NaN if x is one, else y's, quieted: widening quiets both, and of two quiet NaNs every target returns the
-# first). Only a pair phase 1 cannot decide (as hypot(1, 2^-26)) reaches the slow path and its test counter (above).
-# Since 1.3.1 ganita_f32_hypot (src/math_f32.cyr) is correctly rounded by an exact binary32 method and gives these
-# bits on every pair (30,003,267 compared), about 14 times faster; this one stays as the tier's own reference.
+# arguments, narrowed, and a binary64 result on a binary32 midpoint settled exactly (_gcr_hypotf_side), so exact ties
+# round to even. The specials are the binary64 function's (+∞ when either is infinite, even with a quiet NaN; else
+# x's NaN if x is one, else y's, quieted: widening quiets both, and of two quiet NaNs every target returns the first;
+# a signalling NaN beside an infinity is that NaN quieted, tested on the binary32 bits, since widening has quieted it
+# by then: 1.6.0). Only a pair phase 1 cannot decide (as hypot(1, 2^-26)) reaches the slow path and its test counter
+# (above). Since 1.3.1 ganita_f32_hypot (src/math_f32.cyr) is correctly rounded by an exact binary32 method and gives
+# these bits on every pair (30,003,267 compared) but an infinity and a signalling NaN, where it keeps +∞, about 14
+# times faster; this one stays as the tier's own reference.
 #must_use
 fn ganita_f32_hypot_cr(x: f32, y: f32): i64 {
     var xd: f64 = f32_to(x);
     var yd: f64 = f32_to(y);
     var h: f64 = _gcr_im_hypot(xd, yd);
+    if (load64(&h) == 0x7FF0000000000000) {
+        var xb = load32(&x);
+        var qx = _gcr_api_quiet32(xb);
+        if (qx != xb) { return qx; }
+        var yb = load32(&y);
+        var qy = _gcr_api_quiet32(yb);
+        if (qy != yb) { return qy; }
+    }
     if (_gcr_f32_is_mid(h) == 0) { return f32_from(h); }
     var s = _gcr_hypotf_side(xd, yd, h);
     return _gcr_f32_pick(h, s);
@@ -770,10 +789,11 @@ fn ganita_f64_tanh_fast(x): i64 {
 # bits like the rest of the f32 tier. It is CORRECTLY ROUNDED for every binary32 argument: it equals
 # ganita_f32_tanh_cr at all 2^32 inputs, NaNs included (checked at 1.3.0 and again at 1.3.1, when
 # ganita_f32_tanh_cr came to be built on it), and both are odd bit for bit. (The binary64 result is within 1
-# binary64 ulp of RN64, which never crosses a binary32 midpoint.) Untyped like its binary64 form: give it a binary32
-# pattern or a typed f32, never a typed f64 (read by its low 32 bits). It costs what ganita_f32_tanh_cr does between
-# 2^-27 and 10, and more outside, where ganita_f32_tanh_cr returns at once.
+# binary64 ulp of RN64, which never crosses a binary32 midpoint.) Typed like ganita_f32_tanh_cr from 1.6.0: a
+# binary32 pattern or a typed f32 as before, and a typed f64 is narrowed first, where through 1.5.3 it was read by its
+# low 32 bits. It costs what ganita_f32_tanh_cr does between 2^-27 and 10, and more outside, where ganita_f32_tanh_cr
+# returns at once.
 #must_use
-fn ganita_f32_tanh_fast(x): i64 {
+fn ganita_f32_tanh_fast(x: f32): i64 {
     return f32_from(ganita_f64_tanh_fast(f32_to(x)));
 }

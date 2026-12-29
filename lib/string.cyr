@@ -666,13 +666,13 @@ fn _out_rest(fd, p, n, w): i64 {
     return w;
 }
 
-# print_num / println_int: the digits of `n` end at byte 22 of a local buffer whose byte 23 is a
+# print_num / println_int / lib/fmt.cyr's fmt_int: the digits of `n` end at byte 22 of a local buffer whose byte 23 is a
 # newline; one write sends them, with the newline when `nl` is 1. 0, or a negative errno. CHANGELOG [6.7.22]
 fn _print_dec(n, nl): i64 {
     var pbuf[24];
     var p = &pbuf + 23;
     store8(p, 10);
-    # m is -|n|, never |n|: i64::MIN has no positive form (lib/fmt.cyr's fmt_int). CHANGELOG [6.5.8]
+    # m is -|n|, never |n|: i64::MIN has no positive form (lib/fmt.cyr's fmt_int_fd). CHANGELOG [6.5.8]
     var m = n;
     if (m > 0) { m = 0 - m; }
     if (m == 0) { p = p - 1; store8(p, 48); }

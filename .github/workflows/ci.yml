@@ -380,6 +380,14 @@ jobs:
           test "$n" -gt 0 || { echo "::error::no repros found in docs/development/issues/repros/"; exit 1; }
           echo "$n repro(s) build clean and exit 0"
 
+      # The exact running sums (1.6.0) against Python's whole numbers: 200,000 calls, each answer worked out from one
+      # integer of any length, about 2 s. It needs only Python and shares nothing with src/exact_sum.cyr. The full run
+      # (a million calls, aarch64 too) is the script's default.
+      - name: Exact sums against Python's whole numbers
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/oracle/sum_verify.py --calls 200000 --targets elf --work "${RUNNER_TEMP}/sum-verify"
+
       # The two generated sources must be what their generators write.
       # tests/crmath.tcyr is regenerated from MPFR (libmpfr, through ctypes;
       # ubuntu runners carry it with gcc, installed here if not) and compared

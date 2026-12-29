@@ -192,11 +192,7 @@ fn _linalg_norm2(v, len): i64 {
 # `if (bad) return 0;` falls through and reports success. That is not a
 # hypothetical: it is exactly how ganita_mat_eq reported an all-NaN matrix as
 # equal to the identity through 1.2.2.
-fn _linalg_is_nan(b): i64 {
-    if (((b >> 52) & 0x7FF) != 0x7FF) { return 0; }
-    if ((b & 0x000FFFFFFFFFFFFF) == 0) { return 0; }
-    return 1;
-}
+fn _linalg_is_nan(b): bool { return (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000; }
 
 # 1 when all n f64 words at p are finite: no NaN, no infinity (1.2.12). Tested on the
 # exponent bits, so it does not lean on how a target compares a NaN. Every function
@@ -343,8 +339,7 @@ fn _linalg_lu_down(base, rs, n, k): i64 {
     var row = base;
     var i = 0;
     while (i < n) {
-        var c = i;
-        if (c > k) { c = k; }
+        var c = if (i < k) { i } else { k };
         _linalg_scale_words(row + c * 8, n - c, _LINALG_2M64);
         row = row + rs;
         i = i + 1;
@@ -579,14 +574,15 @@ fn ganita_mat_max_norm(m): i64 {
             rsum = f64_add(rsum, f64_abs(load64(p)));
             p = p + 8;
         }
-        if (_linalg_is_nan(rsum) == 1) { return rsum; }
+        if (_linalg_is_nan(rsum)) { return rsum; }
         if (f64_gt(rsum, mx) == 1) { mx = rsum; }
         i = i + 1;
     }
     return mx;
 }
 
-# Check symmetry within tolerance. Returns 1 if symmetric, 0 otherwise —
+# Check symmetry within tolerance. Returns true if symmetric, false otherwise (a bool from
+# 1.6.0, which reads as the 1 or 0 it was, and can now be bound to one: `var ok: bool = ..`) —
 # including for a null or non-square matrix, for one containing ANY NaN or
 # infinity, and for a tol that is NaN, infinite or negative. See ganita_mat_eq
 # below for why the NaN case needs saying.
@@ -604,12 +600,12 @@ fn ganita_mat_max_norm(m): i64 {
 # (stride 8) and down column i below it (stride n*8) — and the per-pair NaN test that
 # followed the 1.2.12 pre-scan is gone: that scan has already refused every NaN, so the
 # test could not fire. Same pairs, same order, same answer.
-fn ganita_mat_is_symmetric(m, tol): i64 {
-    if (m == 0) { return 0; }
+fn ganita_mat_is_symmetric(m, tol): bool {
+    if (m == 0) { return false; }
     var n = ganita_mat_rows(m);
-    if (n != ganita_mat_cols(m)) { return 0; }
-    if (_linalg_tol_ok(tol) == 0) { return 0; }
-    if (_linalg_all_finite(m + 16, n * n) == 0) { return 0; }
+    if (n != ganita_mat_cols(m)) { return false; }
+    if (_linalg_tol_ok(tol) == 0) { return false; }
+    if (_linalg_all_finite(m + 16, n * n) == 0) { return false; }
     var step = n * 8;
     var i = 0;
     while (i < n) {
@@ -619,13 +615,13 @@ fn ganita_mat_is_symmetric(m, tol): i64 {
         var e = m + 16 + (i + 1) * n * 8;
         while (pa < e) {
             var diff = f64_abs(f64_sub(load64(pa), load64(pb)));
-            if (f64_gt(diff, tol) == 1) { return 0; }
+            if (f64_gt(diff, tol) == 1) { return false; }
             pa = pa + 8;
             pb = pb + step;
         }
         i = i + 1;
     }
-    return 1;
+    return true;
 }
 
 # Element-wise equality within tolerance. Returns 1 if equal, 0 otherwise —
@@ -1323,12 +1319,7 @@ fn ganita_mat_lu_solve(lu, piv, b, out_x): i64 {
     var rowi = lb;
     var i = 0;
     while (i < n) {
-        var sum = 0;
-        if (inplace == 1) {
-            sum = load64(out_x + i * 8);
-        } else {
-            sum = load64(b + load64(piv + i * 8) * 8);
-        }
+        var sum = if (inplace == 1) { load64(out_x + i * 8) } else { load64(b + load64(piv + i * 8) * 8) };
         var pl = rowi;
         var px = out_x;
         var ple = rowi + i * 8;
@@ -2062,7 +2053,7 @@ fn ganita_mat_cholesky(m, out_l): i64 {
                 # not definite, and letting it through puts a 0 on L's diagonal
                 # for every later division to produce NaN through. NaN itself
                 # fails every comparison, so it is rejected explicitly.
-                if (_linalg_is_nan(diag) == 1) { return 0; }
+                if (_linalg_is_nan(diag)) { return 0; }
                 if (f64_le(diag, f64_from(0)) == 1) { return 0; }
                 store64(pie, f64_sqrt(diag));
             } else {
@@ -2480,8 +2471,7 @@ fn _linalg_qr(m, out_q, out_r, scratch): i64 {
     i = 0;
     while (i < rows) { ganita_mat_set(out_q, i, i, f64_from(1)); i = i + 1; }
 
-    var min = rows;
-    if (cols < min) { min = cols; }
+    var min = if (cols < rows) { cols } else { rows };
 
     # ⚡ Column pointers (1.3.1; see POINTER POLICY in matrix.cyr): Q is rows×rows, so its
     # column j from row k down starts at qtop + j·8 and steps qs = 8·rows.
@@ -3147,11 +3137,11 @@ fn _linalg_eig_rot(a, vecs, n, p, q): i64 {
     var t = f64_from(0);
     var abs_theta = f64_abs(theta);
     if (f64_gt(abs_theta, 0x41A0000000000000) == 1) {
-        if (abs_theta == 0x7FF0000000000000) {
-            t = f64_div(apq, f64_sub(aqq, app));
+        t = if (abs_theta == 0x7FF0000000000000) {
+            f64_div(apq, f64_sub(aqq, app))
         } else {
-            t = f64_div(0x3FE0000000000000, theta);
-        }
+            f64_div(0x3FE0000000000000, theta)
+        };
     } else {
         var denom = f64_add(abs_theta,
           f64_sqrt(f64_add(f64_mul(theta, theta), f64_from(1))));
@@ -4631,8 +4621,7 @@ fn _linalg_svd_impl(m, out_u, out_sigma, out_vt, want_uv, out_sh, scratch): i64 
     # A·P1 = Q1·R1; for n >= 4 then R1^T·P2 = Q2·R2 and X = R2^T, for n <= 3 X = R1^T (see
     # ganita_mat_svd, ONE QR FOR n <= 3). The row swaps are part of Q1 and Q2. With one QR, P2 is
     # the identity, so piv2 is filled with it and the U assembly below serves both.
-    var q2 = 0;
-    if (cols > 3) { q2 = 1; }
+    var q2 = cols > 3;
     _linalg_svd_qrcp(a, rows, cols, rd1, piv1, rp1, vn1, vn2);
     if (q2 == 1) {
         _linalg_svd_rt(a, rows, rd1, cols, b, 0);
@@ -4694,8 +4683,7 @@ fn _linalg_svd_impl(m, out_u, out_sigma, out_vt, want_uv, out_sh, scratch): i64 
             var nrm = f64_sqrt(_linalg_svd_ssq(xj, cols, fj, 0));
             # nrm is in [2^-52, 2^30), so when |ej - sh| <= 960 a plain multiply is exact; only a
             # sigma near the ends of the range needs ldexp's single rounding (or overflow to inf).
-            var ex = ej - sh;
-            if (out_sh != 0) { ex = ej; }
+            var ex = if (out_sh != 0) { ej } else { ej - sh };
             if (ex >= 0 - 960 && ex <= 960) {
                 sj = f64_mul(nrm, (ex + 1023) << 52);
             } else {
@@ -4898,8 +4886,7 @@ fn ganita_mat_pseudo_inv(m): i64 {
 fn ganita_mat_pseudo_inv_scratch_bytes(m, n): i64 {
     var sb = ganita_mat_svd_scratch_bytes(m, n, 1);
     if (sb == 0) { return 0; }
-    var q = n;
-    if (m < n) { q = m; }
+    var q = if (m < n) { m } else { n };
     return sb + 32 + 8 * (m * n + q + q * q);
 }
 
@@ -5088,8 +5075,7 @@ fn _linalg_rank(m, tol, scratch): i64 {
     var rows = ganita_mat_rows(m);
     var cols = ganita_mat_cols(m);
     if (_linalg_all_finite(m + 16, rows * cols) == 0) { return 0 - 2; }
-    var q = cols;
-    if (rows < cols) { q = rows; }
+    var q = if (rows < cols) { rows } else { cols };
     var sigma = 0;
     if (scratch == 0) {
         sigma = alloc(q * 8);
@@ -5142,8 +5128,7 @@ fn ganita_mat_singular_values_into(m, out_sigma, scratch): i64 {
     if (m == 0 || out_sigma == 0 || scratch == 0) { return 0 - 2; }
     var rows = ganita_mat_rows(m);
     var cols = ganita_mat_cols(m);
-    var q = cols;
-    if (rows < cols) { q = rows; }
+    var q = if (rows < cols) { rows } else { cols };
     var sb = ganita_mat_svd_scratch_bytes(rows, cols, 0);
     if (_linalg_overlap(scratch, sb, m, 16 + rows * cols * 8) == 1) { return 0 - 2; }
     if (_linalg_overlap(scratch, sb, out_sigma, q * 8) == 1) { return 0 - 2; }
@@ -5196,8 +5181,7 @@ fn _linalg_condition(m, scratch): i64 {
     var cols = ganita_mat_cols(m);
     if (_linalg_eps_ok() == 0) { return _GANITA_MAT_QNAN; }
     if (_linalg_all_finite(m + 16, rows * cols) == 0) { return _GANITA_MAT_QNAN; }
-    var q = cols;
-    if (rows < cols) { q = rows; }
+    var q = if (rows < cols) { rows } else { cols };
 
     var sigma = 0;
     if (scratch == 0) {

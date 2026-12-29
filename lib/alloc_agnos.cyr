@@ -44,12 +44,21 @@ fn _agnos_round_2mb(n): i64 {
 # sys_mmap(27) and make it the current chunk. Returns the base, or 0 on
 # failure (agnos mmap returns 0 = MAP_FAILED).
 fn _agnos_new_chunk(min): i64 {
+    #ifdef CYRIUS_POISON
+    min = min + _POISON_HDR;
+    #endif
     var sz = _agnos_round_2mb(min);
     if (sz < AGNOS_CHUNK) { sz = AGNOS_CHUNK; }
     var base = sys_mmap(sz);
     if (base == 0) { return 0; }
+    #ifdef CYRIUS_POISON
+    _poison_moved(base, _heap_end, _heap_base);     # what it leaves is filled at the next alloc_reset()
+    #endif
     _heap_base = base;
     _heap_ptr = base;
+    #ifdef CYRIUS_POISON
+    _heap_ptr = base + _POISON_HDR;                 # room for the header alloc_reset() lists this span with
+    #endif
     _heap_end = base + sz;
     return base;
 }
@@ -88,7 +97,13 @@ fn alloc(size): i64 {
     _alloc_lock_acquire();
     if (_heap_base == 0) { alloc_init(); }
     if (_heap_ptr + asz > _heap_end) {
-        if (_agnos_new_chunk(asz) == 0) { _alloc_lock_release(); return 0; }
+        if (_agnos_new_chunk(asz) == 0) {
+            _alloc_lock_release();
+            #ifdef CYRIUS_POISON
+            if (_poison_give_back(asz) == 1) { return alloc(size); }
+            #endif
+            return 0;
+        }
     }
     var p = _heap_ptr;
     _heap_ptr = _heap_ptr + asz;
@@ -116,13 +131,28 @@ fn _alloc_top_resize(blk, o8, n8): i64 {
 # Batch-free: rewind to the first chunk. Later chunks stay mapped (and are
 # re-grown by fresh mmaps if needed again — agnos reclaims all at exit), so
 # this is a cheap reuse of the first chunk, not a full munmap sweep.
+#
+# With CYRIUS_POISON nothing is issued again: what the heap used is filled and kept, one DEAD block for a sweep to look
+# at (alloc() lists none of its own here), and the heap goes on behind it. That block's header stands ahead of the
+# round's first one, so no stale pointer reads it. See lib/alloc.cyr's twin and lib/poison.cyr's _poison_retire.
+# CHANGELOG [6.8.5]
 fn alloc_reset(): i64 {
-    # Under CYRIUS_POISON every listed block dies here and its address is re-issued, as on the
-    # other targets: a poison_alloc block re-issued while still listed was linked twice, a cycle
-    # in the bump list (`poison_forget_all`'s contract says the reset does this itself under the
-    # flag). CHANGELOG [6.7.19]
     #ifdef CYRIUS_POISON
-    poison_forget_all();
+    _poison_lock_acquire();              # the outer one, as in _poison_grow_top
+    _alloc_lock_acquire();
+    var hi = _heap_ptr;
+    if (_heap_used == 0) { hi = _heap_base; }       # a round that allocated nothing leaves nothing
+    _heap_base = _poison_retire(_heap_base, hi, _heap_end);
+    _heap_ptr = _heap_base + _POISON_HDR;
+    if (_heap_base == 0 || _heap_ptr > _heap_end) { _heap_ptr = _heap_end; }
+    _heap_first_base = _heap_base;
+    _heap_first_end = _heap_end;
+    _heap_used = 0;
+    _arena_spare_drop();
+    _agnos_heap_resets = _agnos_heap_resets + 1;
+    _alloc_lock_release();
+    _poison_lock_release();
+    return 0;
     #endif
     _alloc_lock_acquire();
     # Scrub the reused span of the FIRST chunk before rewinding, so a later

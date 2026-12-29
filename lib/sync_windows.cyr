@@ -69,13 +69,7 @@ fn _mutex_win_ms(left): i64 {
 }
 
 # Allocate an unlocked mutex: an 8-byte cell holding the 0/1/2 state.
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Blocking acquire. Uncontended: one CAS, no call.
 fn mutex_lock(m): i64 {

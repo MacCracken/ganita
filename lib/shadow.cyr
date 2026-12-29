@@ -36,7 +36,7 @@ include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/syscalls.cyr"
 include "lib/fnptr.cyr"
-include "lib/io.cyr"      # _io_keep_file and its slot
+include "lib/io.cyr"      # _io_keep_file and its slot, and what this reader shares with pwd.cyr and grp.cyr
 
 # The largest /etc/shadow that is read: a longer one is "not readable" (-1), never the first part of it
 # (lib/pwd.cyr). CHANGELOG [6.8.3]
@@ -85,16 +85,6 @@ fn _shadow_day_field(p, end): i64 {
     return v;
 }
 
-fn _shadow_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
-    var soff = load64(soff_ptr);
-    if (soff + n + 1 > strbufsz) { return 0 - 1; }
-    var dst = strbuf + soff;
-    memcpy(dst, p, n);
-    store8(dst + n, 0);
-    store64(soff_ptr, soff + n + 1);
-    return dst;
-}
-
 # Parse one /etc/shadow line. 1 when it is the user `name`'s record, with its fields in sprec and strbuf; 0 on another
 # user's or a malformed line, with neither touched; -2 when strbuf is too small for the record.
 # ⛔ 6.8.3 — it copied each record into strbuf and then compared the name there: a lookup that found nothing left the
@@ -124,9 +114,9 @@ fn _shadow_parse_line(line_start, line_end, name, sprec, strbuf, strbufsz): i64 
     while (p < line_end && load8(p) != 58) { p = p + 1; }
     var f_lc_end = p;
 
-    var name_p = _shadow_stash(f_name_start, f_name_end - f_name_start, strbuf, &soff_store, strbufsz);
+    var name_p = _io_stash(f_name_start, f_name_end - f_name_start, strbuf, &soff_store, strbufsz);
     if (name_p < 0) { return 0 - 2; }
-    var hash_p = _shadow_stash(f_hash_start, f_hash_end - f_hash_start, strbuf, &soff_store, strbufsz);
+    var hash_p = _io_stash(f_hash_start, f_hash_end - f_hash_start, strbuf, &soff_store, strbufsz);
     if (hash_p < 0) { return 0 - 2; }
 
     store64(sprec,      name_p);

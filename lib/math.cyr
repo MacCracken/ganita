@@ -1571,7 +1571,6 @@ fn lcm(a, b): i64 {
 # The exact tier keeps 1,656 B of scratch on the stack (dg[800], tmp[832], st[24]),
 # so the parser is reentrant.
 
-var _F64P_MASK32 = 0xFFFFFFFF;
 var _F64P_BIT63  = 0x8000000000000000;
 
 # Cached power idx (0..86) as a DiyFp significand (u64, bit 63 set):
@@ -1623,35 +1622,19 @@ fn _f64p_decexp(idx): i64 { return (0 - 348) + 8 * idx; }
 # binexp = floor(decexp * log2(10)) - 63, with log2(10) ~= 108853/32768 (exact
 # for every table entry, validated).
 fn _f64p_binexp(idx): i64 { return _f64p_floordiv(_f64p_decexp(idx) * 108853, 32768) - 63; }
-# integer 10^n for small nonneg n (0..18).
-fn _f64p_pow10_i(n): i64 {
-    var r = 1;
-    var i = 0;
-    while (i < n) { r = r * 10; i = i + 1; }
-    return r;
-}
+# 10^n as an integer, n 0 to 8: tier 2's residual factor, and the place value of a run of n digits.
+var _F64P_TEN: i64[9] = { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000 };
 
 # ---- unsigned 64-bit helpers (i64 holds u64 bit patterns) ----
 # a < b as u64: flip both sign bits, then a signed compare yields the u64 order.
 fn _f64p_ult(a, b): i64 { return (a ^ 0x8000000000000000) < (b ^ 0x8000000000000000); }
 
-# High 64 bits of (a*b), rounded, both treated as u64 — the DiyFp significand
-# multiply (rapidjson DiyFp::Multiply). Splits into 32-bit pieces so each partial
-# product fits a register; `>>` is logical so the bit patterns are true unsigned
-# products even when the i64 sign bit is set.
-fn _f64p_mul_hi(a, b): i64 {
-    var ah = (a >> 32) & _F64P_MASK32;
-    var al = a & _F64P_MASK32;
-    var bh = (b >> 32) & _F64P_MASK32;
-    var bl = b & _F64P_MASK32;
-    var ac = ah * bh;
-    var bc = al * bh;
-    var ad = ah * bl;
-    var bd = al * bl;
-    var tmp = ((bd >> 32) & _F64P_MASK32) + (ad & _F64P_MASK32) + (bc & _F64P_MASK32);
-    tmp = tmp + 0x80000000;   # round-to-nearest of the discarded low half (1<<31)
-    return ac + ((ad >> 32) & _F64P_MASK32) + ((bc >> 32) & _F64P_MASK32) + ((tmp >> 32) & _F64P_MASK32);
-}
+# High 64 bits of (a*b), rounded, both treated as u64: the DiyFp significand
+# multiply (rapidjson DiyFp::Multiply). The low half's top bit is the carry: 1 when the
+# discarded half is 2^63 or more. The error bound below counts on it, and no parsed
+# number shows it missing (tests/tcyr/crossos/f64_parse_wide_multiply.tcyr does).
+# The high half was built from four 32-bit multiplies until 6.8.5. CHANGELOG [6.8.5]
+fn _f64p_mul_hi(a, b): i64 { return mulh64(a, b) + ((a * b) >> 63); }
 
 # Tier 2's error bound, in units of the last bit of its 64-bit significand rf:
 #   * the cached power is correctly rounded (<= 0.5 for all 87 entries, checked
@@ -1757,7 +1740,7 @@ fn _f64p_approx(W, E, neg): i64 {
     # power-of-ten DiyFp multiply so the cached-power table stays 8-spaced.
     var r = E - cdec;
     if (r > 0) {
-        var pf = _f64p_pow10_i(r);           # r in (0,8): exact, < 2^27
+        var pf = _F64P_TEN[r];               # r in (0,8): exact, < 2^24
         var pe = 0;
         while ((pf & _F64P_BIT63) == 0) { pf = pf << 1; pe = pe - 1; }
         rf = _f64p_mul_hi(rf, pf);
@@ -2054,6 +2037,42 @@ fn _f32p_mid(d): i64 {
     return 0;
 }
 
+# The digits at p, eight at most, up to the first byte that is none: their count in the top byte, their value below
+# it. 0: no digit there. The caller owns the eight bytes, so there is no page test. x86_64 and cx load the word as it
+# lies; the others put it together from the two aligned words it lies in (lib/string.cyr's rule: an image with its MMU
+# off faults on an unaligned load), and each of those holds a byte of the eight. CHANGELOG [6.8.5]
+fn _f64p_upto8(p): i64 {
+    var v = 0;
+    #ifdef CYRIUS_ARCH_X86
+    v = load64(p);
+    #else
+    #ifdef CYRIUS_TARGET_CX
+    v = load64(p);
+    #else
+    var a = p & (0 - 8);
+    var s = (p & 7) << 3;
+    v = load64(a) >> s;
+    if (s != 0) { v = v | (load64(a + 8) << (64 - s)); }
+    #endif
+    #endif
+    # A digit is 0x30 to 0x39: its high half is 3, and still 3 with 6 added. z is 0 in the byte of every digit up to
+    # the first byte that is none (a carry out of that one can only spoil the bytes after it).
+    var z = (v & 0xF0F0F0F0F0F0F0F0) | (((v + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4);
+    z = z ^ 0x3333333333333333;
+    v = v - 0x3030303030303030;
+    var k = 8;
+    if (z != 0) {
+        k = 0;
+        while ((z & 0xFF) == 0) { z = z >> 8; k = k + 1; }
+        if (k == 0) { return 0; }
+        v = v << (64 - (k << 3));                # zeros in front of the k digits, the bytes after them gone
+    }
+    # The first digit is in the lowest byte: digits to pairs, then the four pairs to one number in the high half.
+    v = v * 10 + (v >> 8);
+    v = (v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001;
+    return (k << 56) | (v >> 32);
+}
+
 # Parse a decimal number to an f64 bit pattern, reading at most `n` bytes from `s`
 # and stopping at the first non-number byte. Handles sign, integer/fraction, e/E
 # exponent, Inf/NaN. The exponent accumulator SATURATES past the mantissa text's length
@@ -2065,17 +2084,35 @@ fn _f32p_mid(d): i64 {
 # decide the f64 and its narrowing is the answer, unless that f64 is a binary32 midpoint
 # (_f32p_mid); then, as when they do not decide, tier 3 reads the decimal itself off 24 bits.
 # CHANGELOG [6.7.23]
+# An n of 2147483647 or more is no length: the text ends at its NUL (f64_parse, bayan's and the `#derive` readers'
+# calls), nothing says that eight bytes are there, and every digit is loaded by itself. Under a real length the
+# fraction's digits are taken up to eight at a time. A byte is loaded once and then compared: the first one
+# was loaded five times here and five in the strict front, and a digit skips all that is asked of a blank or a sign.
+# CHANGELOG [6.8.5]
 fn _f64_parse_n(s, n, b32 = 0): i64 {
     var i = 0;
     var neg = 0;
-    while (i < n && (load8(s + i) == 32 || load8(s + i) == 9)) { i = i + 1; }
-    if (i < n && load8(s + i) == 45) { neg = 1; i = i + 1; }
-    elif (i < n && load8(s + i) == 43) { i = i + 1; }
+    var c = 0;                                   # the byte at i, 0 past the span
+    if (n > 0) { c = load8(s); }
+    if (c < 48) {                                # below the digits: blanks and one sign may come first
+        while (c == 32 || c == 9) {
+            i = i + 1;
+            c = 0;
+            if (i < n) { c = load8(s + i); }
+        }
+        if (c == 45 || c == 43) {
+            if (c == 45) { neg = 1; }
+            i = i + 1;
+            c = 0;
+            if (i < n) { c = load8(s + i); }
+        }
+    }
     # NaN / Inf (JSON emits null for these, but accept literals defensively)
-    var c0 = 0;
-    if (i < n) { c0 = load8(s + i); }
-    if (c0 == 110 || c0 == 78) { return _f64p_nan(b32); }              # n/N -> NaN (also 'null')
-    if (c0 == 105 || c0 == 73) { return _f64p_inf(neg, b32); }         # i/I -> Inf
+    if (c > 57) {
+        c = c | 32;
+        if (c == 110) { return _f64p_nan(b32); }                       # n/N -> NaN (also 'null')
+        if (c == 105) { return _f64p_inf(neg, b32); }                  # i/I -> Inf
+    }
     var ms = i;            # the mantissa text starts here; tier 3 re-reads it
     var W = 0;
     var ndig = 0;          # SIGNIFICANT digits accumulated into W (leading zeros excluded)
@@ -2083,8 +2120,9 @@ fn _f64_parse_n(s, n, b32 = 0): i64 {
     var seen = 0;
     var trunc = 0;         # a NONZERO significant digit past the 19th was dropped
     # integer part — skip leading zeros (they aren't significant digits)
-    while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) {
-        var d = load8(s + i) - 48;
+    while (i < n) {
+        var d = load8(s + i) ^ 48;               # 0 to 9 for a digit and for no other byte
+        if (d > 9) { break; }
         if (d != 0 || W != 0) {
             if (ndig < 19) { W = W * 10 + d; ndig = ndig + 1; }
             else {
@@ -2098,8 +2136,26 @@ fn _f64_parse_n(s, n, b32 = 0): i64 {
     # fraction
     if (i < n && load8(s + i) == 46) {
         i = i + 1;
-        while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) {
-            var d2 = load8(s + i) - 48;
+        if (n < 2147483647) {
+            if (i + 8 <= n) {
+                # zeros after the point first: they are none of the 19 digits that are kept
+                if (W == 0) { while (i < n && load8(s + i) == 48) { dexp = dexp - 1; seen = 1; i = i + 1; } }
+                while (ndig <= 11 && i + 8 <= n) {
+                    var run = _f64p_upto8(s + i);
+                    var k = run >> 56;
+                    if (k == 0) { break; }
+                    W = W * _F64P_TEN[k] + (run & 0xFFFFFFFF);
+                    ndig = ndig + k;
+                    dexp = dexp - k;
+                    seen = 1;
+                    i = i + k;
+                    if (k < 8) { break; }
+                }
+            }
+        }
+        while (i < n) {
+            var d2 = load8(s + i) ^ 48;
+            if (d2 > 9) { break; }
             if (d2 != 0 || W != 0) {
                 # significant fraction digit
                 if (ndig < 19) { W = W * 10 + d2; ndig = ndig + 1; dexp = dexp - 1; }
@@ -2115,19 +2171,24 @@ fn _f64_parse_n(s, n, b32 = 0): i64 {
     if (seen == 0) { return 0; }
     # exponent
     var xe = 0;
-    if (i < n && (load8(s + i) == 101 || load8(s + i) == 69)) {
+    if (i < n && (load8(s + i) | 32) == 101) {   # e or E
         i = i + 1;
         var esign = 1;
-        if (i < n && load8(s + i) == 45) { esign = 0 - 1; i = i + 1; }
-        elif (i < n && load8(s + i) == 43) { i = i + 1; }
+        if (i < n) {
+            c = load8(s + i);
+            if (c == 45) { esign = 0 - 1; i = i + 1; }
+            elif (c == 43) { i = i + 1; }
+        }
         # SATURATE past any offset the mantissa text can make (|dexp| and tier 3's |dp|
         # are at most its length), not at a fixed bound: an exponent cut short there still
         # puts |dexp + xe| past 400, where both gross gates answer 0 or inf, and the loop
         # stays O(n) with no O(exp) work -> no DoS. CHANGELOG [6.7.20]
         var cap = (me - ms) + 400;
         var ev = 0;
-        while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) {
-            if (ev <= cap) { ev = ev * 10 + (load8(s + i) - 48); }
+        while (i < n) {
+            var d3 = load8(s + i) ^ 48;
+            if (d3 > 9) { break; }
+            if (ev <= cap) { ev = ev * 10 + d3; }
             i = i + 1;
         }
         xe = esign * ev;
@@ -2155,7 +2216,10 @@ fn _f64_parse_n(s, n, b32 = 0): i64 {
 # Parse the decimal number in the span s[0..n) to the correctly rounded f64 bit
 # pattern, reading at most n bytes: a field inside a larger buffer (the (ptr, len)
 # a JSON / TOML / CSV reader holds) needs no NUL and no copy, and the bytes after
-# it are never read. f64_parse_n("2.57,", 3) == 2.5. The grammar is f64_parse's:
+# it are never used: f64_parse_n("2.57,", 3) == 2.5. All n bytes must be there, as
+# up to eight digits are loaded at a time; on aarch64 and riscv64 the aligned word that holds the
+# last one is loaded whole, never a page the span does not reach (CHANGELOG [6.8.5]).
+# An n of 2147483647 says that a NUL ends the text. The grammar is f64_parse's:
 # leading spaces/tabs, then an optional sign; a strict `nan` (any case, sign
 # ignored) -> quiet NaN, a strict `inf` -> +/-Inf, each whole inside the span (at
 # n = 2, "na" is 0), any other n/N/i/I start -> 0. Otherwise digits, an optional
@@ -2211,12 +2275,22 @@ fn _f64p_word(s, n): i64 {
 fn _f64p_strict_n(s, n, b32): i64 {
     var i = 0;
     var neg = 0;
-    while (i < n && (load8(s + i) == 32 || load8(s + i) == 9)) { i = i + 1; }
-    if (i < n && load8(s + i) == 45) { neg = 1; i = i + 1; }
-    elif (i < n && load8(s + i) == 43) { i = i + 1; }
-    var c = 0;
-    if (i < n) { c = load8(s + i); }
-    if (c == 78 || c == 110 || c == 73 || c == 105) {
+    var c = 0;                                   # the byte at i, 0 past the span
+    if (n > 0) { c = load8(s); }
+    if (c < 48) {                                # below the digits: blanks and one sign may come first
+        while (c == 32 || c == 9) {
+            i = i + 1;
+            c = 0;
+            if (i < n) { c = load8(s + i); }
+        }
+        if (c == 45 || c == 43) {
+            if (c == 45) { neg = 1; }
+            i = i + 1;
+            c = 0;
+            if (i < n) { c = load8(s + i); }
+        }
+    }
+    if (c > 57) {                                # a letter: nan or inf, or no number at all
         var w = _f64p_word(s + i, n - i);
         if (w == 1) { return _f64p_nan(b32); }
         if (w == 2) { return _f64p_inf(neg, b32); }
@@ -2231,11 +2305,11 @@ fn _f64p_strict_n(s, n, b32): i64 {
 # CHANGELOG [6.7.23]
 fn _f64p_starts(s): i64 {
     var i = 0;
-    while (load8(s + i) == 32 || load8(s + i) == 9) { i = i + 1; }
-    if (load8(s + i) == 45 || load8(s + i) == 43) { i = i + 1; }
-    var c = load8(s + i);
+    var c = load8(s);
+    while (c == 32 || c == 9) { i = i + 1; c = load8(s + i); }
+    if (c == 45 || c == 43) { i = i + 1; c = load8(s + i); }
+    if (c > 57) { return _f64p_word(s + i, 3) != 0; }
     if (c == 46) { c = load8(s + i + 1); }
-    elif (_f64p_word(s + i, 3) != 0) { return 1; }
     if (c < 48) { return 0; }
     if (c > 57) { return 0; }
     return 1;

@@ -1,0 +1,237 @@
+# thread_chan.cyr — the channel's shared part (do not include directly: include "lib/thread.cyr").
+# Included by lib/thread.cyr, and by lib/thread_macos.cyr and lib/thread_win.cyr, so that each of those still compiles
+# on its own. The public chan_* fns stay in the three files, one line each.
+#
+# WHAT IS HERE. The block and its ring are one body for every target. The blocking calls are one body (`_chan_*_rt`) for
+# every target but Windows, whose waiters block on completion ports (lib/thread_win.cyr); what differs among those is
+# the park and the wake (`_chan_park`, `_chan_wake`: futex in lib/thread.cyr, __ulock in lib/thread_macos.cyr). Until
+# 6.8.4 lib/thread_macos.cyr had its own copy of all of it, and lib/thread_win.cyr one of the ring. CHANGELOG [6.8.4]
+include "lib/alloc.cyr"
+# The channel's block. Not on cx, whose freelist answers 0: there the channel stays on the heap. CHANGELOG [6.7.22]
+#ifndef CYRIUS_TARGET_CX
+include "lib/freelist.cyr"
+#endif
+# Its lock is lib/sync.cyr's mutex, which lib/thread.cyr and lib/thread_macos.cyr include (on Windows an SRWLOCK).
+
+# Channel: a bounded MPMC FIFO — a mutex-protected ring whose waiters park on futex words.
+# Header, 56 B and unchanged (consumers read closed@48):
+#   { buf@0, cap@8, head@16, tail@24, count@32, mutex@40, closed@48 }
+# The mutex cell follows the header, and then `buf`, all in one block (6.7.22: chan_free releases it).
+# `buf` holds the cap 8-byte slots, then a 32-byte WAIT BLOCK (6.6.16):
+#   { rseq@0, sseq@8, rwait@16, swait@24 }
+# Receivers park on rseq and senders on sseq; rwait / swait count the threads registered to
+# park on each. Every field is read and written under the mutex.
+#
+# ⛔ WHY THE WAITERS NO LONGER PARK ON count@32 (6.6.16). Until 6.6.15 receivers AND senders
+# parked on that one word, and every send and receive woke ONE thread on it. With several
+# producers and several consumers that wake could reach a waiter of the wrong kind: a receive
+# woke a receiver parked on "empty", which re-parked, while the sender parked on "full" slept
+# on with room in the ring. Measured: four producers and four consumers on a cap-3 channel
+# deadlocked on EVERY run on x86_64, the mutex free and count either 0 (producers parked) or
+# 3 (consumers parked); on pi, one producer feeding three consumers through a cap-1 channel
+# (a saturated worker pool) hung the same way. And `closed` was not in the futex word at all,
+# so a receiver that saw "open and empty", unlocked, and lost the CPU before its FUTEX_WAIT
+# slept through chan_close's wake for good.
+#
+# THE PROTOCOL (an eventcount; one body for futex, agnos's futex#119 and macOS's __ulock, 6.8.4):
+#   - A waiter finds, UNDER THE LOCK, that it must wait. It registers (+1 on its count),
+#     reads its seq word, unlocks, and parks on that seq value.
+#   - A waker changes the state UNDER THE LOCK. If a thread of the other kind is registered,
+#     it advances that kind's seq word, and after unlocking it wakes one of them
+#     (chan_close wakes all of them).
+#   - A woken waiter re-locks, deregisters and re-tests.
+#   No wake-up is lost. A waker that runs after the waiter's unlock sees the registration and
+#   advances the seq first, so either the park finds the value already changed and returns at
+#   once, or the waiter is already parked and the wake reaches it. Senders and receivers park
+#   on DIFFERENT words, so a wake only ever reaches a thread that can use it. A spurious
+#   return, or a wake whose value another thread took first, just re-tests under the lock.
+#   The seq words wrap at 32 bits because FUTEX_WAIT compares 32 bits.
+#   With nobody registered there is no syscall, so an uncontended send or receive never
+#   enters the kernel. (Until 6.6.15 every send and every receive made a FUTEX_WAKE.)
+# agnos (6.8.1): the same ring and protocol over futex#119, on a kernel that has it. On an older one
+# threads run inline, so nothing may wait: chan_send and chan_recv answer at once there
+# (lib/thread_agnos.cyr's _chan_send_serial / _chan_recv_serial), no waiter ever registers, and the rest
+# is this code.
+# cx: no futex (the _CX_NO_FUTEX note in lib/thread.cyr). The park and the wake compile no
+# futex call there, so a wait that only another thread could end spins, as it always has, and
+# tests/gates/toolchain/stdlib_modules_self_sufficient.sh axis 7 pins that (CHAN_BLOCKING = 0).
+# CHANGELOG [6.6.16]
+const _CHAN_SIZE = 56;             # the header; the mutex cell follows it (not on Windows: its lock is in the header)
+const _CHAN_HDR = 64;              # the header and the mutex cell: the ring starts here
+const _CHAN_WAITBLK = 32;
+const _CHAN_CAP_MAX = 0xFFFFFFFFFFFFFF;   # past it the block's size would wrap
+
+# The wait block sits after the ring's cap slots.
+fn _chan_wb(ch): i64 { return load64(ch) + load64(ch + 8) * 8; }
+
+# Under the lock: append val. The caller checked count < cap.
+fn _chan_put(ch, val): i64 {
+    var cap = load64(ch + 8);
+    var tail = load64(ch + 24);
+    store64(load64(ch) + tail * 8, val);
+    store64(ch + 24, (tail + 1) % cap);
+    store64(ch + 32, load64(ch + 32) + 1);
+    return 0;
+}
+
+# Under the lock: remove and return the oldest value. The caller checked count > 0.
+fn _chan_take(ch): i64 {
+    var cap = load64(ch + 8);
+    var head = load64(ch + 16);
+    var v = load64(load64(ch) + head * 8);
+    store64(ch + 16, (head + 1) % cap);
+    store64(ch + 32, load64(ch + 32) - 1);
+    return v;
+}
+
+# chan_new, the block of every target: 0 when it is refused, or for a negative `cap`. Its words but the ring's slots are
+# all written, for the block may hold an earlier owner's bytes. The lock is a mutex cell after the header, or on Windows
+# an SRWLOCK in the header's own word @40.
+fn _chan_new_rt(cap): i64 {
+    alloc_init();
+    if (cap < 0 || cap > _CHAN_CAP_MAX) { return 0; }
+    var n = _CHAN_HDR + cap * 8 + _CHAN_WAITBLK;
+    if (n > ALLOC_MAX) { return 0; }
+    #ifdef CYRIUS_TARGET_CX
+    var ch = alloc(n);
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    var ch = fl_alloc(n);
+    #endif
+    if (ch == 0) { return 0; }
+    var buf = ch + _CHAN_HDR;
+    store64(ch, buf);
+    store64(ch + 8, cap);
+    store64(ch + 16, 0);
+    store64(ch + 24, 0);
+    store64(ch + 32, 0);
+    #ifdef CYRIUS_TARGET_WIN
+    store64(ch + 40, 0);
+    syscall(61448, ch + 40);    # InitializeSRWLock(&lock)
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var mtx = ch + _CHAN_SIZE;
+    _mutex_cell_init(mtx);
+    store64(ch + 40, mtx);
+    #endif
+    store64(ch + 48, 0);
+    var wb = buf + cap * 8;     # nobody waits: the seq words and counts, or on Windows the queues
+    store64(wb, 0);
+    store64(wb + 8, 0);
+    store64(wb + 16, 0);
+    store64(wb + 24, 0);
+    return ch;
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# Under the lock: register to park on the seq word at wb + seqoff, counted at wb + cntoff.
+# Returns the seq value to park on.
+fn _chan_enlist(wb, seqoff, cntoff): i64 {
+    store64(wb + cntoff, load64(wb + cntoff) + 1);
+    return load64(wb + seqoff);
+}
+
+# Under the lock, on re-locking after a park: drop that registration.
+fn _chan_delist(wb, cntoff): i64 {
+    store64(wb + cntoff, load64(wb + cntoff) - 1);
+    return 0;
+}
+
+# Under the lock: if anyone is registered at wb + cntoff, advance their seq word and return 1
+# (a wake is owed once the lock is dropped); otherwise return 0, and no syscall follows.
+fn _chan_signal(wb, seqoff, cntoff): i64 {
+    if (load64(wb + cntoff) == 0) { return 0; }
+    store64(wb + seqoff, (load64(wb + seqoff) + 1) & 0xFFFFFFFF);
+    return 1;
+}
+
+# chan_send. The contract stands above the public fn. An agnos kernel without threads does not come here, nor to
+# _chan_recv_rt: a wait would never end there.
+fn _chan_send_rt(ch, val): i64 {
+    var mtx = load64(ch + 40);
+    var wb = _chan_wb(ch);
+    var waited = 0;
+    while (1 == 1) {
+        mutex_lock(mtx);
+        if (waited == 1) { _chan_delist(wb, 24); waited = 0; }
+        if (load64(ch + 48) != 0) { mutex_unlock(mtx); return 0 - 1; }
+        if (load64(ch + 32) < load64(ch + 8)) {
+            _chan_put(ch, val);
+            var w = _chan_signal(wb, 0, 16);    # a receiver registered on rseq?
+            mutex_unlock(mtx);
+            if (w == 1) { _chan_wake(wb, 1); }
+            return 0;
+        }
+        var seq = _chan_enlist(wb, 8, 24);     # full: register on sseq / swait
+        waited = 1;
+        mutex_unlock(mtx);
+        _chan_park(wb + 8, seq);
+    }
+    return 0;
+}
+
+# chan_try_send.
+fn _chan_try_send_rt(ch, val): i64 {
+    var mtx = load64(ch + 40);
+    var wb = _chan_wb(ch);
+    mutex_lock(mtx);
+    if (load64(ch + 48) != 0) { mutex_unlock(mtx); return 0 - 1; }
+    if (load64(ch + 32) >= load64(ch + 8)) { mutex_unlock(mtx); return 0 - 2; }
+    _chan_put(ch, val);
+    var w = _chan_signal(wb, 0, 16);
+    mutex_unlock(mtx);
+    if (w == 1) { _chan_wake(wb, 1); }
+    return 0;
+}
+
+# chan_recv.
+fn _chan_recv_rt(ch): i64 {
+    var mtx = load64(ch + 40);
+    var wb = _chan_wb(ch);
+    var waited = 0;
+    while (1 == 1) {
+        mutex_lock(mtx);
+        if (waited == 1) { _chan_delist(wb, 16); waited = 0; }
+        if (load64(ch + 32) > 0) {
+            var v = _chan_take(ch);
+            var w = _chan_signal(wb, 8, 24);    # a sender registered on sseq?
+            mutex_unlock(mtx);
+            if (w == 1) { _chan_wake(wb + 8, 1); }
+            return v;
+        }
+        if (load64(ch + 48) != 0) { mutex_unlock(mtx); return 0; }
+        var seq = _chan_enlist(wb, 0, 16);     # empty and open: register on rseq / rwait
+        waited = 1;
+        mutex_unlock(mtx);
+        _chan_park(wb, seq);
+    }
+    return 0;
+}
+
+# chan_try_recv.
+fn _chan_try_recv_rt(ch): i64 {
+    var mtx = load64(ch + 40);
+    var wb = _chan_wb(ch);
+    mutex_lock(mtx);
+    if (load64(ch + 32) == 0) { mutex_unlock(mtx); return 0; }
+    var v = _chan_take(ch);
+    var w = _chan_signal(wb, 8, 24);
+    mutex_unlock(mtx);
+    if (w == 1) { _chan_wake(wb + 8, 1); }
+    return v;
+}
+
+# chan_close. Every waiter is woken: a count of INT_MAX, which __ulock takes as "all".
+fn _chan_close_rt(ch): i64 {
+    var mtx = load64(ch + 40);
+    var wb = _chan_wb(ch);
+    mutex_lock(mtx);
+    store64(ch + 48, 1);
+    var wr = _chan_signal(wb, 0, 16);
+    var ws = _chan_signal(wb, 8, 24);
+    mutex_unlock(mtx);
+    if (wr == 1) { _chan_wake(wb, 2147483647); }        # INT_MAX: every receiver
+    if (ws == 1) { _chan_wake(wb + 8, 2147483647); }    # every sender
+    return 0;
+}
+#endif

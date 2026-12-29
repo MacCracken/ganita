@@ -3,14 +3,13 @@
 # WHAT IT DRAWS. Each iteration runs one family of calls, round-robin: the LU family (lu, det, lu_solve, inv,
 # inv_into), Cholesky (cholesky, cholesky_solve), qr, least_squares, gaussian_elim, eigen_sym, the SVD family
 # (svd, rank, condition, pseudo_inv), the matrix carriers, fmod, the f64 functions and their correctly rounded
-# twins, the _cr tier on its own, the f32 tier, and the integer functions. Every call gets VALID-SHAPE
-# arguments with adversarial VALUES: n cycles through 1..8, each matrix takes a binary exponent from the
-# moderate band, the top of the range (2^1000..2^1023), the bottom (2^-1074..2^-900) or anywhere, mixed with
-# ±0, subnormals, near-DBL_MAX and near-DBL_MIN outliers, small integers, NaN (quiet and signaling, any
-# payload) and ±inf, in structured kinds (symmetric, SPD, singular, near-singular, graded, triangular, zero).
-# Undocumented out-param use (wrong shapes, overlap the docs do not allow, null pointers) is not drawn: the
-# suite pins those refusals. The documented in-place forms (lu_solve and cholesky_solve with out_x == b,
-# inv_into with out == m) are.
+# twins, the _cr tier on its own, the f32 tier, and the integer functions with the exact running sums. Every call gets
+# VALID-SHAPE arguments with adversarial VALUES: n cycles through 1..8, each matrix takes a binary exponent from the
+# moderate band, the top of the range (2^1000..2^1023), the bottom (2^-1074..2^-900) or anywhere, mixed with ±0,
+# subnormals, near-DBL_MAX and near-DBL_MIN outliers, small integers, NaN (quiet and signaling, any payload) and
+# ±inf, in structured kinds (symmetric, SPD, singular, near-singular, graded, triangular, zero). Undocumented
+# out-param use (wrong shapes, overlap the docs do not allow, null pointers) is not drawn: the suite pins those
+# refusals. The documented in-place forms (lu_solve and cholesky_solve with out_x == b, inv_into with out == m) are.
 #
 # WHAT IT CHECKS. Contracts and bounds, never a result's exact bits, so an accuracy fix does not turn it red:
 #   - every status is in the function's ADR 0001 vocabulary;
@@ -26,7 +25,10 @@
 #     their _cr twins within their bounds; sinh, cosh, asinh, acosh, atanh against identities on the _cr tier;
 #     the _cr tier's symmetries, its monotonicity and its binary32 forms against the narrowed binary64 ones;
 #     the f32 arithmetic, comparators, rounding and lerp against the same operations in f64, narrowed after
-#     each one (exact: 53 >= 2·24 + 2); cbrt on perfect cubes; binomial and fibonacci exactly.
+#     each one (exact: 53 >= 2·24 + 2); cbrt on perfect cubes; binomial and fibonacci exactly;
+#   - the exact running sums (1.6.0) against each other: the same numbers in sums of two widths read and compare
+#     alike, a binary64 sum lies within half a unit of what it reads as, and what is taken away leaves 0. Their
+#     numbers come from a stream of their own and are not in the digest.
 # A NaN result is checked as a NaN, never by its bits: the fresh-NaN and quieting conventions may change.
 #
 # TIGHTENED AT 1.3.1, as the 1.3.0 gaps closed: Q's entries are checked at every scale (qr lifts a matrix
@@ -63,6 +65,7 @@ include "src/matrix.cyr"
 include "src/linalg.cyr"
 include "src/math_advanced.cyr"
 include "src/math_f32.cyr"
+include "src/exact_sum.cyr"
 include "src/crmath_data.cyr"
 include "src/crmath.cyr"
 include "src/crmath_api.cyr"
@@ -2034,6 +2037,20 @@ fn t_e_unit(): i64 {
     return t_e_make(t_e_below(2), 0 - 1 - t_e_below(60), t_e_rnd());
 }
 
+# 1 when one of the binary64 patterns x and y is an infinity and the other a signaling NaN.
+fn t_e_infsnan(x, y): i64 {
+    if ((x & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000) { return t_e_issnan(y); }
+    if ((y & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000) { return t_e_issnan(x); }
+    return 0;
+}
+
+# The same of binary32 patterns.
+fn t_e_infsnan32(x, y): i64 {
+    if ((x & 0x7FFFFFFF) == 0x7F800000) { return t_e_issnan32(y); }
+    if ((y & 0x7FFFFFFF) == 0x7F800000) { return t_e_issnan32(x); }
+    return 0;
+}
+
 # Check a non-CR result against its CR twin: NaN-ness agrees, and finite results within `ulps`.
 fn t_e_twin(got, cr, ulps, what): i64 {
     t_e_mix(got);
@@ -2084,7 +2101,12 @@ fn t_e_fam_twins(n): i64 {
         t_e_after("f64_hypot");
         var hc = t_e_b(ganita_f64_hypot_cr(x, y));
         t_e_after("f64_hypot_cr");
-        t_e_twin(h, hc, 2, "f64_hypot: more than 2 ulp from hypot_cr");
+        # an infinity and a signaling NaN: hypot_cr is a NaN (IEEE 754-2019 9.2.1, 1.6.0), hypot +inf (C99 Annex F)
+        if (t_e_infsnan(x, y) == 0) { t_e_twin(h, hc, 2, "f64_hypot: more than 2 ulp from hypot_cr"); }
+        if (t_e_infsnan(x, y) == 1) {
+            t_e_mix(h);
+            t_e_ok(h == 0x7FF0000000000000 && t_e_isnan(hc) == 1, "f64_hypot or its twin at an infinity and a sNaN");
+        }
         var tn = ganita_f64_tan(x);
         t_e_after("f64_tan");
         var tnc = t_e_b(ganita_f64_tan_cr(x));
@@ -2241,7 +2263,12 @@ fn t_e_fam_cr(n): i64 {
         t_e_narrow(ganita_f32_asin_cr(xf), ganita_f64_asin_cr(xd), "f32_asin_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_atan2_cr(xf, yf), ganita_f64_atan2_cr(xd, yd), "f32_atan2_cr: not the narrowed twin");
         t_e_pow_narrow(xf, yf, ganita_f32_pow_cr(xf, yf), ganita_f64_pow_cr(xd, yd));
-        t_e_narrow(ganita_f32_hypot_cr(xf, yf), ganita_f64_hypot_cr(xd, yd), "f32_hypot_cr: not the narrowed twin");
+        # widening quiets a signaling NaN, so the binary64 twin's answer beside an infinity is +inf, not a NaN (1.6.0)
+        var hf = ganita_f32_hypot_cr(xf, yf);
+        if (t_e_infsnan32(xf, yf) == 1) { t_e_ok(t_e_isnan32(hf), "f32_hypot_cr: not NaN at an infinity and a sNaN"); }
+        if (t_e_infsnan32(xf, yf) == 0) {
+            t_e_narrow(hf, ganita_f64_hypot_cr(xd, yd), "f32_hypot_cr: not the narrowed twin");
+        }
         t_e_narrow(ganita_f32_expm1_cr(xf), ganita_f64_expm1_cr(xd), "f32_expm1_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_log2_cr(xf), ganita_f64_log2_cr(xd), "f32_log2_cr: not the narrowed twin");
         t_e_narrow(ganita_f32_log10_cr(xf), ganita_f64_log10_cr(xd), "f32_log10_cr: not the narrowed twin");
@@ -2445,7 +2472,8 @@ fn t_e_fam_f32(n): i64 {
         t_e_f32cr(ganita_f32_atan2(a, b), ganita_f32_atan2_cr(a, b), "f32_atan2");
         # pow of the quieted operands: at a signaling one pow_cr is a NaN where pow may be 1 (t_e_pow_narrow checks it)
         t_e_f32cr(ganita_f32_pow(a, b), ganita_f32_pow_cr(t_e_quiet32(a), t_e_quiet32(b)), "f32_pow");
-        t_e_f32cr(ganita_f32_hypot(a, b), ganita_f32_hypot_cr(a, b), "f32_hypot");
+        # so is hypot_cr at a signaling one beside an infinity, where hypot is +inf (1.6.0)
+        t_e_f32cr(ganita_f32_hypot(a, b), ganita_f32_hypot_cr(t_e_quiet32(a), t_e_quiet32(b)), "f32_hypot");
         t_e_f32cr(ganita_f32_exp2(a), ganita_f32_pow_cr(two32, a), "f32_exp2");
         t_e_f32cr(ganita_f32_cbrt(a), t_e_n32(ganita_f64_cbrt(ad)), "f32_cbrt");
         t_e_f32cr(ganita_f32_exp(u), ganita_f32_exp_cr(u), "f32_exp");
@@ -2520,6 +2548,100 @@ fn t_e_fam_int(n): i64 {
 }
 
 # ================================================================
+# Exact running sums (1.6.0)
+# ================================================================
+
+# A finite binary32 pattern: t_e_f32's, or 0 in the place of an infinity or a NaN.
+fn t_e_fin32(): i64 {
+    var a = t_e_f32();
+    if ((a & 0x7F800000) == 0x7F800000) { return 0; }
+    return a;
+}
+
+# A block of exactly n words, cleared by the caller, so that a poisoned run sees a write past a sum.
+fn t_e_sum(n): i64 {
+    var s = alloc(n * 8);
+    t_e_canary(s, n);
+    return s;
+}
+
+# The sums of one set of numbers held in different widths must answer alike: binary32 values in a GanitaSum32 and,
+# widened, in a GanitaSum64; products in a GanitaSumProducts and, exact in binary64, in a GanitaSum64. A binary64 sum
+# lies within half a unit of what it reads as, judged by a second sum of twice as much. What is taken away again, in
+# another order, leaves every word 0. The numbers come from a stream of their own, so the digest is what it was.
+fn t_e_fam_sums(n): i64 {
+    var keep = E_RNG;
+    E_RNG = keep ^ 0x5CA1AB1E0DDBA115;
+    var s = t_e_sum(6);
+    var p = t_e_sum(10);
+    var ws = t_e_sum(35);
+    var wp = t_e_sum(35);
+    var d = t_e_sum(35);
+    var dd = t_e_sum(35);
+    t_e_ok(ganita_sum32_clear(s) == 0 && ganita_sum_products_clear(p) == 0 && ganita_sum64_clear(ws) == 0,
+      "a sum's clear: not 0");
+    ganita_sum64_clear(wp);
+    ganita_sum64_clear(d);
+    ganita_sum64_clear(dd);
+    var m = 4 * n;
+    var xs = alloc(m * 24);
+    var bad = 0;
+    for (var i = 0; i < m; i += 1) {
+        var a = t_e_fin32();
+        var b = t_e_fin32();
+        var x = t_e_make(t_e_below(2), t_e_regime(), t_e_rnd());
+        store64(xs + i * 24, a);
+        store64(xs + i * 24 + 8, b);
+        store64(xs + i * 24 + 16, x);
+        bad = bad | ganita_sum32_add(s, a) | ganita_sum64_add(ws, f32_to(a));
+        bad = bad | ganita_sum_products_sub(p, a, b) | ganita_sum64_sub(wp, f64_mul(f32_to(a), f32_to(b)));
+        bad = bad | ganita_sum64_add(d, x) | ganita_sum64_add_times(dd, x, 2);
+    }
+    t_e_after("the sums' add and sub");
+    t_e_ok(bad == 0, "a sum refused a finite number");
+    t_e_ok(ganita_sum32_f32(s) == ganita_sum64_f32(ws), "sum32_f32: not what the wider sum reads");
+    t_e_ok(t_e_b(ganita_sum32_f64(s)) == t_e_b(ganita_sum64_f64(ws)), "sum32_f64: not what the wider sum reads");
+    t_e_ok(ganita_sum_products_f32(p) == ganita_sum64_f32(wp), "sum_products_f32: not what the wider sum reads");
+    t_e_ok(t_e_b(ganita_sum_products_f64(p)) == t_e_b(ganita_sum64_f64(wp)),
+      "sum_products_f64: not what the wider sum reads");
+    var t = t_e_f32();
+    if (t_e_below(2) == 0) { t = ganita_sum32_f32(s); }
+    t_e_ok(ganita_sum32_cmp(s, t) == ganita_sum64_cmp(ws, f32_to(t)), "sum32_cmp: not the wider sum's answer");
+    if (t_e_below(2) == 0) { t = ganita_sum_products_f32(p); }
+    t_e_ok(ganita_sum_products_cmp(p, t) == ganita_sum64_cmp(wp, f32_to(t)),
+      "sum_products_cmp: not the wider sum's answer");
+    var y = t_e_b(ganita_sum64_f64(d));
+    if (t_e_isfin(y) == 1 && (y & 0x7FFFFFFFFFFFFFFF) != 0 && (y & 0x7FFFFFFFFFFFFFFF) != 0x7FEFFFFFFFFFFFFF) {
+        # y - 1 and y + 1 are y's neighbours, the nearer to 0 first: 2·sum - y lies from the one to the other.
+        var sg = 1;
+        if (y < 0) { sg = 0 - 1; }
+        ganita_sum64_sub(dd, y);
+        t_e_ok(ganita_sum64_cmp(dd, y - 1) != 0 - sg, "sum64_f64: more than half a unit above the sum");
+        t_e_ok(ganita_sum64_cmp(dd, y + 1) != sg, "sum64_f64: more than half a unit below the sum");
+        t_e_ok(ganita_sum64_cmp(d, y - 1) == sg && ganita_sum64_cmp(d, y + 1) == 0 - sg,
+          "sum64_cmp: the sum is not between what it reads as and its neighbours");
+    }
+    t_e_after("the sums' reads and comparisons");
+    for (var j = 0; j < m; j += 1) {
+        # every other one, then the rest
+        var k = (2 * j) % m + (2 * j) / m;
+        ganita_sum32_sub(s, load64(xs + k * 24));
+        ganita_sum_products_add(p, load64(xs + k * 24 + 8), load64(xs + k * 24));
+        ganita_sum64_add_times(d, load64(xs + k * 24 + 16), 0 - 1);
+    }
+    t_e_after("the sums taken away again");
+    var left = 0;
+    for (var q = 0; q < 35; q += 1) {
+        left = left | load64(d + q * 8);
+        if (q < 10) { left = left | load64(p + q * 8); }
+        if (q < 6) { left = left | load64(s + q * 8); }
+    }
+    t_e_ok(left == 0, "a sum taken away again is not 0");
+    E_RNG = keep;
+    return 0;
+}
+
+# ================================================================
 # Driver
 # ================================================================
 
@@ -2543,7 +2665,10 @@ fn t_e_one(): i64 {
     if (f == 10) { t_e_fam_cr(n); }
     if (f == 11) { t_e_fam_hyp(n); }
     if (f == 12) { t_e_fam_f32(n); }
-    if (f == 13) { t_e_fam_int(n); }
+    if (f == 13) {
+        t_e_fam_int(n);
+        t_e_fam_sums(n);
+    }
     if (f == 14) { t_e_fam_lu(n); }
     return 0;
 }

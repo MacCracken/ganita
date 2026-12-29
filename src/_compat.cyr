@@ -49,7 +49,7 @@ fn mat_frobenius(m): i64 { return ganita_mat_frobenius(m); }
 # Deprecated alias for `ganita_mat_max_norm()`. Migration window only.
 fn mat_max_norm(m): i64 { return ganita_mat_max_norm(m); }
 # Deprecated alias for `ganita_mat_is_symmetric()`. Migration window only.
-fn mat_is_symmetric(m, tol): i64 { return ganita_mat_is_symmetric(m, tol); }
+fn mat_is_symmetric(m, tol): bool { return ganita_mat_is_symmetric(m, tol); }
 # Deprecated alias for `ganita_mat_eq()`. Migration window only.
 fn mat_eq(a, b, tol): i64 { return ganita_mat_eq(a, b, tol); }
 # Deprecated alias for `ganita_mat_trace()`. Migration window only.

@@ -989,7 +989,8 @@ fn crt_tanh_fast(tab, n): i64 {
 }
 
 # hypot's NaN arguments, bit for bit (1.3.1): two NaNs give x's NaN, quieted (sign and payload kept); one NaN gives
-# that NaN, quieted, unless the other argument is infinite (+inf). impetus's x + y leaves a NaN pair to the target
+# that NaN, quieted, unless it is a quiet one and the other argument infinite (+inf; 1.6.0: beside a signalling one
+# too before, IEEE 754-2019 9.2.1). impetus's x + y leaves a NaN pair to the target
 # (x86_64 returns the first NaN, aarch64 a signalling one), so these rows tell the targets apart where crt_same64,
 # blind to which NaN, would not. Expected bits: that rule (src/crmath_api.cyr), by hand.
 fn crt_hypot_nans(): i64 {
@@ -1008,12 +1009,18 @@ fn crt_hypot_nans(): i64 {
     assert_eq(ganita_f64_hypot_cr(qb, qa), 0xFFF8000000000123, "hypot NaN: (-qNaN, qNaN)");
     assert_eq(ganita_f64_hypot_cr(one, sa), 0x7FF8000000000BBB, "hypot NaN: (1, sNaN)");
     assert_eq(ganita_f64_hypot_cr(sb, one), 0xFFFC000000000DDD, "hypot NaN: (-sNaN, 1)");
-    assert_eq(ganita_f64_hypot_cr(inf, sa), 0x7FF0000000000000, "hypot NaN: (inf, sNaN)");
-    assert_eq(ganita_f64_hypot_cr(sb, ninf), 0x7FF0000000000000, "hypot NaN: (-sNaN, -inf)");
+    assert_eq(ganita_f64_hypot_cr(inf, sa), 0x7FF8000000000BBB, "hypot NaN: (inf, sNaN)");
+    assert_eq(ganita_f64_hypot_cr(sb, ninf), 0xFFFC000000000DDD, "hypot NaN: (-sNaN, -inf)");
+    assert_eq(ganita_f64_hypot_cr(inf, qa), 0x7FF0000000000000, "hypot NaN: (inf, qNaN)");
+    assert_eq(ganita_f64_hypot_cr(qb, ninf), 0x7FF0000000000000, "hypot NaN: (-qNaN, -inf)");
     var qf = 0x7FC00AAA;
     var sf = 0x7F800BBB;
     assert_eq(ganita_f32_hypot_cr(qf, sf), 0x7FC00AAA, "hypotf NaN: (qNaN, sNaN)");
     assert_eq(ganita_f32_hypot_cr(sf, qf), 0x7FC00BBB, "hypotf NaN: (sNaN, qNaN)");
+    var inff = 0x7F800000;
+    assert_eq(ganita_f32_hypot_cr(inff, sf), 0x7FC00BBB, "hypotf NaN: (inf, sNaN)");
+    assert_eq(ganita_f32_hypot_cr(sf, inff), 0x7FC00BBB, "hypotf NaN: (sNaN, inf)");
+    assert_eq(ganita_f32_hypot_cr(qf, inff), 0x7F800000, "hypotf NaN: (qNaN, inf)");
     return 0;
 }
 """

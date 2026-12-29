@@ -30,6 +30,8 @@ include "lib/fnptr.cyr"
 include "lib/thread_local.cyr"
 # The channel's one block (chan_new / chan_free). CHANGELOG [6.7.22]
 include "lib/freelist.cyr"
+# The channel's block and its ring. CHANGELOG [6.8.4]
+include "lib/thread_chan.cyr"
 
 # v6.5.44 — THREADS_CONCURRENT: does thread_create actually produce a SECOND thread?
 # 1 = the body runs concurrently with the caller; 0 = it runs INLINE at create (serial peer).
@@ -135,7 +137,7 @@ fn gettid(): i64 { return syscall(61451); }
 # its top before routing here. The channel below never calls mutex_*: its lock is its own inline
 # SRWLOCK (0xF008 / 0xF009 / 0xF00A). CHANGELOG [6.7.21]
 
-# Channel — the same 56-byte header as lib/thread.cyr:
+# Channel — the block and the ring are lib/thread_chan.cyr's, behind the same 56-byte header:
 #   { buf@0, cap@8, head@16, tail@24, count@32, lock@40 (an inline SRWLOCK), closed@48 }
 # A BLOCKING channel since 6.6.16, because threads here are real CreateThread threads:
 # chan_recv blocks until a value arrives and returns 0 once the channel is closed and empty;
@@ -182,9 +184,6 @@ fn gettid(): i64 { return syscall(61451); }
 # CHAN_BLOCKING lives here rather than beside THREADS_CONCURRENT: the line that declares
 # THREADS_CONCURRENT is a separate 6.6.16 change. CHANGELOG [6.6.16]
 var CHAN_BLOCKING = 1;
-
-# The wait block sits after the ring's cap slots.
-fn _chan_wb(ch): i64 { return load64(ch) + load64(ch + 8) * 8; }
 
 # The pool of idle wait ports, under its own SRWLOCK (SRWLOCK_INIT is all zero, so the zeroed
 # global needs no InitializeSRWLock). It is never taken while a channel's lock is held.
@@ -305,58 +304,13 @@ fn _chan_wait(ch, wb, qoff, wn, port): i64 {
     return 0;
 }
 
-# Under the lock: append val. The caller checked count < cap.
-fn _chan_put(ch, val): i64 {
-    var cap = load64(ch + 8);
-    var tail = load64(ch + 24);
-    store64(load64(ch) + tail * 8, val);
-    store64(ch + 24, (tail + 1) % cap);
-    store64(ch + 32, load64(ch + 32) + 1);
-    return 0;
-}
-
-# Under the lock: remove and return the oldest value. The caller checked count > 0.
-fn _chan_take(ch): i64 {
-    var cap = load64(ch + 8);
-    var head = load64(ch + 16);
-    var v = load64(load64(ch) + head * 8);
-    store64(ch + 16, (head + 1) % cap);
-    store64(ch + 32, load64(ch + 32) - 1);
-    return v;
-}
-
-const _CHAN_HDR = 64;                     # the 56-byte header, 16-aligned: the ring starts here
-const _CHAN_CAP_MAX = 0xFFFFFFFFFFFFFF;   # past it the block's size would wrap
-
 # Create a channel with capacity `cap` (its waiter queues sit after the ring's `cap` slots).
 # 0 when its block is refused, or for a negative `cap`. One block from lib/freelist.cyr, never
 # alloc(): the header with its inline lock, the ring and the queues. chan_free gives it back, and
 # neither alloc_reset() nor an alloc_pop() takes it from the threads waiting on it. The block may hold
-# an earlier owner's bytes, so every word but the ring's slots is written here. ALLOC_MAX still
+# an earlier owner's bytes, so _chan_new_rt writes every word but the ring's slots. ALLOC_MAX still
 # bounds it. CHANGELOG [6.7.22]
-fn chan_new(cap): i64 {
-    alloc_init();
-    if (cap < 0 || cap > _CHAN_CAP_MAX) { return 0; }
-    var n = _CHAN_HDR + cap * 8 + 32;
-    if (n > ALLOC_MAX) { return 0; }
-    var ch = fl_alloc(n);
-    if (ch == 0) { return 0; }
-    var buf = ch + _CHAN_HDR;
-    store64(ch, buf);          # buf
-    store64(ch + 8, cap);      # cap
-    store64(ch + 16, 0);       # head
-    store64(ch + 24, 0);       # tail
-    store64(ch + 32, 0);       # count
-    store64(ch + 40, 0);       # lock (inline SRWLOCK)
-    syscall(61448, ch + 40);   # InitializeSRWLock(&lock)
-    store64(ch + 48, 0);       # closed
-    var wb = buf + cap * 8;
-    store64(wb, 0);            # rhead: no receiver waits
-    store64(wb + 8, 0);        # rtail
-    store64(wb + 16, 0);       # shead: no sender waits
-    store64(wb + 24, 0);       # stail
-    return ch;
-}
+fn chan_new(cap): i64 { return _chan_new_rt(cap); }
 # Send val. Blocks while the ring is full. Returns 0, or -1 once the channel is closed:
 # `closed` is tested first and again after every wait.
 fn chan_send(ch, val): i64 {

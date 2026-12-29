@@ -23,27 +23,8 @@ include "lib/vec.cyr"
 # few) and answered 0 whatever came back, so a full disk or a closed pipe lost output, a write that took a part of
 # the text lost the rest, and the program was told it was all written. CHANGELOG [6.8.3]
 
-# Print decimal number to stdout
-fn fmt_int(n: i64): i64 {
-    var buf[24];
-    var p = &buf + 24;
-    # m is -|n|, never |n|: `0 - n` is a NO-OP at i64::MIN (two's-complement abs overflows back to itself), and
-    # code that negated n there printed the sign byte and NOTHING ELSE. Every i64 has a negative form. `/` and `%`
-    # truncate toward zero on x86, aarch64 AND cx (verified), so `m % 10` is 0 .. -9. CHANGELOG [6.4.69]
-    var m = n;
-    if (m > 0) { m = 0 - m; }
-    if (m == 0) { p = p - 1; store8(p, 48); }
-    while (m != 0) {
-        p = p - 1;
-        store8(p, 48 - m % 10);
-        m = m / 10;
-    }
-    if (n < 0) { p = p - 1; store8(p, 45); }
-    var len = &buf + 24 - p;
-    var w = syscall(_OUT_WRITE, 1, p, len);
-    if (w == len) { return 0; }
-    return _out_rest(1, p, len, w);
-}
+# Print decimal number to stdout: lib/string.cyr's print_num, by the name this module gives it. CHANGELOG [6.8.4]
+fn fmt_int(n: i64): i64 { return _print_dec(n, 0); }
 
 # Print decimal number to a specific fd.
 # Use when diagnostic output must go to stderr: `fmt_int_fd(2, value)`.
@@ -51,7 +32,10 @@ fn fmt_int(n: i64): i64 {
 fn fmt_int_fd(fd, n: i64): i64 {
     var buf[24];
     var p = &buf + 24;
-    var m = n;                              # -|n|: see fmt_int
+    # m is -|n|, never |n|: `0 - n` is a NO-OP at i64::MIN (two's-complement abs overflows back to itself), and
+    # code that negated n there printed the sign byte and NOTHING ELSE. Every i64 has a negative form. `/` and `%`
+    # truncate toward zero on x86, aarch64 AND cx (verified), so `m % 10` is 0 .. -9. CHANGELOG [6.4.69]
+    var m = n;
     if (m > 0) { m = 0 - m; }
     if (m == 0) { p = p - 1; store8(p, 48); }
     while (m != 0) {
@@ -156,7 +140,7 @@ fn _fmt_dec_len(m): i64 {
 # The length is known first, so the digits go straight to their place, two a divide: a digit
 # each took two divides (n % 10, n / 10) and a copy out of a scratch. CHANGELOG [6.7.22]
 fn fmt_int_buf(n, buf): i64 {
-    # m is -|n|, never |n|: `0 - n` is a NO-OP at i64::MIN (see fmt_int above). This is the site
+    # m is -|n|, never |n|: `0 - n` is a NO-OP at i64::MIN (see fmt_int_fd above). This is the site
     # that filing was written against — `str_from_int(i64::MIN)` was the one-character string
     # "-", and bayan then serialised `{"n":-}`, which is not JSON, with no error at any layer.
     var m = 0 - n;

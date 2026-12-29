@@ -303,11 +303,6 @@ fn _fhm_place(m, si, h2, key, val, was_tomb): i64 {
     return 0;
 }
 
-# Grow the table (double capacity). Returns 0, or -1 when an allocation is refused.
-fn _fhm_grow(m): i64 {
-    return _fhm_rehash(m, load64(m + 24) * 2);
-}
-
 # Rebuilds done by any fhm map in this process, in place or into fresh arrays. Diagnostic only,
 # not API: tests/tcyr/stdlib/hashmap_fast_rebuild_in_place.tcyr reads it (an in-place rebuild
 # changes neither the arrays nor alloc_used). Unsynchronised: maps used on different threads can

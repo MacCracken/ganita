@@ -82,12 +82,22 @@ include "lib/chrono.cyr"
 
 var MUTEX_SIZE = 8;
 
-# Make the MUTEX_SIZE bytes at `m` an unlocked mutex: 0 on every backend below. For a mutex inside
-# another block (a channel's, lib/thread.cyr), whose storage may hold an earlier owner's bytes. It
-# lives here so that this file stays the one owner of what a cell is. CHANGELOG [6.7.22]
+# Make the MUTEX_SIZE bytes at `m` an unlocked mutex: 0 on every backend below. For _mutex_new_cell, and for a mutex
+# inside another block (a channel's, lib/thread_chan.cyr), whose storage may hold an earlier owner's bytes. It lives
+# here so that this file stays the one owner of what a cell is. CHANGELOG [6.7.22]
 fn _mutex_cell_init(m): i64 {
     store64(m, 0);
     return 0;
+}
+
+# mutex_new, of every backend below: an unlocked mutex on the heap, or 0 when the allocation is refused. The public fn
+# stays in each arm, one line, beside the lock it belongs to. CHANGELOG [6.8.4]
+fn _mutex_new_cell(): i64 {
+    alloc_init();
+    var m = alloc(MUTEX_SIZE);
+    if (m == 0) { return 0; }
+    _mutex_cell_init(m);
+    return m;
 }
 
 #ifdef CYRIUS_TARGET_WIN
@@ -132,13 +142,7 @@ include "lib/sync_macos.cyr"
 # SYS_FUTEX + FUTEX_* are the constants of each architecture's syscall peer, the
 # lib/syscalls_<arch>_linux.cyr that lib/syscalls.cyr includes: compile-time literals, so the
 # lock below is one text for every architecture that has a peer.
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Blocking acquire. Uncontended: one CAS, no syscall.
 fn mutex_lock(m): i64 {
@@ -253,13 +257,7 @@ fn mutex_unlock(m): i64 {
 #   caller, and neither can release it before the caller returns. So nothing waits: mutex_lock takes
 #   the held cell, and mutex_trylock / mutex_timedlock answer 0 at once.
 # Either way the uncontended lock and unlock are one CAS and make no system call. CHANGELOG [6.7.21] [6.8.1]
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Blocking acquire. Uncontended: one CAS, no syscall.
 fn mutex_lock(m): i64 {
@@ -325,13 +323,7 @@ fn mutex_unlock(m): i64 {
 # for cx. The cell is still allocated so a caller's null check behaves. CHANGELOG [6.6.11]
 # The cell records the hold (lock 1, unlock 0), so trylock and timedlock answer 0 for a held one, at once.
 # CHANGELOG [6.7.21]
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Acquire — never waits on cx (single guest thread, no contender).
 fn mutex_lock(m): i64 { store64(m, 1); return 0; }

@@ -1,0 +1,76 @@
+# utf16.cyr — a Windows string as UTF-8
+# Usage: include "lib/utf16.cyr" (args and fs_win include it; no public fn of its own)
+# Includes nothing, and makes no syscall: it compiles and runs on every target, so its rows run on every host
+# (tests/tcyr/platform/args_win_utf8.tcyr).
+#
+# WHY ONE DEFINITION. lib/args.cyr had this loop for the command line and lib/fs_win.cyr a copy of it for the names of a
+# directory, for lib/fs.cyr must not bring lib/args.cyr to every program that lists one. CHANGELOG [6.8.4]
+# The way back, UTF-8 to UTF-16LE, is lib/syscalls_windows.cyr's `_win_put_char`, and that file's `_win_u8_from_wide`
+# reads a string whose length is known.
+
+# Convert the NUL-terminated UTF-16LE string at `w` into UTF-8 in `dst`, NUL-terminated; the bytes written, the NUL not
+# counted. Surrogate pairs (U+10000+) decode to 4-byte UTF-8. ⚠ A code point that finds fewer than 6 of the `cap` bytes
+# left is dropped, without a word: size `dst` from the string (3 bytes a unit, and 6).
+fn _utf16_to_utf8(w, dst, cap): i64 {
+    var i = 0;
+    var o = 0;
+    var lo = 0;
+    var hi = 0;
+    var cu = 0;
+    var cp = 0;
+    var lo2 = 0;
+    var hi2 = 0;
+    var cu2 = 0;
+    var done = 0;
+    while (done == 0) {
+        lo = load8(w + i);
+        hi = load8(w + i + 1);
+        cu = lo | (hi << 8);
+        if (cu == 0) {
+            done = 1;
+        } else {
+            cp = cu;
+            i = i + 2;
+            # High surrogate (0xD800-0xDBFF) + low surrogate (0xDC00-0xDFFF)
+            # → one U+10000+ code point. A lone surrogate falls through and
+            # is encoded as its 3-byte form (best effort).
+            if (cu >= 0xD800) {
+                if (cu <= 0xDBFF) {
+                    lo2 = load8(w + i);
+                    hi2 = load8(w + i + 1);
+                    cu2 = lo2 | (hi2 << 8);
+                    if (cu2 >= 0xDC00) {
+                        if (cu2 <= 0xDFFF) {
+                            cp = 0x10000 + ((cu - 0xD800) << 10) + (cu2 - 0xDC00);
+                            i = i + 2;
+                        }
+                    }
+                }
+            }
+            # Room for up to 4 UTF-8 bytes + the final NUL.
+            if (o + 5 < cap) {
+                if (cp < 0x80) {
+                    store8(dst + o, cp);
+                    o = o + 1;
+                } elif (cp < 0x800) {
+                    store8(dst + o, 0xC0 | (cp >> 6));
+                    store8(dst + o + 1, 0x80 | (cp & 0x3F));
+                    o = o + 2;
+                } elif (cp < 0x10000) {
+                    store8(dst + o, 0xE0 | (cp >> 12));
+                    store8(dst + o + 1, 0x80 | ((cp >> 6) & 0x3F));
+                    store8(dst + o + 2, 0x80 | (cp & 0x3F));
+                    o = o + 3;
+                } else {
+                    store8(dst + o, 0xF0 | (cp >> 18));
+                    store8(dst + o + 1, 0x80 | ((cp >> 12) & 0x3F));
+                    store8(dst + o + 2, 0x80 | ((cp >> 6) & 0x3F));
+                    store8(dst + o + 3, 0x80 | (cp & 0x3F));
+                    o = o + 4;
+                }
+            }
+        }
+    }
+    store8(dst + o, 0);
+    return o;
+}

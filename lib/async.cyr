@@ -59,11 +59,12 @@ include "lib/chrono.cyr"
 #endif
 #endif
 
-# 6.6.11: the per-target peers' `_async_step` asks `_async_coro_pending` (defined below, in the
-# shared Futures section) whether a task that returned still READY is a suspended coroutine.
-# That helper exists only when the peer is reached THROUGH this file; a whole-lib build that
-# concatenates the peers on their own (tests/gates/codegen/dce_pe_macho_layout_declines_
-# compaction.sh) has no Futures to force, and compiles the check out.
+# 6.6.11: the agnos peer's `_async_step` asks `_async_coro_pending` (defined below, in the shared
+# Futures section) whether a task that returned still READY is a suspended coroutine. That helper
+# exists only when the peer is reached THROUGH this file; compiled on its own it has no Futures to
+# force there, and compiles the check out.
+# 6.8.4: every peer calls the shared task list below, so one compiled on its own (this name not
+# defined) includes this file at its end. CHANGELOG [6.8.4]
 #define CYRIUS_ASYNC_FUTURES
 
 #ifdef CYRIUS_TARGET_AGNOS
@@ -183,24 +184,7 @@ fn async_new(): i64 {
 # Spawn a task on the runtime. fp is a function pointer, arg is its argument.
 # The task struct comes from the runtime's allocator (set by async_new_in),
 # so an arena-backed runtime keeps spawned tasks out of the global bump.
-fn async_spawn(rt, fp, arg): i64 {
-    var t = alloc_via(load64(rt + 32), TASK_SIZE);
-    if (t == 0) { return 0; }
-    store64(t, fp);
-    store64(t + 8, arg);
-    store64(t + 16, TASK_READY);
-    store64(t + 24, load64(rt + 8));
-    store64(t + 32, 0 - 1);          # wait_fd: not fd-waiting (F1)
-    store64(t + 40, 0);              # result: task fn's return, captured on done (F2)
-    store64(t + 48, 0 - 1);          # owned_fd: no task-owned fd to reclaim on retire (v6.4.42)
-    store64(t + 56, 0);              # wait_ev: not parked on any event mask (v6.5.26)
-    store64(t + 64, 0 - 1);          # deadline: none (6.7.21)
-    store64(t + 72, 0);              # timed_out: no park has ended at a deadline (6.7.21)
-    store64(rt + 8, t);
-    store64(rt + 16, load64(rt + 16) + 1);
-    store64(rt + 24, load64(rt + 24) + 1);
-    return t;
-}
+fn async_spawn(rt, fp, arg): i64 { return _async_task_new(rt, fp, arg); }
 
 # One reactor step (extracted from the F1/F2 pump at v6.4.37 so task_join /
 # async_with_timeout / async_join_all / async_select share one loop body). Runs every
@@ -215,80 +199,20 @@ fn async_spawn(rt, fp, arg): i64 {
 # 6.7.21). Returns the count of tasks still live, not DONE (0 = the runtime is idle). Does NOT close the
 # epfd.
 fn _async_step(rt): i64 {
-    var active = 0;
-    var ran = 0;
-    var kept = 0;
-    var prev = load64(rt + 40);
-    var t = load64(rt + 8);
-    while (t != 0) {
-        var state = load64(t + 16);
-        if (state == TASK_READY) {
-            store64(rt + 40, t);            # current task, for async_wait_fd
-            var r = fncall1(load64(t), load64(t + 8));
-            # ⛔ Put the slot back: it kept the last task run, so after a run a park made outside
-            # any task (-1 by contract) re-parked that finished task, and async_timed_out answered
-            # its flag. CHANGELOG [6.7.21]
-            store64(rt + 40, prev);
-            ran = 1;
-            if (load64(t + 16) == TASK_READY) {
-                if (_async_coro_pending(t) == 1) { kept = 1; }
-                else {
-                    store64(t + 40, r);         # F2: capture return
-                    store64(t + 16, TASK_DONE);
-                }
-            }
-        }
-        if (load64(t + 16) != TASK_DONE) {
-            active += 1;
-        }
-        t = load64(t + 24);
-    }
+    var did: i64[2];
+    var active = _async_run_ready(rt, &did);
     if (active > 0) {
-        if (ran == 0) {
-            var ms = _async_ms_left(_async_soonest(rt));
+        if (did[0] == 0) {
+            var ms = _async_poll_ms(rt);
             var nr = _async_poll(rt, ms);
             if (nr == 0 - 4 && ms > 0 && clock_now_ns() == 0) { _async_halve(rt); }
-            _async_expire(rt, nr == 0 && ms > 0);
+            var ran_ms = 0;
+            if (nr == 0 && ms > 0) { ran_ms = ms; }
+            _async_expire(rt, ran_ms);
         }
-        elif (kept == 1) { _async_poll(rt, 0); _async_expire(rt); }
+        elif (did[1] == 1) { _async_poll(rt, 0); _async_expire(rt); }
     }
     return active;
-}
-
-# The monotonic deadline, in ns, of a park that lasts `ms` milliseconds; -1 (none) when `ms` < 0,
-# or when the deadline would pass 2^62 ns (146 years) — the product would overflow. 6.7.21.
-fn _async_deadline_ns(ms): i64 {
-    if (ms < 0) { return 0 - 1; }
-    if (ms >= 4611686018427) { return 0 - 1; }
-    return clock_now_ns() + ms * 1000000;
-}
-
-# The ms left until the monotonic deadline `until`: -1 when it is none (-1), 0 when it has passed, else
-# rounded UP — a wait that ends early would only loop — and capped at epoll_wait's and poll's int.
-fn _async_ms_left(until): i64 {
-    if (until < 0) { return 0 - 1; }
-    var left = until - clock_now_ns();
-    if (left <= 0) { return 0; }
-    var ms = (left + 999999) / 1000000;
-    if (ms > 2147483647) { ms = 2147483647; }
-    return ms;
-}
-
-# The soonest deadline of a parked task, which the reactor may block for: -1 when no parked task has one (wait
-# until an fd fires). 6.7.21.
-fn _async_soonest(rt): i64 {
-    var soon = 0 - 1;
-    var t = load64(rt + 8);
-    while (t != 0) {
-        if (load64(t + 16) == TASK_WAITING) {
-            var d = load64(t + 64);
-            if (d >= 0) {
-                if (soon < 0 || d < soon) { soon = d; }
-            }
-        }
-        t = load64(t + 24);
-    }
-    return soon;
 }
 
 # The reactor's wait was interrupted and there is no clock to read (6.8.3): every parked deadline is halved, so that
@@ -318,18 +242,29 @@ fn _async_ready_now(fd, events): i64 {
 # ready when another task had kept the thread past the deadlines, every one after the eighth was
 # reported timed out, and a task that trusts async_timed_out gave up on a socket that had data.
 # poll(2) is asked: it and epoll read the same readiness of every fd epoll takes. CHANGELOG [6.8.2]
-# `ran_out` is 1 when the reactor's wait for the soonest deadline ran its whole time. Where the clock cannot
-# be read (it answers 0, 6.8.3) no deadline passes on it, and that wait's end is the soonest one's. CHANGELOG [6.8.3]
-fn _async_expire(rt, ran_out = 0): i64 {
+# `ran_ms` is the length of the reactor's wait for the soonest deadline when it ran its whole time, else 0. Where
+# the clock cannot be read (it answers 0, 6.8.3) a deadline is the time a park has left, and that wait is taken off
+# every one of them. A wait that an fd ended says nothing of the time, and takes nothing off.
+# ⛔ Until 6.8.4 only the soonest one ended and the others stayed where they were: a park beside a shorter one that was
+# made again and again never ended, so a server that looked at its stop flag every 100 ms held a silent client for ever.
+# CHANGELOG [6.8.4]
+fn _async_expire(rt, ran_ms = 0): i64 {
     var now = 0 - 1;
+    var gone = 0;
     var n = 0;
     var t = load64(rt + 8);
     while (t != 0) {
         if (load64(t + 16) == TASK_WAITING) {
             var d = load64(t + 64);
             if (d >= 0) {
-                if (now < 0) { now = clock_now_ns(); }
-                if (now == 0 && ran_out == 1) { now = _async_soonest(rt); }
+                if (now < 0) {
+                    now = clock_now_ns();
+                    if (now == 0) { gone = ran_ms * 1000000; }
+                }
+                if (gone > 0) {
+                    d = d - gone;
+                    store64(t + 64, d);
+                }
                 if (now >= d) {
                     var fd = load64(t + 32);
                     store64(t + 72, 1 - _async_ready_now(fd, load64(t + 56)));
@@ -353,7 +288,7 @@ fn _async_expire(rt, ran_out = 0): i64 {
 # ran inline, shared with `_async_expire` (6.7.21).
 fn _async_fd_rearm(rt, fd): i64 {
     var epfd = load64(rt);
-    var rem = _async_fd_mask(rt, fd);
+    var rem = _async_wait_mask(rt, fd);
     if (rem == 0) {
         return syscall(SYS_EPOLL_CTL, epfd, 2, fd, 0);     # EPOLL_CTL_DEL
     }
@@ -410,17 +345,6 @@ fn _async_poll(rt, timeout): i64 {
     return nr;
 }
 
-# Drive the reactor until either watched handle (until_a / until_b) is DONE — task_join
-# watches one, async_with_timeout races a task against a deadline sentinel — or, when
-# both are 0, until the runtime is idle (async_run). Does NOT close the epfd.
-fn _async_pump(rt, until_a, until_b): i64 {
-    loop {
-        if (until_a != 0 && load64(until_a + 16) == TASK_DONE) { return 0; }
-        if (until_b != 0 && load64(until_b + 16) == TASK_DONE) { return 0; }
-        if (_async_step(rt) == 0) { return 0; }
-    }
-}
-
 # Run every spawned task to completion, then close the runtime's epfd (single-use).
 # Byte-for-byte the F1 run-to-completion behavior for consumers that ignore results
 # (sandhi/daimon accept loops).
@@ -437,67 +361,18 @@ fn async_run(rt): i64 {
 # NOT close the epfd, so you can join several handles and/or async_run afterward.
 # Pairs with async_spawn_future: joining a Future handle yields the async fn's value
 # (multi-arg via future_force). Returns 0 on a null handle.
-fn task_join(rt, handle): i64 {
-    if (handle == 0) { return 0; }
-    if (load64(handle + 16) != TASK_DONE) { _async_pump(rt, handle, 0); }
-    return load64(handle + 40);
-}
+fn task_join(rt, handle): i64 { return _async_join(rt, handle); }
 
 # Await every task handle in handles[0..n) (i64[n]), collecting each result into
 # results[0..n). The tasks run concurrently on the reactor — join_all drives the loop
 # until all of them finish. Returns n. v6.4.37 (P3 — tokio's join!/join_all).
-fn async_join_all(rt, handles, n, results): i64 {
-    var i = 0;
-    while (i < n) {
-        store64(results + i * 8, task_join(rt, load64(handles + i * 8)));
-        i += 1;
-    }
-    return n;
-}
-
-# The index of the first DONE task in handles[0..n), or -1. A 0 handle (an OOM-failed spawn) is
-# skipped.
-fn _async_first_done(handles, n): i64 {
-    for (var i = 0; i < n; i += 1) {
-        var h = load64(handles + i * 8);
-        if (h != 0 && load64(h + 16) == TASK_DONE) { return i; }
-    }
-    return 0 - 1;
-}
+fn async_join_all(rt, handles, n, results): i64 { return _async_join_each(rt, handles, n, results); }
 
 # Run the loop until one of the tasks in handles[0..n) is done; returns the index of the first in the
 # array that is (0..n-1), or -1 if the runtime went idle with none done. One step runs every task that is
 # ready, so others may have run, or be done, too; none is cancelled (the caller may task_join them).
 # v6.4.37 (P3 — tokio's select!).
-fn async_select(rt, handles, n): i64 {
-    loop {
-        var d = _async_first_done(handles, n);
-        if (d >= 0) { return d; }
-        if (_async_step(rt) == 0) {
-            # The step that idled the runtime may itself have completed a watched handle
-            # (a task that runs to DONE and drives active→0 in the SAME sweep is not
-            # counted as active). Re-scan once before reporting "none done" — otherwise a
-            # select over the last/only live task returns -1 instead of its index.
-            return _async_first_done(handles, n);
-        }
-    }
-}
-
-# Union of the event masks every PARKED task is waiting on for `fd`. The registry IS the
-# task list — no separate waiter table, no allocation — which is why an fd can now hold
-# any number of waiters. Used to compute the mask to register with epoll, and again after
-# a wake to decide between EPOLL_CTL_MOD (waiters remain) and EPOLL_CTL_DEL (none do).
-fn _async_fd_mask(rt, fd): i64 {
-    var m = 0;
-    var t = load64(rt + 8);
-    while (t != 0) {
-        if (load64(t + 16) == TASK_WAITING) {
-            if (load64(t + 32) == fd) { m |= load64(t + 56); }
-        }
-        t = load64(t + 24);
-    }
-    return m;
-}
+fn async_select(rt, handles, n): i64 { return _async_pick(rt, handles, n); }
 
 # Park the current task until `fd` is ready for `events` (EPOLLIN 1 / EPOLLOUT 4 / both), or
 # until `ms` milliseconds pass (`ms` < 0: no deadline). Registers `fd` on the runtime's shared epfd,
@@ -510,14 +385,14 @@ fn _async_wait_events(rt, fd, events, ms): i64 {
     var cur = load64(rt + 40);
     if (cur == 0) { return 0 - 1; }
     var epfd = load64(rt);
-    # Park FIRST so this task is counted by _async_fd_mask below — the mask we register
+    # Park FIRST so this task is counted by _async_wait_mask below — the mask we register
     # must include the waiter we are adding, not just the ones already there.
     store64(cur + 32, fd);           # remember fd (wake match + EPOLL_CTL_DEL)
     store64(cur + 56, events);       # remember the mask this task waits on (v6.5.26)
     store64(cur + 64, _async_deadline_ns(ms));   # the park's deadline, -1 for none (6.7.21)
     store64(cur + 72, 0);            # this park has not timed out (6.7.21)
     store64(cur + 16, TASK_WAITING); # park
-    var mask = _async_fd_mask(rt, fd);
+    var mask = _async_wait_mask(rt, fd);
     var ev[16];
     # v6.5.26 — epoll_data now carries the FD, not the task pointer. With a task pointer
     # an fd could identify exactly ONE waiter, which is the whole reason two concurrent
@@ -585,11 +460,7 @@ fn async_wait_rw_ms(rt, fd, ms): i64 {
 # before its fd was ready), 0 when it was woken by its fd, has not parked, or parked with no
 # deadline; 0 outside a running task. A woken poll-structured task asks this first. 6.7.21.
 # CHANGELOG [6.7.21]
-fn async_timed_out(rt): i64 {
-    var cur = load64(rt + 40);
-    if (cur == 0) { return 0; }
-    return load64(cur + 72);
-}
+fn async_timed_out(rt): i64 { return _async_park_ended(rt); }
 
 # v6.5.26 — park until `fd` is readable OR writable, whichever comes first (EPOLLIN|EPOLLOUT).
 # Impossible before the waiter-list rework: registering both directions meant two waiters on
@@ -626,40 +497,14 @@ fn async_wait_rw(rt, fd): i64 {
 # for framed data (sock_send_all's contract).
 # ⚠ It is not cooperative: a source that cannot be moved back, into a full non-blocking `wfd`,
 # blocks the calling thread (and the runtime with it) until the peer reads — bound it with a
-# blocking `wfd` and a send timeout. Yielding to other tasks needs mid-body suspend, which does not
-# exist yet.
+# blocking `wfd` and a send timeout. Yielding to other tasks needs a suspend in the middle of a body,
+# which only a caller's coroutine has (an `async fn` that awaits in its body); no fn here is one.
 # ⛔ WHY the stop: 6.7.20's a16 waited at every would-block, so a file relayed into a non-blocking
 # socket whose peer never reads never returned (6.7.21's D3, the user's). Before a16 it answered the
 # bytes WRITTEN and lost the rest of its read. CHANGELOG [6.7.21]
 # ⛔ It never parks: `_async_wait_events` only marks the task waiting and returns (no mid-body
 # suspend), so the park before a blocking read it once opened with deadlocked. CHANGELOG [6.5.37]
-fn async_relay_once(rt, rfd, wfd, buf, len): i64 {
-    var n = sys_read(rfd, buf, _io_rw_chunk(len));     # at most 1 GiB per request (6.7.19)
-    if (n <= 0) { return n; }
-    return _async_relay_write_all(rfd, wfd, buf, n);
-}
-
-# Write the `n` bytes of `buf` read from `rfd` to `wfd` for async_relay_once: `n`; or, stopped at
-# a would-block with `rfd` moved back (6.7.21's D3), the bytes written, -EAGAIN for none; or the
-# write side's negative errno. wfd may be a socket or a pipe: the leaf answers -EPIPE for a reset
-# socket instead of a SIGPIPE kill, and keeps write(2) for a pipe. CHANGELOG [6.6.16]
-fn _async_relay_write_all(rfd, wfd, buf, n): i64 {
-    var off = 0;
-    while (off < n) {
-        var w = _fd_write_nosigpipe(wfd, buf + off, n - off);
-        if (w > 0) {
-            off = off + w;                               # short: resume at the remainder
-        } else {
-            var e = _async_relay_stall(rfd, wfd, w, n - off);
-            if (e == 1) {                                # stopped: rfd gave back n - off
-                if (off > 0) { return off; }
-                return w;                                # -EAGAIN: nothing taken
-            }
-            if (e < 0) { return e; }
-        }
-    }
-    return n;
-}
+fn async_relay_once(rt, rfd, wfd, buf, len): i64 { return _async_relay_step(rfd, wfd, buf, len); }
 
 # After a write to `wfd` that moved nothing (`w` <= 0), `k` bytes of the read unwritten: 0 to
 # write again, 1 when the relay stops (a would-block, `rfd` moved back by `k`), or the negative
@@ -866,23 +711,9 @@ fn _async_recv_now(ctx): i64 {
 # Async single-shot recv on the reactor: park until `fd` is readable, then read up to
 # `len` bytes into `buf`. Returns a task handle whose result (via task_join) is the byte
 # count (0 = EOF, <0 = error). One read per call — a full-message read re-spawns per
-# chunk (streaming with backpressure awaits the mid-body-suspend follow-on). v6.4.39.
+# chunk, or loops in a coroutine: `await async_wait_fd(rt, fd);`, then the read. v6.4.39.
 fn async_recv(rt, fd, buf, len): i64 {
     return _async_io_spawn(rt, &_async_recv_task, fd, buf, len);
-}
-
-# Spawn the one-shot recv / send task `fp` with ctx = { step 0, fd, buf, len, rt }, the ctx from
-# rt's allocator (arena-reclaimable). 0 when that allocation is refused: no task (async_spawn's own
-# OOM answer, CHANGELOG [6.6.10]). The one body async_recv and async_send each open-coded.
-fn _async_io_spawn(rt, fp, fd, buf, len): i64 {
-    var ctx = alloc_via(load64(rt + 32), 40);
-    if (ctx == 0) { return 0; }
-    store64(ctx, 0);
-    store64(ctx + 8, fd);
-    store64(ctx + 16, buf);
-    store64(ctx + 24, len);
-    store64(ctx + 32, rt);
-    return async_spawn(rt, fp, ctx);
 }
 
 # Reactor socket send task: park on the fd's write-readiness, then write once from buf; at once on an
@@ -1382,24 +1213,6 @@ fn async_interval(rt, fp, arg, ms, tok): i64 {
 # reactor via a pidfd (no blocking waitpid); the task result is the exit code.
 # ================================================================
 
-# Reap `pid` (blocking; EINTR retried) and decode: the exit code, or -1 if it did not exit normally
-# or could not be reaped. Only a wait that returned the child's pid wrote the status word: under an
-# inherited SIGCHLD = SIG_IGN the kernel has already reaped it, waitpid fails ECHILD, and the stale
-# stack word decoded as "exit 0" for a child that failed. CHANGELOG [6.6.20]
-fn _async_reap_code(pid): i64 {
-    var sb[8];
-    var w = sys_waitpid(pid, &sb, 0);
-    while (w == 0 - 4) { w = sys_waitpid(pid, &sb, 0); }
-    return _async_wait_code(w, pid, load32(&sb));
-}
-
-# What waitpid's answer `w` and its status word say of `pid`: the exit code, or -1.
-fn _async_wait_code(w, pid, status): i64 {
-    if (w != pid) { return 0 - 1; }
-    if (WIFEXITED(status) == 1) { return WEXITSTATUS(status); }
-    return 0 - 1;
-}
-
 # Park the current task for `ms` milliseconds, on no fd: `_async_expire` wakes it. 0.
 fn _async_park_ms(rt, ms): i64 {
     var cur = load64(rt + 40);
@@ -1711,6 +1524,261 @@ fn async_timeout(fp, arg, ms): i64 {
 #endif
 
 # ================================================================
+# The task list and its loop (6.8.4) — SHARED by the epoll body above and the three peers.
+# ================================================================
+# Each target has its own reactor (`_async_step`) and its own TASK_SIZE; how a task is made, how the loop is driven
+# and how a handle is waited for are the same everywhere. Until 6.8.4 every file had its own copy of these bodies. The
+# public fns stay in the four files, one line each, where a reader and docs/api-surface.snapshot look for them.
+# CHANGELOG [6.8.4]
+
+# async_spawn: a READY task running `fp(arg)`, first in the runtime's list; 0 when the allocator refuses. The words
+# every target has, then those of the three that park a task (the task struct at the head of each file). agnos's task
+# ends at 48 bytes.
+fn _async_task_new(rt, fp, arg): i64 {
+    var t = alloc_via(load64(rt + 32), TASK_SIZE);
+    if (t == 0) { return 0; }
+    store64(t, fp);
+    store64(t + 8, arg);
+    store64(t + 16, TASK_READY);
+    store64(t + 24, load64(rt + 8));
+    store64(t + 32, 0 - 1);          # what it waits on, an fd or an ident: nothing (F1)
+    store64(t + 40, 0);              # result: task fn's return, captured on done (F2)
+    #ifndef CYRIUS_TARGET_AGNOS
+    store64(t + 48, 0 - 1);          # the fd (macOS: the timer) it owns and a retire closes: none (v6.4.42)
+    store64(t + 56, 0);              # wait_ev: not parked on any event (v6.5.26)
+    store64(t + 64, 0 - 1);          # deadline: none (6.7.21)
+    store64(t + 72, 0);              # timed_out: no park has ended at a deadline (6.7.21)
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    store64(t + 80, 0);              # poll record: not parked (6.7.21)
+    #endif
+    store64(rt + 8, t);
+    store64(rt + 16, load64(rt + 16) + 1);
+    store64(rt + 24, load64(rt + 24) + 1);
+    return t;
+}
+
+# Drive the reactor until either watched handle (until_a / until_b) is DONE — task_join
+# watches one, async_with_timeout races a task against a deadline sentinel — or, when
+# both are 0, until the runtime is idle (async_run). Does NOT close the runtime.
+fn _async_pump(rt, until_a, until_b): i64 {
+    loop {
+        if (until_a != 0 && load64(until_a + 16) == TASK_DONE) { return 0; }
+        if (until_b != 0 && load64(until_b + 16) == TASK_DONE) { return 0; }
+        if (_async_step(rt) == 0) { return 0; }
+    }
+}
+
+# task_join: the result word of `handle`'s task, once it is DONE; 0 for a null handle.
+fn _async_join(rt, handle): i64 {
+    if (handle == 0) { return 0; }
+    if (load64(handle + 16) != TASK_DONE) { _async_pump(rt, handle, 0); }
+    return load64(handle + 40);
+}
+
+# async_join_all: each of handles[0..n) in turn, its result into the same place of results.
+fn _async_join_each(rt, handles, n, results): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(results + i * 8, task_join(rt, load64(handles + i * 8)));
+        i += 1;
+    }
+    return n;
+}
+
+# The index of the first DONE task in handles[0..n), or -1. A 0 handle (an OOM-failed spawn) is
+# skipped.
+fn _async_first_done(handles, n): i64 {
+    for (var i = 0; i < n; i += 1) {
+        var h = load64(handles + i * 8);
+        if (h != 0 && load64(h + 16) == TASK_DONE) { return i; }
+    }
+    return 0 - 1;
+}
+
+# async_select: step the runtime until one of handles[0..n) is DONE.
+fn _async_pick(rt, handles, n): i64 {
+    loop {
+        var d = _async_first_done(handles, n);
+        if (d >= 0) { return d; }
+        if (_async_step(rt) == 0) {
+            # The step that idled the runtime may itself have completed a watched handle
+            # (a task that runs to DONE and drives active→0 in the SAME sweep is not
+            # counted as active). Re-scan once before reporting "none done" — otherwise a
+            # select over the last/only live task returns -1 instead of its index.
+            return _async_first_done(handles, n);
+        }
+    }
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# Spawn the one-shot recv / send task `fp` with ctx = { step 0, fd, buf, len, rt }, the ctx from
+# rt's allocator (arena-reclaimable). 0 when that allocation is refused: no task (async_spawn's own
+# OOM answer, CHANGELOG [6.6.10]). Windows has its own (`_asw_io_spawn`): its ctx begins with an OVERLAPPED.
+fn _async_io_spawn(rt, fp, fd, buf, len): i64 {
+    var ctx = alloc_via(load64(rt + 32), 40);
+    if (ctx == 0) { return 0; }
+    store64(ctx, 0);
+    store64(ctx + 8, fd);
+    store64(ctx + 16, buf);
+    store64(ctx + 24, len);
+    store64(ctx + 32, rt);
+    return async_spawn(rt, fp, ctx);
+}
+#endif
+
+#ifndef CYRIUS_TARGET_AGNOS
+# ── what the three reactors share (epoll, kqueue, IOCP; agnos parks no task) ──
+
+# The first half of `_async_step`: run every TASK_READY task once, its return into the result slot (@40). A task that
+# parks stays TASK_WAITING, and a coroutine that suspended without parking stays TASK_READY (`_async_coro_pending`).
+# did[0] is 1 when a task ran, did[1] is 1 when a coroutine was kept READY. Returns the count of tasks still live, not
+# DONE. agnos has its own loop: no task parks there, so what its state word holds after the run is not looked at.
+fn _async_run_ready(rt, did: *i64): i64 {
+    var active = 0;
+    did[0] = 0;
+    did[1] = 0;
+    var prev = load64(rt + 40);
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_READY) {
+            store64(rt + 40, t);            # current task, for async_wait_fd and the other parks
+            var r = fncall1(load64(t), load64(t + 8));
+            # ⛔ Put the slot back: it kept the last task run, so after a run a park made outside
+            # any task (-1 by contract) re-parked that finished task, and async_timed_out answered
+            # its flag. CHANGELOG [6.7.21]
+            store64(rt + 40, prev);
+            did[0] = 1;
+            if (load64(t + 16) == TASK_READY) {
+                # A coroutine suspended at an await that did not park stays READY (6.6.11 —
+                # it was finished with the 0 its suspend returned).
+                if (_async_coro_pending(t) == 1) { did[1] = 1; }
+                else {
+                    store64(t + 40, r);         # F2: capture return
+                    store64(t + 16, TASK_DONE);
+                }
+            }
+        }
+        if (load64(t + 16) != TASK_DONE) { active += 1; }
+        t = load64(t + 24);
+    }
+    return active;
+}
+
+# The monotonic deadline, in ns, of a park that lasts `ms` milliseconds; -1 (none) when `ms` < 0,
+# or when the deadline would pass 2^62 ns (146 years) — the product would overflow. 6.7.21.
+fn _async_deadline_ns(ms): i64 {
+    if (ms < 0) { return 0 - 1; }
+    if (ms >= 4611686018427) { return 0 - 1; }
+    return clock_now_ns() + ms * 1000000;
+}
+
+# The ms left until the monotonic deadline `until`: -1 when it is none (-1), 0 when it has passed, else
+# rounded UP — a wait that ends early would only loop — and capped at the int that epoll_wait, poll and
+# GetQueuedCompletionStatus take.
+fn _async_ms_left(until): i64 {
+    if (until < 0) { return 0 - 1; }
+    var left = until - clock_now_ns();
+    if (left <= 0) { return 0; }
+    var ms = (left + 999999) / 1000000;
+    if (ms > 2147483647) { ms = 2147483647; }
+    return ms;
+}
+
+# How long the reactor may block, in ms, for the soonest deadline of a parked task: -1 when none has one (wait
+# until something fires), 0 when one has passed, else what is left of it. 6.7.21.
+fn _async_poll_ms(rt): i64 {
+    var soon = 0 - 1;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            var d = load64(t + 64);
+            if (d >= 0) {
+                if (soon < 0 || d < soon) { soon = d; }
+            }
+        }
+        t = load64(t + 24);
+    }
+    return _async_ms_left(soon);
+}
+
+# async_timed_out: the current task's flag (@72); 0 outside a running task.
+fn _async_park_ended(rt): i64 {
+    var cur = load64(rt + 40);
+    if (cur == 0) { return 0; }
+    return load64(cur + 72);
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# Union of the events every PARKED task is waiting on for `ident` (an fd; on macOS a pid or a timer too). The
+# registry IS the task list — no separate waiter table, no allocation — which is why an fd can hold any number of
+# waiters. The epoll body registers this mask, and asks again after a wake whether to EPOLL_CTL_MOD (waiters remain)
+# or EPOLL_CTL_DEL (none do); kqueue asks which filters a task that leaves its park may delete.
+fn _async_wait_mask(rt, ident): i64 {
+    var m = 0;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            if (load64(t + 32) == ident) { m |= load64(t + 56); }
+        }
+        t = load64(t + 24);
+    }
+    return m;
+}
+
+# async_relay_once, of Linux, cx and macOS: one read, then all of it written. The read asks for at most 1 GiB
+# (lib/io.cyr's _io_rw_chunk): one over INT_MAX is -EINVAL on Darwin (6.7.19). Windows reads and sends by calls of its
+# own, and on agnos no write would block. CHANGELOG [6.8.4]
+fn _async_relay_step(rfd, wfd, buf, len): i64 {
+    var n = sys_read(rfd, buf, _io_rw_chunk(len));
+    if (n <= 0) { return n; }
+    return _async_relay_write_all(rfd, wfd, buf, n);
+}
+
+# Write the `n` bytes of `buf` read from `rfd` to `wfd` for async_relay_once: `n`; or, stopped at
+# a would-block with `rfd` moved back (6.7.21's D3), the bytes written, -EAGAIN for none; or the
+# write side's negative errno. What a write that moved nothing means is each target's own
+# (`_async_relay_stall`: Darwin's -EAGAIN is 35). wfd may be a socket or a pipe: the leaf answers -EPIPE for a reset
+# socket instead of a SIGPIPE kill, and keeps write(2) for a pipe. CHANGELOG [6.6.16]
+fn _async_relay_write_all(rfd, wfd, buf, n): i64 {
+    var off = 0;
+    while (off < n) {
+        var w = _fd_write_nosigpipe(wfd, buf + off, n - off);
+        if (w > 0) {
+            off = off + w;                               # short: resume at the remainder
+        } else {
+            var e = _async_relay_stall(rfd, wfd, w, n - off);
+            if (e == 1) {                                # stopped: rfd gave back n - off
+                if (off > 0) { return off; }
+                return w;                                # -EAGAIN: nothing taken
+            }
+            if (e < 0) { return e; }
+        }
+    }
+    return n;
+}
+
+# Reap `pid` (blocking; EINTR retried) and decode: the exit code, or -1 if it did not exit normally
+# or could not be reaped. Only a wait that returned the child's pid wrote the status word: under an
+# inherited SIGCHLD = SIG_IGN the kernel has already reaped it, waitpid fails ECHILD, and the stale
+# stack word decoded as "exit 0" for a child that failed. CHANGELOG [6.6.20]
+fn _async_reap_code(pid): i64 {
+    var sb[8];
+    var w = sys_waitpid(pid, &sb, 0);
+    while (w == 0 - 4) { w = sys_waitpid(pid, &sb, 0); }
+    return _async_wait_code(w, pid, load32(&sb));
+}
+
+# What waitpid's answer `w` and its status word say of `pid`: the exit code, or -1.
+fn _async_wait_code(w, pid, status): i64 {
+    if (w != pid) { return 0 - 1; }
+    if (WIFEXITED(status) == 1) { return WEXITSTATUS(status); }
+    return 0 - 1;
+}
+#endif
+#endif
+
+# ================================================================
 # Cancellation tokens (v5.11.15) — SHARED across all targets (atomic-only,
 # portable; no epoll/fork). Defined OUTSIDE the agnos guard so bote/sandhi
 # streaming-dispatch cancellation works on AGNOS too.
@@ -1764,7 +1832,7 @@ fn cancel_token_check(tok): i64 {
 # cooperative reader/writer lock for state a single-threaded reactor holds across an
 # await. Tasks are atomic between yields, so a lock is only needed ACROSS a yield — the
 # TRY-acquire family is what the cooperative model needs. A blocking await-until-free
-# acquire needs mid-body suspend (the execution-model follow-on) and is not provided
+# acquire needs a suspend in the middle of a body (a coroutine's) and is not provided
 # here. Layout: { writer_held (0/1), reader_count } = 16 bytes. For cross-THREAD sharing
 # use lib/thread.cyr's preemptive mutex; this is the reactor-cooperative lock.
 # ================================================================
@@ -1874,7 +1942,7 @@ fn future_pending(fut): i64 {
 
 # 1 when task `t`, which has just returned while still TASK_READY, is a COROUTINE that
 # suspended at an `await` that did not park — it must stay READY and be forced again, not be
-# finished with the 0 its suspend returned. Shared by all four backends' `_async_step`, which is why it lives
+# finished with the 0 its suspend returned. Shared by all four backends, which is why it lives
 # here, outside the epoll guard.
 # ⛔ 6.6.11 — every backend marked such a task DONE, so `await inner(a)` inside a spawned
 # coroutine ended it with 0 under async_run (measured: 0 where future_force gave 41), and the

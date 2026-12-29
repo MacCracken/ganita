@@ -56,7 +56,7 @@
 #
 # v5.5.20 added u64 keys (mabda cache hot-path). Benchmark target:
 # `shader_cache_hit` 553 → ≤ 50 ns (was 15× Rust). Implementation
-# walks a separate `_map_u64_find` / `_map_u64_grow` pair because
+# walks a separate `_map_u64_find` / `_map_u64_rehash_a` pair because
 # the slot size differs from cstr/Str (16 vs 24) and the state
 # encoding moves into the key field.
 
@@ -115,8 +115,8 @@ fn _map_key_eq(m, a, b): i64 {
 # the 32-byte map header + initial 16-slot entries array via `a`.
 # Returns 0 on OOM; a refused entries array gives the header back to
 # `a` (the caller gets no pointer to free it by; CHANGELOG [6.7.21]).
-# Pair with map_set_a / _map_grow_a (called transitively) to keep the
-# same allocator threaded through grows.
+# Pair with map_set_a, which takes a bigger table from the Allocator it
+# is given, to keep the same allocator threaded through grows.
 fn map_new_a(a): i64 {
     var m = alloc_via(a, 32);
     if (m == 0) { return 0; }
@@ -338,13 +338,6 @@ fn _hm_die(): i64 {
     return 0;
 }
 
-# v5.8.35 — Allocator-as-first-arg internal grow. Returns 0 on
-# success, -1 on grow OOM (the back-compat _map_grow aborts the
-# process; map_set_a propagates the -1 to its caller).
-fn _map_grow_a(a, m): i64 {
-    return _map_rehash_a(a, m, load64(m + 8) * 2);
-}
-
 # 1 when the insert a setter just refused needed a table past MAP_CAP_MAX, else 0 (a refused
 # allocation). A refusal leaves the map unchanged, so the capacity the insert asked for is asked
 # again. The plain setters' exit names which (6.7.21's a6). CHANGELOG [6.7.21]
@@ -367,7 +360,7 @@ fn _map_rehash_free_old(a, old_entries, new_entries): i64 {
 # every tombstone (the fresh array's count word is zero). Allocates before touching the map, so a
 # refused allocation returns -1 with the map unchanged; so does a new_cap past MAP_CAP_MAX
 # (6.7.21's a6: it ended the process). Used to double, and at the same capacity only when
-# _map_rebuild_in_place finds no EMPTY slot. 6.6.20: split out of _map_grow_a.
+# _map_rebuild_in_place finds no EMPTY slot. CHANGELOG [6.6.20]
 # The outgrown table goes back to `a` once its entries are moved (_map_rehash_free_old), so a map
 # grown through an Allocator must take every table from that Allocator. CHANGELOG [6.7.21]
 fn _map_rehash_a(a, m, new_cap): i64 {
@@ -390,18 +383,6 @@ fn _map_rehash_a(a, m, new_cap): i64 {
         gi = gi + 1;
     }
     return _map_rehash_free_old(a, old_entries, new_entries);
-}
-
-# Grow the map (double capacity, rehash). v5.8.35 wrapper —
-# aborts on OOM or past MAP_CAP_MAX (matching pre-v5.8.35 behavior).
-fn _map_grow(m): i64 {
-    var rc = _map_grow_a(default_alloc(), m);
-    if (rc < 0) {
-        if (load64(m + 8) * 2 > MAP_CAP_MAX) { syscall(1, 2, "map: capacity overflow\n", 23); }
-        else { syscall(1, 2, "map: alloc failed\n", 18); }
-        _hm_die();
-    }
-    return 0;
 }
 
 # v5.8.35 — Allocator-as-first-arg variant of map_set. Routes any
@@ -610,7 +591,7 @@ fn map_iter_ctx(m, fp, ctx): i64 {
 # cleanly against either; `key_type` at offset 24 is set to 2 for
 # u64 maps. The u64-specific API is NOT wired into `_map_hash` /
 # `_map_key_eq` / `_map_find` — it runs through a dedicated
-# `_map_u64_find` / `_map_u64_grow` pair below because the slot
+# `_map_u64_find` / `_map_u64_rehash_a` pair below because the slot
 # size (16 vs 24) and sentinel-encoded state preclude sharing.
 
 # SplitMix64 — fast, bijective, passes BigCrush. Applied to the
@@ -696,13 +677,6 @@ fn _map_u64_find(m, key): i64 {
     return 0;
 }
 
-# v5.8.43 — Allocator-as-first-arg internal grow. Returns 0 on
-# success, -1 on grow OOM (vs back-compat _map_u64_grow which
-# aborts).
-fn _map_u64_grow_a(a, m): i64 {
-    return _map_u64_rehash_a(a, m, load64(m + 8) * 2);
-}
-
 # Same-capacity rebuild of a u64 table, IN PLACE, allocating nothing — the 16-byte-slot twin of
 # _map_rebuild_in_place (read its steps there). Returns 1 when there is no EMPTY slot.
 fn _map_u64_rebuild_in_place(m): i64 {
@@ -778,18 +752,6 @@ fn _map_u64_rehash_a(a, m, new_cap): i64 {
         gi = gi + 1;
     }
     return _map_rehash_free_old(a, old_entries, new_entries);
-}
-
-# Grow backing store (double capacity, rehash). v5.8.43 wrapper —
-# aborts on OOM or past MAP_CAP_MAX (matching pre-v5.8.43 behavior).
-fn _map_u64_grow(m): i64 {
-    var rc = _map_u64_grow_a(default_alloc(), m);
-    if (rc < 0) {
-        if (load64(m + 8) * 2 > MAP_CAP_MAX) { syscall(1, 2, "map_u64: capacity overflow\n", 27); }
-        else { syscall(1, 2, "map_u64: alloc failed\n", 22); }
-        _hm_die();
-    }
-    return 0;
 }
 
 # v5.8.43 — Allocator-as-first-arg variant of map_u64_set. Routes

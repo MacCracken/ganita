@@ -23,6 +23,7 @@ cyrius build docs/examples/01-matrix-basics.cyr /tmp/ex01 && /tmp/ex01
 | 04 | [`04-decompositions.cyr`](04-decompositions.cyr) | QR, symmetric eigendecomposition, SVD, rank, condition number, pseudo-inverse — all checked as *properties* |
 | 05 | [`05-f32-tier.cyr`](05-f32-tier.cyr) | the single-precision bit-pattern contract, one rounding per call, the sign-magnitude trap, half-to-even rounding, lerp's three roundings |
 | 06 | [`06-correctly-rounded-and-allocation-free.cyr`](06-correctly-rounded-and-allocation-free.cyr) | the correctly rounded `_cr` tier in f64 and f32, called untyped and typed; exact `fmod`; `tanh_fast`; `inv_into` with held scratch and in-place `lu_solve`, and (1.5.0) `eigen_sym_into` and `mul_into`, with the heap measured |
+| 07 | [`07-exact-running-sums.cyr`](07-exact-running-sums.cyr) | a clock, a blend and a distance kept in exact sums (1.6.0), beside the plain f64 and f32 loops that drift; comparing the sum and not what it reads as |
 
 ## Three things every example does, that your code should too
 
@@ -113,5 +114,8 @@ arithmetic does. See [ADR 0004](../adr/0004-non-finite-input.md).
   `0x3FF0000000000000`; pass a variable instead. A binary64
   result bound with a plain `var y` is an `f64`: passing it on keeps its bits, but
   arithmetic on it is binary64 (`y + 1` leaves y as it is), so integer work on the
-  pattern starts from `load64(&y)`. `tanh_fast` is untyped in both formats: a typed `f64`
-  given to `ganita_f32_tanh_fast` is read by its low 32 bits.
+  pattern starts from `load64(&y)`. `ganita_f64_tanh_fast` is untyped; `ganita_f32_tanh_fast`
+  is typed like the others from 1.6.0 (it read a typed `f64` by its low 32 bits before).
+- **An exact sum's `_cmp` answers -1, 0 or 1, and -2 for a NaN** (1.6.0), so `< 0` is not its
+  failure test: ask `>= 0` for "is it reached". Its other functions return `0`, or `-2` for an
+  infinity or a NaN, which changes nothing. A local sum is not zeroed: clear it first.

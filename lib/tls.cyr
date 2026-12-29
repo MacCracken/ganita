@@ -1876,7 +1876,7 @@ fn _tls_sigpipe_hold(sp): i64 {
     if ((load64(sp) & _TLS_SIGPIPE_BIT) != 0) {
         var pend[8];
         store64(&pend, 0);
-        syscall(127, &pend, 8);                                          # rt_sigpending
+        sys_sigpending(&pend);
         if ((load64(&pend) & _TLS_SIGPIPE_BIT) != 0) { fl |= 2; }
     }
     store64(sp + 8, fl);
@@ -1898,14 +1898,14 @@ fn _tls_sigpipe_release(sp): i64 {
     if ((fl & 2) == 0) {
         var pend[8];
         store64(&pend, 0);
-        syscall(127, &pend, 8);                                          # rt_sigpending
+        sys_sigpending(&pend);
         if ((load64(&pend) & _TLS_SIGPIPE_BIT) != 0) {
             var set[8];
             store64(&set, _TLS_SIGPIPE_BIT);
             var ts[16];                                                  # 16 BYTES: {0 s, 0 ns}
             store64(&ts, 0);
             store64(&ts + 8, 0);
-            syscall(128, &set, 0, &ts, 8);                               # rt_sigtimedwait
+            sys_sigtimedwait(&set, 0, &ts);
         }
     }
     syscall(SYS_RT_SIGPROCMASK, 2, sp, 0, 8);                            # SIG_SETMASK

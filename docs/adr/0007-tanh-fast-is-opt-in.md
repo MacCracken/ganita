@@ -1,6 +1,6 @@
 # 0007 — A fast tanh is a separate opt-in name; `ganita_f64_tanh` keeps its bits
 
-**Status**: Accepted (amended at 1.3.1, see the end)
+**Status**: Accepted (amended at 1.3.1 and 1.6.0, see the end; its "`ganita_f64_tanh` keeps its bits" ends with 1.7.0)
 **Date**: 2026-12-07
 **Version**: 1.3.0
 
@@ -89,3 +89,27 @@ unchanged. A caller that wants the speed opts in by name.
   The module header's calling convention says what a typed caller must pass. Typing the binary32
   form is left for a later release (G-13 in the [roadmap](../development/roadmap.md)): it would then
   narrow a typed f64, and ganita's own two literal calls would move into variables first.
+
+## Amended at 1.6.0
+
+- **`ganita_f32_tanh_fast` takes `x: f32`** (roadmap G-13). A caller that passes a binary32 pattern or a typed
+  f32 gets the bits it got. A typed f64 is narrowed to binary32 first, where through 1.5.3 it was read by its low
+  32 bits (0 for 0.75, whose tanh came out as +0). An integer literal in the call now draws a compiler warning,
+  unless it is 0 or the pattern of an infinity or a NaN: pass a variable. The binary64 form stays untyped, for the
+  reason above.
+- **`ganita_f64_tanh` becomes this function in 1.7.0** (roadmap G-7). The *Neutral* consequence above left it as a
+  separate decision; the maintainer took it on 2026-12-29, and 1.6.0's CHANGELOG announces it one release line ahead,
+  because it changes bits that consumers may pin. The reasons are the ones measured: it is more accurate and faster at
+  once, so keeping the old bits served only whoever had pinned them. What it does, against `ganita_f64_tanh_cr` at a
+  million arguments a band:
+
+  | \|x\| | results that change | tanh not correctly rounded | tanh_fast not correctly rounded |
+  |---|---|---|---|
+  | [0.001, 0.625) | 43 % | 43 %, up to 2 ulp | 3 %, 1 ulp |
+  | [0.625, 2) | 15 % | 19 %, up to 2 ulp | 13 %, 1 ulp |
+  | [2, 20) | under 0.1 % | under 0.1 %, 1 ulp | under 0.1 %, 1 ulp |
+
+  Over GELU's [-3, 3] it takes 0.55 of the time. `ganita_f64_tanh_fast` stays, under its own name and with its bits, so
+  a consumer can move before 1.7.0. `ganita_f32_tanh` is not expected to move: it equals `ganita_f32_tanh_cr`, as this
+  function narrowed does at all 2^32 arguments, at each of the 35,067,132 compared. One cost comes with it:
+  `src/math_advanced.cyr`, which needs only stdlib today, will need the correctly rounded tier's files for its tanh.

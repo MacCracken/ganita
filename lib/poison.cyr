@@ -50,8 +50,8 @@ var _poison_next_sweep = 1024;
 # (size, fill, state) is read from the block itself.
 var _POISON_HDR = 24;
 # Head of the global live list of bump blocks (newest first). Blocks are never unlinked
-# except by poison_forget_all() / a wrapper's reset: a freed block stays listed, DEAD, so a
-# write after free is still seen.
+# except by poison_forget_all() / a wrapper's reset, and by alloc_reset() under the flag: a freed
+# block stays listed, DEAD, so a write after free is still seen.
 var _poison_head = 0;
 # Head of the fl live list: lib/freelist.cyr's poisoned blocks, doubly linked through blk+16
 # (prev) / blk+24 (next) because fl blocks ARE recycled and must leave the list at fl_free.
@@ -65,7 +65,8 @@ var _poison_fl_n = 0;
 # poison never changes what alloc_used() reports.
 var _poison_hidden = 0;
 # Spinlock over the live-block lists. Its own lock, not alloc.cyr's or freelist.cyr's: the
-# poison paths run after those are released, so nothing ever nests.
+# poison paths run after those are released. Where two are held the order is freelist.cyr's, this
+# one, alloc.cyr's, as alloc_fork_prepare and fl_fork_prepare take them.
 var _poison_lock = 0;
 # The live lists' generation, bumped by poison_forget_all() — which alloc_reset() calls under the
 # flag, and a program poisoning without it calls after alloc_reset(): every block on the global
@@ -73,7 +74,12 @@ var _poison_lock = 0;
 # the generation of the blocks on their owner list. An alloc_push scope can serve the header or
 # the state from memory that outlives alloc_reset() (a static buffer) while the listed blocks came
 # from the global heap; an owner list from an older generation is dropped, never walked or linked
-# into, because alloc() has since handed its blocks to new owners. CHANGELOG [6.7.19]
+# into, because its blocks died at that reset. CHANGELOG [6.7.19]
+# ⚠ TWO FOLDS READ THIS COUNT: sankoch (2.10.6) keeps it beside the marker of its tables and looks at the marker only
+# while the two agree; sandhi (1.14.15) keeps it + 1 for each list of arenas, and forgets a list when it has moved.
+# It moves at EVERY alloc_reset() under the flag, on every target, before alloc_reset() returns (and before a page is
+# closed). A rename stops the build; a count that no longer moves compiles, and the next crc32() reads a closed page.
+# tests/tcyr/crossos/poison_no_second_owner.tcyr and sandhi_reset_with_a_thread.tcyr hold it. CHANGELOG [6.8.5]
 var _poison_gen = 0;
 
 # ⛔ 6.6.18: under the compile flag (`cyrius fuzz --poison`) a detection is FATAL — it prints
@@ -88,6 +94,51 @@ var _poison_trap_on = poison_trap_set(1);
 # so a byte that leaked from a redzone differs between the two runs.
 #ifdef CYRIUS_POISON_B
 var _poison_fill_b_on = poison_fill_set(90);
+#endif
+
+# NO ADDRESS GETS A SECOND OWNER (6.8.5): the state. The code stands below poison_forget_all().
+#ifdef CYRIUS_POISON
+# The most the kept memory may hold where no page can be closed, in bytes: the heap's old mappings on one side, the
+# large fl blocks that wait on the other.
+#ifdef CYRIUS_TARGET_AGNOS
+const _POISON_KEEP = 0x1000000;      # 16 MB
+#endif
+#ifndef CYRIUS_TARGET_AGNOS
+const _POISON_KEEP = 0x4000000;      # 64 MB
+#endif
+const _POISON_PAGE = 65536;          # no target has a larger page
+const _POISON_FQ_LARGE = 0x52;       # a large block's mark: lib/freelist.cyr's _FL_ST_KEPT, which is not seen here
+var _poison_old = 0;                 # the newest block of the last reset: it and all behind it on the list are DEAD
+var _poison_nold = 0;                # how many those are
+# The mappings the heap has left, the oldest first, 64 x { base, end, the first byte used since the last reset }. The
+# first _poison_ch_dead of them were left before that reset, so nothing in them is alive. Under _alloc_lock.
+const _POISON_CH_MAX = 64;
+var _poison_ch: i64[_POISON_CH_MAX * 3];
+var _poison_ch_n = 0;
+var _poison_ch_dead = 0;
+var _poison_cur = 0;                 # the base of the mapping `_heap_base` stands in
+# The closed ranges that this table and the queue below have forgotten, 64 x { from, to }, for _poison_give_back alone.
+# Under _alloc_lock.
+const _POISON_GONE_MAX = 64;
+var _poison_gone: i64[_POISON_GONE_MAX * 2];
+var _poison_gone_n = 0;
+var _poison_in_reset = 0;            # 1: the walk that _poison_report_stop speaks of is alloc_reset()'s
+var _poison_refused = 0;             # 1: the kernel has refused to close pages of the heap, which are filled instead
+# THE QUEUE: the last freed fl blocks, 4,096 x { block, the word its free left at blk + 8 | REPORTED bit 56, and for a
+# large block alone: its fill | bit 9 CLOSED | (user pointer - block) << 16 | (what its mapping holds, in 4 KB pages)
+# << 24 }, from place _poison_fq_at on. Under _poison_lock. It is a mapping, made by the first fl_free
+# (lib/freelist.cyr's _fl_wait): as 98 KB of static data it made the compiler warn of large static data in builds that
+# had been quiet.
+const _POISON_FQ_BYTES = 98304;
+var _poison_fq = 0;
+var _poison_fq_at = 0;
+var _poison_fq_n = 0;
+var _poison_fq_big = 0;              # the bytes of the large blocks among them that are not closed
+var _poison_fq_max = 4096;           # poison_queue_set
+var _poison_step = 0;                # _poison_map_step's, once it was asked (Linux)
+var _poison_gave_back = 0;           # who has said so: bit 0 _poison_give_back, 1 _poison_fq_out, 2 _poison_own_take
+var _poison_recs = 0;                # the chunks that alloc_push scopes served to arenas ("The arenas of a scope")
+var _poison_lent = 0;                # &_fl_for_poison, once lib/freelist.cyr is in the program
 #endif
 
 include "lib/alloc.cyr"
@@ -363,8 +414,8 @@ fn _poison_kill(blk): i64 {
 
 # Check every listed block now. Returns how many are bad (a live block's redzone changed, a
 # dead block's span written after free, or an undecodable header), plus one for each list that
-# does not end. Each bad block is reported and counted in poison_violations() once, the first
-# time a sweep or check finds it.
+# does not end; with CYRIUS_POISON the freed fl blocks that wait in the queue too. Each bad block is
+# reported and counted in poison_violations() once, the first time a sweep or check finds it.
 # ⛔ Each walk stops once it has seen as many blocks as its list holds (`_poison_nlisted`,
 # `_poison_fl_n`) with a link still to follow: a block linked twice (re-issued by alloc_reset()
 # without poison_forget_all(), or a plain block freed twice and handed out again) makes the list
@@ -407,6 +458,10 @@ fn poison_sweep(): i64 {
             } else { b = load64(b + 24); }
         }
     }
+    #ifdef CYRIUS_POISON
+    n = n + _poison_fq_sweep();
+    n = n + _poison_rec_sweep();
+    #endif
     _poison_lock_release();
     return n;
 }
@@ -431,10 +486,14 @@ fn _poison_report_cycle(walk, list, seen): i64 {
 }
 
 # A walk stopped at a smashed header: the link past it is as untrustworthy as the header, so
-# say so — and how many older listed blocks went unchecked — rather than look clean.
+# say so — and how many older listed blocks went unchecked — rather than look clean. With the flag
+# alloc_reset() walks too. (No parameter for that: a build without the flag stays as it is.)
 fn _poison_report_stop(u, left): i64 {
     var line[160];
     var pos = _poison_cat(&line, 0, "poison: sweep stopped at block ");
+    #ifdef CYRIUS_POISON
+    if (_poison_in_reset == 1) { pos = _poison_cat(&line, 0, "poison: reset stopped at block "); }
+    #endif
     pos = _poison_cat_hex(&line, pos, u);
     pos = _poison_cat(&line, pos, " (header overwritten): ");
     pos = _poison_cat_dec(&line, pos, left);
@@ -446,12 +505,17 @@ fn _poison_report_stop(u, left): i64 {
 # Stop tracking every bump block (the lists only — the memory is untouched). Call it after
 # alloc_reset() in a program that uses poison_alloc / poison_allocator WITHOUT CYRIUS_POISON:
 # the reset re-issues those addresses, and a listed block there reads as corrupt. Under
-# CYRIUS_POISON alloc_reset() does this itself. Every arena's and wrapper's owner list is dropped
+# CYRIUS_POISON a program need not: alloc_reset() looks at every block itself, and issues none of
+# their addresses again (cx: it calls this). Every arena's and wrapper's owner list is dropped
 # with it, at its next use (`_poison_gen`).
 fn poison_forget_all(): i64 {
     _poison_lock_acquire();
     _poison_head = 0;
     _poison_nlisted = 0;
+    #ifdef CYRIUS_POISON
+    _poison_old = 0;
+    _poison_nold = 0;
+    #endif
     _poison_gen = _poison_gen + 1;
     _poison_lock_release();
     return 0;
@@ -467,6 +531,562 @@ fn _poison_owner_drop_stale(h, c, g): i64 {
     store64(g, _poison_gen);
     return 1;
 }
+
+#ifdef CYRIUS_POISON
+# ================================================================
+# No address gets a second owner (6.8.5)
+# ================================================================
+# A stale pointer is found by the fill it reads or changes, and that works only while its address has no new owner.
+# Three calls used to give it one: fl_free and fl_alloc of a class, fl_free of a large block, and alloc_reset(). So:
+#   - alloc_reset() goes on in fresh memory. What the heap used is CLOSED on Linux and macOS: no access, so a stale
+#     pointer faults where it is used. Where the target closes no page (Windows, agnos) it is filled and stays listed,
+#     DEAD, and the oldest mapping goes back to the kernel once they hold more than _POISON_KEEP bytes. cx rewinds.
+#   - a freed fl block waits in a queue of the last 4,096. A large one is closed in place of being unmapped (Windows and
+#     agnos: it waits too, filled).
+# ⚠ Two reasons for the shape. The pages are closed by a new no-access mapping over them, never by mprotect, which
+# keeps their memory: 10,000 resets held 641 MB with it, and 2 MB so. And a reset walks the blocks made since the
+# last one, never the whole list: with a full sweep in each, fuzz/bayan_json.fcyr took five times as long.
+# LOCKS: _poison_lock is the outer one and _alloc_lock the inner, as in _poison_grow_top (lib/alloc.cyr).
+# CHANGELOG [6.8.5]
+
+# Put pages with no access over [lo, lo + n), and so give their memory back: 1, or 0 where the target cannot or
+# refuses. MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, with MAP_NORESERVE on Linux.
+fn _poison_close(lo, n): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (syscall(SYS_MMAP, lo, n, 0, 0x4032, 0 - 1, 0) == lo) { return 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (syscall(SYS_MMAP, lo, n, 0, 0x1012, 0 - 1, 0) == lo) { return 1; }
+    #endif
+    return 0;
+}
+
+# 1 on a target that closes pages.
+fn _poison_closes(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return 1;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    return 1;
+    #endif
+    return 0;
+}
+
+# One stderr line about `n` bytes the kernel refused. No detection: nothing the program did is wrong.
+fn _poison_note(what, n, then): i64 {
+    var line[192];
+    var pos = _poison_cat(&line, 0, "poison: the kernel refused ");
+    pos = _poison_cat(&line, pos, what);
+    pos = _poison_cat_dec(&line, pos, n);
+    pos = _poison_cat(&line, pos, then);
+    syscall(1, 2, &line, pos);
+    return 0;
+}
+
+# The heap leaves the mapping [base, end), used from `from` on since the last reset. Under _alloc_lock. A full table
+# forgets a closed one, and only the ranges above know it then. When it has none (64 left in one round) this mapping is
+# not noted: it stays as it is, neither closed nor given back, and is not issued again either.
+fn _poison_left(base, end, from): i64 {
+    if (_poison_ch_n == _POISON_CH_MAX) {
+        if (_poison_closes() == 0 || _poison_ch_dead == 0) { return 0; }
+        if (_poison_refused == 0) { _poison_gone_add(_poison_ch[0], _poison_ch[1]); }
+        _poison_ch_drop(1);
+    }
+    var e = &_poison_ch + _poison_ch_n * 24;
+    store64(e, base);
+    store64(e + 8, end);
+    store64(e + 16, from);
+    _poison_ch_n = _poison_ch_n + 1;
+    return 0;
+}
+
+# Remember the closed range [lo, hi). One that touches it is the same range, as mappings made one after the other mostly
+# are. Of more than 64 the smallest is forgotten, and stays closed for good. Under _alloc_lock.
+fn _poison_gone_add(lo, hi): i64 {
+    var i = 0;
+    while (i < _poison_gone_n) {
+        var a = _poison_gone[i * 2];
+        var b = _poison_gone[i * 2 + 1];
+        if (a == hi || b == lo) {
+            if (a < lo) { lo = a; }
+            if (b > hi) { hi = b; }
+            _poison_gone_n = _poison_gone_n - 1;
+            _poison_gone[i * 2] = _poison_gone[_poison_gone_n * 2];
+            _poison_gone[i * 2 + 1] = _poison_gone[_poison_gone_n * 2 + 1];
+        } else { i = i + 1; }
+    }
+    var at = _poison_gone_n;
+    if (at < _POISON_GONE_MAX) {
+        _poison_gone_n = at + 1;
+    } else {
+        var least = hi - lo;
+        i = 0;
+        while (i < _POISON_GONE_MAX) {
+            var n = _poison_gone[i * 2 + 1] - _poison_gone[i * 2];
+            if (n < least) { least = n; at = i; }
+            i = i + 1;
+        }
+        if (at == _POISON_GONE_MAX) { return 0; }
+    }
+    _poison_gone[at * 2] = lo;
+    _poison_gone[at * 2 + 1] = hi;
+    return 0;
+}
+
+# The heap goes on in the mapping at `base`; the one it was in, if any, goes in the table. Under _alloc_lock.
+fn _poison_moved(base, end, from): i64 {
+    if (_poison_cur != 0) { _poison_left(_poison_cur, end, from); }
+    _poison_cur = base;
+    return 0;
+}
+
+# Take the `k` oldest mappings, all of them dead, out of the table.
+fn _poison_ch_drop(k): i64 {
+    var i = 0;
+    while (i < (_poison_ch_n - k) * 3) {
+        _poison_ch[i] = _poison_ch[i + k * 3];
+        i = i + 1;
+    }
+    _poison_ch_n = _poison_ch_n - k;
+    _poison_ch_dead = _poison_ch_dead - k;
+    return 0;
+}
+
+# 1 when `b` lies in one of the `k` oldest mappings of the table.
+fn _poison_ch_has(b, k): i64 {
+    var i = 0;
+    while (i < k) {
+        if (b >= _poison_ch[i * 3] && b < _poison_ch[i * 3 + 1]) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# alloc_reset()'s half, on every target but cx: end the life of every block made since the last reset, and answer where
+# the heap goes on. [lo, hi) is what it used of its current mapping, which ends at `end`. Under both locks.
+fn _poison_retire(lo, hi, end): i64 {
+    _poison_gen = _poison_gen + 1;       # before a page is closed: who keeps the count beside a pointer asks it first
+    var to = hi;
+    var closes = _poison_closes();
+    if (closes == 1) {
+        to = (hi + _POISON_PAGE - 1) & (0 - _POISON_PAGE);
+        if (to > end) { to = end; }
+    } elif (_poison_alloc_armed() == 0 && hi > lo && hi - lo < 96 && lo + 96 <= end) {
+        to = lo + 96;                    # agnos: the least _poison_span_dead can list
+    }
+    _poison_kill_epoch(closes);
+    var i = _poison_ch_dead;
+    while (i < _poison_ch_n) {
+        _poison_span_end(_poison_ch[i * 3 + 2], _poison_ch[i * 3 + 1]);
+        i = i + 1;
+    }
+    _poison_span_end(lo, to);
+    _poison_ch_dead = _poison_ch_n;
+    if (closes == 0) { _poison_ch_limit(); }
+    _poison_old = _poison_head;
+    _poison_nold = _poison_nlisted;
+    return to;
+}
+
+# Check every block made since the last reset: nothing can look at a closed one later. A wrapper's block
+# (poison_allocator_over) leaves the list and is never filled: its memory is the inner allocator's, and a value kept
+# there outlives this reset. alloc()'s own (meta bit 52) leave it too where their pages will be closed, `closes`; where
+# not, they are filled and stay, DEAD.
+# ⚠ Newest first, so a wrapper's block is off the list before the alloc() block around it (bump_allocator() as the
+# inner one) is filled.
+fn _poison_kill_epoch(closes): i64 {
+    var link = &_poison_head;
+    var b = _poison_head;
+    var left = _poison_nlisted - _poison_nold;
+    var seen = 0;
+    var kept = 0;
+    while (b != 0 && b != _poison_old) {
+        var meta = load64(b + 8);
+        if (seen >= left) {
+            _poison_report_cycle("reset", "bump", seen);
+            b = 0;
+        } elif (_poison_meta_ok(meta) == 0) {
+            _poison_check_bump(b);       # [header]: the link beside it is no better, so the walk ends
+            _poison_in_reset = 1;
+            _poison_report_stop(b + _POISON_HDR + _POISON_RZ, left - seen - 1);
+            _poison_in_reset = 0;
+            b = 0;
+        } else {
+            var nx = load64(b);
+            var gone = 1;
+            if (((meta >> 52) & 1) == 1) { gone = closes; }
+            if (gone == 1) {
+                _poison_check_bump(b);
+            } else {
+                _poison_bury(b);
+                store64(link, b);
+                link = b;
+                kept = kept + 1;
+            }
+            seen = seen + 1;
+            b = nx;
+        }
+    }
+    store64(link, _poison_old);
+    _poison_nlisted = _poison_nold + kept;
+    return 0;
+}
+
+# Check a block that stays listed, and leave it DEAD: all fill, and nothing reported, so a later write to it is news.
+fn _poison_bury(blk): i64 {
+    var bad = _poison_check_bump(blk);
+    var meta = load64(blk + 8);
+    if (((meta >> 55) & 1) == 0 || bad > 0) {
+        var span = _poison_bump_total(meta & 0xFFFFFFFFFFFF) - _POISON_HDR;
+        _poison_set(blk + _POISON_HDR, span, meta >> 56);
+    }
+    store64(blk + 8, (meta | (3 << 54)) - (1 << 54));     # DEAD on, REPORTED off
+    return 0;
+}
+
+# The end of the span [lo, hi), whose blocks are checked: closed; or, where the kernel refuses that and where alloc()
+# lists no block of its own (agnos), filled and listed as DEAD. On Windows its blocks were filled one by one.
+fn _poison_span_end(lo, hi): i64 {
+    if (hi <= lo) { return 0; }
+    if (_poison_closes() == 1) {
+        if (_poison_close(lo, hi - lo) == 1) { return 0; }
+        if (_poison_refused == 0) {      # said once: every reset, and every mapping of it, comes here
+            _poison_refused = 1;
+            _poison_note("to close pages of the heap (", hi - lo, " bytes): filled instead\n");
+        }
+        return _poison_span_dead(lo, hi);
+    }
+    if (_poison_alloc_armed() == 0) { return _poison_span_dead(lo, hi); }
+    return 0;
+}
+
+# Fill [lo, hi) and list it as one DEAD block, or as several where one is too large to say its size: a sweep then finds
+# a write to it.
+fn _poison_span_dead(lo, hi): i64 {
+    while (hi - lo >= 96) {
+        var n = hi - lo;
+        if (n > 0x40000000) { n = 0x40000000; }
+        _poison_arm_bump(lo, n - _POISON_HDR - 2 * _POISON_RZ, 1);
+        _poison_set(lo + _POISON_HDR, n - _POISON_HDR, _poison_fill);
+        store64(lo + 8, load64(lo + 8) | (1 << 52) | (1 << 55));
+        store64(lo, _poison_head);
+        _poison_head = lo;
+        _poison_nlisted = _poison_nlisted + 1;
+        lo = lo + n;
+    }
+    return _poison_set(lo, hi - lo, _poison_fill);
+}
+
+# Where dead memory is kept (Windows, agnos): the oldest mappings go back until what is left holds _POISON_KEEP bytes
+# at most. A stale pointer into one of those goes unseen from then on.
+fn _poison_ch_limit(): i64 {
+    var held = 0;
+    var i = _poison_ch_dead;
+    while (i > 0) {
+        held = held + _poison_ch[i * 3 - 2] - _poison_ch[i * 3 - 3];
+        if (held > _POISON_KEEP) { return _poison_ch_free(i); }
+        i = i - 1;
+    }
+    return 0;
+}
+
+# Give the `k` oldest mappings of the table, all of them dead, back to the kernel. A block still listed in one is looked
+# at a last time and leaves the list. Under both locks.
+fn _poison_ch_free(k): i64 {
+    var link = &_poison_head;
+    var b = _poison_head;
+    var left = _poison_nlisted;
+    var kept = 0;
+    var nold = 0;                        # what is kept of the last reset's blocks, and the newest of those
+    var old = 0;
+    var dead = 0;
+    while (b != 0 && left > 0) {
+        if (b == _poison_old) { dead = 1; }
+        var ok = _poison_meta_ok(load64(b + 8));
+        var nx = load64(b);
+        if (_poison_ch_has(b, k) == 1) {
+            _poison_check_bump(b);
+            if (ok == 0) { nx = 0; }     # [header]: its link is no better
+        } else {
+            if (ok == 0) { nx = 0; }     # a sweep reports it; what is behind it cannot be reached
+            store64(link, b);
+            link = b;
+            kept = kept + 1;
+            if (dead == 1) {
+                if (old == 0) { old = b; }
+                nold = nold + 1;
+            }
+        }
+        b = nx;
+        left = left - 1;
+    }
+    store64(link, 0);
+    _poison_nlisted = kept;
+    _poison_old = old;
+    _poison_nold = nold;
+    var i = 0;
+    while (i < k) {
+        syscall(SYS_MUNMAP, _poison_ch[i * 3], _poison_ch[i * 3 + 1] - _poison_ch[i * 3]);
+        i = i + 1;
+    }
+    return _poison_ch_drop(k);
+}
+
+# The kernel refused a mapping of `size` bytes: give back every closed address that is still known, and the dead memory
+# that is kept where none can be closed. 1 = ask again. So no alloc() and no fl_alloc is refused for want of an address
+# that is only closed. A mapping another module makes (a thread's stack, lib/mmap.cyr) does not ask here, and can be.
+# An address space has an end: 256 GB for a program on riscv64, less under a limit. Known are the mappings of the table,
+# the closed start of those the heap still uses, the queue, and the ranges those have forgotten. Said once, for a stale
+# pointer into what goes back may find a new owner. Holds no lock but _fl_lock at its call.
+fn _poison_give_back(size): i64 {
+    _poison_lock_acquire();
+    _alloc_lock_acquire();
+    var n = _poison_starts_free();
+    var i = 0;
+    while (i < _poison_gone_n) {
+        n = n + _poison_unmap(_poison_gone[i * 2], _poison_gone[i * 2 + 1]);
+        i = i + 1;
+    }
+    _poison_gone_n = 0;
+    i = 0;
+    while (i < _poison_ch_dead) {
+        n = n + _poison_ch[i * 3 + 1] - _poison_ch[i * 3];
+        i = i + 1;
+    }
+    if (_poison_ch_dead > 0) { _poison_ch_free(_poison_ch_dead); }
+    i = 0;
+    while (i < _poison_fq_n) {
+        var e = _poison_fq_place(i);
+        var len = _poison_fq_len(e);
+        if (len > 0) {
+            _poison_fq_look(e);
+            if (((load64(e + 16) >> 9) & 1) == 0) { _poison_fq_big = _poison_fq_big - len; }
+            n = n + _poison_unmap(load64(e), load64(e) + len);
+            store64(e, 0);
+        }
+        i = i + 1;
+    }
+    if (n > 0) {
+        _poison_rest_free();
+        if ((_poison_gave_back & 1) == 0) {
+            _poison_gave_back = _poison_gave_back | 1;
+            _poison_note("a mapping (", size, " bytes): closed addresses are given back, and may be issued again\n");
+        }
+    }
+    _alloc_lock_release();
+    _poison_lock_release();
+    if (n > 0) { return 1; }
+    return 0;
+}
+
+# Give [lo, hi) back to the kernel: its length, 0 for none.
+fn _poison_unmap(lo, hi): i64 {
+    if (hi <= lo) { return 0; }
+    syscall(SYS_MUNMAP, lo, hi - lo);
+    return hi - lo;
+}
+
+# Give back the closed start of each mapping the heap still uses, all that stands before the round's first byte; the
+# mapping begins there from then on. How many bytes: 0 where a close was refused, for what stands there is filled and
+# listed.
+fn _poison_starts_free(): i64 {
+    if (_poison_closes() == 0 || _poison_refused == 1) { return 0; }
+    var n = 0;
+    var i = _poison_ch_dead;
+    while (i < _poison_ch_n) {
+        n = n + _poison_unmap(_poison_ch[i * 3], _poison_ch[i * 3 + 2]);
+        _poison_ch[i * 3] = _poison_ch[i * 3 + 2];
+        i = i + 1;
+    }
+    if (_poison_cur != 0) {
+        n = n + _poison_unmap(_poison_cur, _heap_base);
+        _poison_cur = _heap_base;
+    }
+    return n;
+}
+
+# Give back what the heap has not used of the mapping it stands in: without the flag a reset would have gone back to the
+# start of it, and a large request that found room there may find none behind the closed pages. The heap goes on in a
+# new one.
+fn _poison_rest_free(): i64 {
+    if (_poison_closes() == 0) { return 0; }
+    var to = (_heap_ptr + _POISON_PAGE - 1) & (0 - _POISON_PAGE);
+    if (_poison_unmap(to, _heap_end) > 0) { _heap_end = to; }
+    return 0;
+}
+
+# The step in which the target maps: a mapping takes whole ones, however small the request. agnos: 2 MB, so a block of
+# 8,000 bytes holds that much.
+fn _poison_map_step(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return AGNOS_CHUNK;
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_poison_step == 0) {
+        _poison_step = auxv_get(6);      # AT_PAGESZ: 16 or 64 KB in some aarch64 kernels
+        if (_poison_step < 4096) { _poison_step = 4096; }
+    }
+    return _poison_step;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    #ifdef CYRIUS_ARCH_AARCH64
+    return 16384;
+    #endif
+    #endif
+    return 4096;
+}
+
+# The entry `i` places behind the oldest.
+fn _poison_fq_place(i): i64 {
+    return _poison_fq + ((_poison_fq_at + i) & 4095) * 24;
+}
+
+# The bytes of the mapping an entry stands for, 0 for a block of a size class.
+fn _poison_fq_len(e): i64 {
+    if (load64(e) == 0 || ((load64(e + 8) >> 48) & 0xFF) != _POISON_FQ_LARGE) { return 0; }
+    return (load64(e + 16) >> 24) * 4096;
+}
+
+# Take the oldest entry out, into `out`. Under _poison_lock.
+fn _poison_fq_pop(out): i64 {
+    var e = _poison_fq + _poison_fq_at * 24;
+    var w = load64(e + 8);
+    store64(out, load64(e));
+    store64(out + 8, w);
+    _poison_fq_at = (_poison_fq_at + 1) & 4095;
+    _poison_fq_n = _poison_fq_n - 1;
+    if (((w >> 48) & 0xFF) == _POISON_FQ_LARGE) {
+        store64(out + 16, load64(e + 16));
+        if (((load64(e + 16) >> 9) & 1) == 0) { _poison_fq_big = _poison_fq_big - _poison_fq_len(e); }
+    }
+    return 1;
+}
+
+# A freed fl block goes in the queue: `w` is the word its free left at blk + 8, `m` a large one's third word (above). 1
+# when the queue was full and its oldest entry came out, into `out`: it is the caller's alone then. ⚠ Every fl_free
+# runs this: the lock is gated here, and what only a large block needs stands behind a test of its mark.
+fn _poison_fq_put(blk, w, m, out): i64 {
+    var r = 0;
+    if (_threads_active != 0) { _poison_lock_acquire(); }
+    if (_poison_fq_n >= _poison_fq_max) { r = _poison_fq_pop(out); }
+    var e = _poison_fq + ((_poison_fq_at + _poison_fq_n) & 4095) * 24;
+    store64(e, blk);
+    store64(e + 8, w);
+    _poison_fq_n = _poison_fq_n + 1;
+    if ((w >> 48) == _POISON_FQ_LARGE) {
+        store64(e + 16, m);
+        if (((m >> 9) & 1) == 0) { _poison_fq_big = _poison_fq_big + _poison_fq_len(e); }
+    }
+    if (_threads_active != 0) { _poison_lock_release(); }
+    return r;
+}
+
+# 1, with an entry in `out` whose wait is over: the oldest while the queue is longer than poison_queue_set allows, and
+# the oldest LARGE one while those hold more than _POISON_KEEP bytes. A small block ahead of it waits on: it holds none
+# of those bytes, and its address would have a new owner long before its turn.
+fn _poison_fq_over(out): i64 {
+    var r = 0;
+    _poison_lock_acquire();
+    if (_poison_fq_n > _poison_fq_max) {
+        r = _poison_fq_pop(out);
+    } elif (_poison_fq_big > _POISON_KEEP) {
+        r = _poison_fq_pop_large(out);
+    }
+    _poison_lock_release();
+    return r;
+}
+
+# 1, with the oldest entry in `out`, while there is one: the kernel refused an arena of `size` bytes, and a freed block
+# of the class must do. Said once, as _poison_give_back's line is.
+fn _poison_fq_out(out, size): i64 {
+    var r = 0;
+    _poison_lock_acquire();
+    if (_poison_fq_n > 0) {
+        r = _poison_fq_pop(out);
+        if ((_poison_gave_back & 2) == 0) {
+            _poison_gave_back = _poison_gave_back | 2;
+            _poison_note("an arena (", size, " bytes): the freed blocks that wait may be issued again\n");
+        }
+    }
+    _poison_lock_release();
+    return r;
+}
+
+# Take the oldest large entry that is not closed out, into `out`; its place in the queue is left empty. 0 when there is
+# none: then none of their bytes are counted either, and _fl_wait's loop ends. Under _poison_lock.
+fn _poison_fq_pop_large(out): i64 {
+    var i = 0;
+    while (i < _poison_fq_n) {
+        var e = _poison_fq_place(i);
+        var n = _poison_fq_len(e);
+        if (n > 0 && ((load64(e + 16) >> 9) & 1) == 0) {
+            store64(out, load64(e));
+            store64(out + 8, load64(e + 8));
+            store64(out + 16, load64(e + 16));
+            store64(e, 0);
+            _poison_fq_big = _poison_fq_big - n;
+            return 1;
+        }
+        i = i + 1;
+    }
+    _poison_fq_big = 0;
+    return 0;
+}
+
+# Look at the block of one entry: 1 when it was written since its free, 0 when not (or its pages are closed). Reported
+# the first time, as every block is.
+fn _poison_fq_look(e): i64 {
+    var blk = load64(e);
+    var w = load64(e + 8) & 0xFFFFFFFFFFFFFF;
+    var u = (w >> 8) & 0xFF;             # the user pointer, from the block's start
+    var fill = (w >> 40) & 0xFF;
+    var cap = 16 << (w & 0xFF);
+    var req = (w >> 16) & 0xFFFF;
+    if ((w >> 48) == _POISON_FQ_LARGE) {
+        var m = load64(e + 16);
+        if (blk == 0 || ((m >> 9) & 1) == 1) { return 0; }
+        u = (m >> 16) & 0xFF;
+        fill = m & 0xFF;
+        cap = (w & 0xFFFFFFFFFFFF) - 16;
+        req = cap + 16 - u;
+        if (u > 16) { req = req - _POISON_RZ; }
+    }
+    var bad = 8;
+    var side = 4;
+    if (load64(blk + 8) == w) {
+        bad = _poison_count_bad(blk + 16, cap, fill);
+        side = 3;
+    }
+    if (bad == 0) { return 0; }
+    if ((load64(e + 8) >> 56) == 0) {
+        store64(e + 8, w | (1 << 56));
+        _poison_report(3, side, blk + u, req, bad);
+    }
+    return 1;
+}
+
+# poison_sweep()'s look at the queue: how many of its blocks were written since their free. Under _poison_lock.
+fn _poison_fq_sweep(): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < _poison_fq_n) {
+        n = n + _poison_fq_look(_poison_fq_place(i));
+        i = i + 1;
+    }
+    return n;
+}
+
+# How many freed fl blocks wait before their addresses may be issued again: 4,096 until this is called, 0 to 4,096
+# after it. With 0 a freed block is the next fl_alloc's at once and a large one is unmapped, as without CYRIUS_POISON,
+# for a test that rests on an address coming back. Blocks past the new length leave at the next fl_free. Returns the
+# length it had, or -1 (and changes nothing) for any other n. Exists only with CYRIUS_POISON. CHANGELOG [6.8.5]
+fn poison_queue_set(n): i64 {
+    if (n < 0 || n > 4096) { return 0 - 1; }
+    var prev = _poison_fq_max;
+    _poison_fq_max = n;
+    return prev;
+}
+#endif
 
 # ================================================================
 # The seam: a poisoned allocation any custom allocator can adopt (6.6.18)
@@ -520,6 +1140,9 @@ fn poison_alloc(n): i64 {
 fn _poison_block(n, kind): i64 {
     if (n <= 0) { return 0; }
     if (n > 0x80000000) { return 0; }
+    #ifdef CYRIUS_POISON
+    if (kind == 1 && _alloc_routes() == 1) { return alloc(n); }    # agnos and cx too
+    #endif
     if (_poison_alloc_armed() == 1) {
         if (kind == 1) { return alloc(n); }
         var p = _alloc_unscoped(n);
@@ -554,6 +1177,9 @@ fn poison_free(p): i64 {
         _poison_kill(blk);
     }
     _poison_lock_release();
+    #ifdef CYRIUS_POISON
+    if (dead == 0 && _poison_meta_ok(meta) == 1) { _poison_issued(p, meta & 0xFFFFFFFFFFFF); }
+    #endif
     return 0;
 }
 
@@ -626,6 +1252,10 @@ fn _poison_va_reset(state): i64 {
             _poison_report_cycle("reset", "bump", seen);
             store64(link, 0);
             _poison_nlisted = _poison_bump_count(left);
+            #ifdef CYRIUS_POISON
+            _poison_old = 0;               # the cut may have taken it off: the next reset looks at all of them
+            _poison_nold = 0;
+            #endif
             c = 0;
         } else {
             # A smashed header ends the walk (its link is garbage); blocks past it stay listed.
@@ -835,6 +1465,9 @@ fn _poison_arena_new(capacity): i64 {
     if (routed == 1) { u0 = alloc_used(); }
     var a = alloc(72);
     if (a == 0) { return 0; }
+    #ifdef CYRIUS_POISON
+    if (routed == 0) { _poison_issued(a, 72); }    # the heap's addresses can come back too
+    #endif
     if (routed == 1) { _alloc_scope_bytes = _alloc_scope_bytes - 16; }
     if (_poison_alloc_armed() == 1) {
         var counted = 0;
@@ -866,7 +1499,18 @@ fn _poison_arena_new(capacity): i64 {
 
 # Serve an accepted arena request: a redzoned block of exactly `req` bytes, owned by `a`. An
 # owner list from before the last poison_forget_all() is dropped first (see `_poison_gen`).
+# With the flag, one that has a chunk of an alloc_push scope's (bit 62 of a + 48 is clear) goes by the
+# chunk that serves the request: "The arenas of a scope", below. CHANGELOG [6.8.5]
 fn _poison_arena_take(a, req): i64 {
+    #ifdef CYRIUS_POISON
+    var r = 0;
+    if ((load64(a + 48) >> 62) != 1) {
+        var gen = 0 - 1;
+        r = _poison_rec(a);
+        if (r != 0) { gen = load64(r + 32); } elif (_poison_in_heap(load64(a + 40)) == 1) { gen = 0; }
+        if (gen < 0) { return _poison_own_take(a, r, req); }
+    }
+    #endif
     var u = _poison_block(req, 2);
     if (u == 0) { return 0; }
     var blk = u - _POISON_RZ - _POISON_HDR;
@@ -875,6 +1519,13 @@ fn _poison_arena_take(a, req): i64 {
         _poison_hidden = _poison_hidden + ((req + 7) & (0 - 8));
         _poison_lock_release();
     }
+    #ifdef CYRIUS_POISON
+    if (r != 0) {
+        store64(blk + 16, load64(r + 24));
+        store64(r + 24, blk);
+        return u;
+    }
+    #endif
     _poison_owner_drop_stale(a + 56, 0, a + 64);
     store64(blk + 16, load64(a + 56));
     store64(a + 56, blk);
@@ -885,18 +1536,218 @@ fn _poison_arena_take(a, req): i64 {
 # stays on the live list, so a write through a stale pointer is found by the next sweep), and
 # drop the owner list. The memory is never reused: fuzz-only growth. A list from before the last
 # poison_forget_all() is dropped without the walk: an arena whose header a scope served outlives
-# alloc_reset(), its blocks do not, and filling them filled whatever alloc() put there since.
-# CHANGELOG [6.7.19]
+# alloc_reset(), its blocks from the global heap do not, and filling them filled whatever alloc() put
+# there since. CHANGELOG [6.7.19] The rest of a scope's arena: "The arenas of a scope", below.
 fn _poison_arena_quarantine(a): i64 {
     _poison_lock_acquire();
     _poison_owner_drop_stale(a + 56, 0, a + 64);
     var b = load64(a + 56);
+    #ifdef CYRIUS_POISON
+    var out = _poison_rec_take(a, 0, 0, 0);
+    #endif
     while (b != 0) {
         var nx = load64(b + 16);
         _poison_kill(b);
+        #ifdef CYRIUS_POISON
+        out = _poison_rec_inside(b, out);
+        #endif
         b = nx;
     }
     store64(a + 56, 0);
     _poison_lock_release();
+    #ifdef CYRIUS_POISON
+    _poison_rec_free(out);
+    #endif
     return 0;
 }
+
+#ifdef CYRIUS_POISON
+# ================================================================
+# The arenas of a scope (6.8.5)
+# ================================================================
+# An arena made or grown inside an alloc_push scope has its chunk from the scope's allocator, so without the flag it
+# lives as long as that memory: across alloc_reset(), over fl_allocator() or a buffer of the program's own. In poison
+# mode its blocks were the global heap's, and alloc_reset() took them: a false alarm. Now the chunk that serves the
+# request decides. Nothing of the allocator is kept or called: its own words may die at an alloc_reset() that its memory
+# outlives, and its memory has no room for redzones.
+#   - A chunk in the global heap, by whatever way: its blocks are the heap's, as every other arena's.
+#   - Any other: each block is an fl_alloc block of the mode's own with a bump block inside it. Only the arena's end
+#     gives it back, so no walk reads a block whose memory went.
+#   - Where there is none to have (the program does not include lib/freelist.cyr; cx; the kernel refuses): the chunk's
+#     own bytes, as without the flag. No redzones.
+# A RECORD is what the mode keeps about a chunk that a scope served, an fl block too: { next, the arena, the chunk, its
+# newest block, the generation of its blocks, -1 for the mode's own }. The heap's blocks are linked at blk + 16, and on
+# the live list as well; the mode's own at blk + 0, and only here. The scope may have issued the memory of the arena and
+# of the chunk again: a record's two addresses are compared, never read through.
+# WHAT ENDS its blocks: arena_reset and arena_free of the arena; the end of the block its chunk lies in, so fl_free and
+# poison_free of a buffer end the arenas in it, and the reset of an arena those made in a scope over it; and an alloc()
+# that a scope serves from the chunk's memory. When an allocator of the program's own takes its memory back, or the
+# program unmaps it, nothing says so before that.
+# LOCKS: _poison_lock. fl_alloc and fl_free take _fl_lock, which is the outer one: they are called without it.
+# ⚠ lib/freelist.cyr lends its two calls through a pointer. `cyrius deps` follows an include whatever #ifdef it stands
+# under, so one here would put that file and lib/mmap.cyr in the lib/ of every project that takes alloc.cyr.
+
+# 1 when `p` lies in the global heap: in a mapping it uses, or one it has left since the last reset.
+fn _poison_in_heap(p): i64 {
+    var r = 0;
+    _alloc_lock_acquire();
+    if (p >= _heap_base && p < _heap_end) { r = 1; }
+    #ifdef CYRIUS_TARGET_MACOS
+    if (p >= _heap_spill_base && p < _heap_spill_end) { r = 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    if (p >= _heap_spill_base && p < _heap_spill_end) { r = 1; }
+    #endif
+    var i = _poison_ch_dead;
+    while (i < _poison_ch_n) {
+        if (p >= _poison_ch[i * 3 + 2] && p < _poison_ch[i * 3 + 1]) { r = 1; }
+        i = i + 1;
+    }
+    _alloc_lock_release();
+    return r;
+}
+
+# The record of the chunk that arena `a` is in, made at its first request; 0 when there is no memory for one. The heap's
+# blocks from before a poison_forget_all() are off the lists: such a record goes on without them, under the lock, for
+# who ends another arena drops a record of an older generation.
+fn _poison_rec(a): i64 {
+    var ch = load64(a + 40);
+    _poison_lock_acquire();
+    var link = &_poison_recs;
+    var r = _poison_recs;
+    while (r != 0 && (load64(r + 16) != ch || load64(r + 8) != a)) {
+        link = r;
+        r = load64(r);
+    }
+    if (r != 0) {
+        store64(link, load64(r));                  # to the front: the next request is most often its own
+        store64(r, _poison_recs);
+        _poison_recs = r;
+        if (load64(r + 32) >= 0 && load64(r + 32) != _poison_gen) {
+            store64(r + 24, 0);
+            store64(r + 32, _poison_gen);
+        }
+    }
+    _poison_lock_release();
+    if (r != 0 || _poison_lent == 0) { return r; }
+    r = fncall2(_poison_lent, 40, 0);
+    if (r == 0) { return 0; }
+    store64(r + 8, a);
+    store64(r + 16, ch);
+    store64(r + 24, 0);
+    store64(r + 32, 0 - 1);
+    if (_poison_in_heap(ch) == 1) { store64(r + 32, _poison_gen); }
+    _poison_lock_acquire();
+    store64(r, _poison_recs);
+    _poison_recs = r;
+    _poison_lock_release();
+    return r;
+}
+
+# End the records of arena `a` (0: of none) and those whose chunk lies in [lo, hi), and forget those whose blocks an
+# alloc_reset() took. A block is checked, filled and DEAD (_poison_kill), and the records of chunks in it end with it.
+# The records and the mode's own blocks come back in front of `out`, chained by their first word, for
+# _poison_rec_free. Under _poison_lock.
+fn _poison_rec_take(a, lo, hi, out): i64 {
+    var link = &_poison_recs;
+    var r = _poison_recs;
+    while (r != 0) {
+        var ch = load64(r + 16);
+        var gen = load64(r + 32);
+        var gone = gen >= 0 && gen != _poison_gen;
+        if (gone || (a != 0 && load64(r + 8) == a) || (ch >= lo && ch < hi)) {
+            store64(link, load64(r));
+            var b = load64(r + 24);
+            if (gone) { b = 0; }
+            store64(r, out);
+            out = r;
+            while (b != 0) {
+                var nx = load64(b + 16);
+                if (gen < 0) { nx = load64(b); }
+                if (_poison_kill(b) < 0) { nx = 0; }           # [header]: the link beside it is no better
+                else { out = _poison_rec_inside(b, out); }
+                if (gen < 0) { store64(b, out); out = b; }
+                b = nx;
+            }
+            link = &_poison_recs;                  # from the start: more than this one may have left the list
+        } else { link = r; }
+        r = load64(link);
+    }
+    return out;
+}
+
+# The records of the chunks that lie in block `b`, which is over.
+fn _poison_rec_inside(b, out): i64 {
+    if (_poison_recs == 0) { return out; }
+    return _poison_rec_take(0, b, b + _poison_bump_total(load64(b + 8) & 0xFFFFFFFFFFFF), out);
+}
+
+# Give what _poison_rec_take chained to fl_free: a block waits there, filled, as every freed one does.
+fn _poison_rec_free(out): i64 {
+    while (out != 0) {
+        var nx = load64(out);
+        fncall2(_poison_lent, 0, out);
+        out = nx;
+    }
+    return 0;
+}
+
+# [p, p + n) is given to a new owner, or was freed: a chunk that stood there is over, and an arena whose header did has
+# no more records. A record's address of a header must not outlast it: who comes to stand there would end that arena.
+fn _poison_issued(p, n): i64 {
+    if (_poison_recs == 0) { return 0; }
+    _poison_lock_acquire();
+    var out = _poison_rec_take(0, p, p + n, 0);
+    var r = _poison_recs;
+    while (r != 0) {
+        if (load64(r + 8) >= p && load64(r + 8) < p + n) { store64(r + 8, 0); }
+        r = load64(r);
+    }
+    _poison_lock_release();
+    return _poison_rec_free(out);
+}
+
+# poison_sweep()'s look at the mode's own blocks: how many are bad. Under _poison_lock.
+fn _poison_rec_sweep(): i64 {
+    var n = 0;
+    var r = _poison_recs;
+    while (r != 0) {
+        var b = 0;
+        if (load64(r + 32) < 0) { b = load64(r + 24); }
+        while (b != 0) {
+            var bad = _poison_check_bump(b);
+            if (bad != 0) { n = n + 1; }
+            b = load64(b);
+            if (bad < 0) { b = 0; }
+        }
+        r = load64(r);
+    }
+    return n;
+}
+
+# Serve `req` bytes that arena `a` has just counted: a block of the mode's own, on the record `r`, or the chunk's bytes.
+fn _poison_own_take(a, r, req): i64 {
+    var blk = 0;
+    if (r != 0) { blk = fncall2(_poison_lent, _poison_bump_total(req), 0); }
+    if (blk == 0) {
+        #ifndef CYRIUS_TARGET_CX
+        if (_poison_lent == 0 && (_poison_gave_back & 4) == 0) {
+            _poison_gave_back = _poison_gave_back | 4;
+            var line[128];
+            var n = _poison_cat(&line, 0, "poison: no redzones for the arenas of an alloc_push scope: ");
+            syscall(1, 2, &line, _poison_cat(&line, n, "lib/freelist.cyr is not included\n"));
+        }
+        #endif
+        return load64(a + 8) - ((req + 7) & (0 - 8));
+    }
+    var u = _poison_arm_bump(blk, req, 2);
+    _poison_set(u, req, 0);
+    _poison_lock_acquire();
+    var h = load64(r + 24);
+    if (h != 0) { _poison_check_bump(h); }         # the one before it, as _poison_publish does
+    store64(blk, h);
+    store64(r + 24, blk);
+    _poison_lock_release();
+    return u;
+}
+#endif

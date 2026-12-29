@@ -225,6 +225,23 @@ fn sys_dup(fd): i64 {
     return syscall(SYS_DUP, fd);
 }
 
+#ifndef CYRIUS_ARCH_X86
+#ifndef CYRIUS_TARGET_MACOS
+# dup2 where the kernel has dup3 alone: the sys_dup2 of the aarch64 and riscv64 Linux peers (x86_64 and both Macs have
+# a dup2 call). The self-dup is the one case dup3 is not dup2: dup3(fd, fd, 0) refuses with -EINVAL by design, where
+# dup2(fd, fd) answers fd when it is open and -EBADF when it is not — x86_64 Linux's and macOS's answer. So
+# `oldfd == newfd` asks fcntl(F_GETFD) whether the fd is open instead, as musl's dup2 does where there is no dup2
+# syscall (glibc asks F_GETFL; both fail only with EBADF). CHANGELOG [6.7.15]
+fn _lc_dup2_by_dup3(oldfd, newfd): i64 {
+    if (oldfd == newfd) {
+        if (sys_fcntl(oldfd, 1, 0) < 0) { return 0 - 9; }   # F_GETFD; EBADF: not open
+        return oldfd;
+    }
+    return syscall(SYS_DUP3, oldfd, newfd, 0);
+}
+#endif
+#endif
+
 # Read bytes from fd into buffer. Returns bytes read.
 fn sys_read(fd, buf, count): i64 {
     return syscall(SYS_READ, fd, buf, count);
@@ -994,6 +1011,31 @@ fn sys_sigprocmask(how, set, oldset): i64 {
     #endif
 }
 
+# Write the signals that wait to be delivered to this thread, being blocked, to the 8-byte set at
+# `set`. Returns 0 or -errno. macOS: -78. CHANGELOG [6.8.6]
+fn sys_sigpending(set): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_RT_SIGPENDING, set, 8);
+    #endif
+}
+
+# Take one pending signal of the 8-byte set at `set`, or wait for one: its number, never delivered.
+# Block the set first (sys_sigprocmask). `info` takes the 128-byte siginfo_t, or is 0; `timeout`
+# points at {seconds, nanoseconds}, both 0 to ask at once, or is 0 to wait for ever. -11 (EAGAIN)
+# when the time is over, -4 (EINTR) when another signal's handler ran. macOS: -78, Darwin has no
+# such call. CHANGELOG [6.8.6]
+fn sys_sigtimedwait(set, info, timeout): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_RT_SIGTIMEDWAIT, set, info, timeout, 8);
+    #endif
+}
+
 # Create / update a signalfd: an fd that becomes readable when
 # any signal in `mask` is pending. Returns fd (or `fd` if
 # updating). `flags` accepts SFD_NONBLOCK | SFD_CLOEXEC.
@@ -1059,6 +1101,68 @@ fn sys_timerfd_settime(fd, flags, new_value, old_value): i64 {
     return syscall(SYS_TIMERFD_SETTIME, fd, flags, new_value, old_value);
     #endif
 }
+
+# ================================================================
+# The bodies the peers share for their signal-set, epoll-event and timer helpers
+# ================================================================
+# The public fns stay in the peers, where docs/api-surface.snapshot and a reader look for them; each is one line that
+# calls the `_lc_` fn here. Until 6.8.4 every peer had its own copy of these bodies.
+# Not on agnos: its peer is standalone, and an agnos compile meets this file only where the stdlib census builds another
+# target's peer alone, without lib/alloc.cyr (the note above sigset_new in lib/syscalls_macos.cyr). CHANGELOG [6.8.4]
+#ifndef CYRIUS_TARGET_AGNOS
+
+# sigset_new: 8 bytes, all signals clear, or 0 when the allocation fails.
+fn _lc_sigset_new(): i64 {
+    var set = alloc(8);
+    if (set == 0) { return 0; }
+    store64(set, 0);
+    return set;
+}
+
+# sigset_add: signal n is bit n - 1, the kernel's and libc's numbering (agnos's peer has its own: bit n).
+fn _lc_sigset_add(set, signum): i64 {
+    var mask = load64(set);
+    mask = mask | (1 << (signum - 1));
+    store64(set, mask);
+    return 0;
+}
+
+# sigset_has: 1 when the bit _lc_sigset_add sets is set, else 0.
+fn _lc_sigset_has(set, signum): i64 {
+    var mask = load64(set);
+    if ((mask & (1 << (signum - 1))) != 0) { return 1; }
+    return 0;
+}
+
+# epoll_event_new: 16 bytes hold either layout (12 packed on x86_64, 16 elsewhere); the peer's own epoll_event_set
+# puts `data` where its architecture has it. 0 when the allocation fails.
+fn _lc_epoll_event_new(events, data): i64 {
+    var ev = alloc(16);
+    if (ev == 0) { return 0; }
+    return epoll_event_set(ev, events, data);
+}
+
+# timerspec_new: struct itimerspec { interval: {sec, nsec}, value: {sec, nsec} }, 32 bytes on every one of these
+# targets, or 0 when the allocation fails.
+fn _lc_timerspec_new(interval_sec, initial_sec): i64 {
+    var ts = alloc(32);
+    if (ts == 0) { return 0; }
+    store64(ts, interval_sec);
+    store64(ts + 8, 0);
+    store64(ts + 16, initial_sec);
+    store64(ts + 24, 0);
+    return ts;
+}
+
+# timerfd_drain: the 8-byte expiration count, or 0 when the read is refused or short.
+fn _lc_timerfd_drain(fd): i64 {
+    var buf[8];
+    var n = sys_read(fd, &buf, 8);
+    if (n == 8) { return load64(&buf); }
+    return 0;
+}
+
+#endif
 
 # ================================================================
 # Filesystem enumeration + randomness

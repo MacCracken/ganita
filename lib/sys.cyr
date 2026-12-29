@@ -46,15 +46,6 @@ enum SysctlMib {
 }
 #endif
 
-# Byte length of a NUL-terminated string, excluding the NUL. Hand-rolled: this
-# file is self-sufficient off ONE include (lib/syscalls.cyr) and must not grow a
-# dependency on lib/string.cyr just to measure a sysctl node name.
-fn _sys_cstr_len(s): i64 {
-    var n = 0;
-    while (load8(s + n) != 0) { n = n + 1; }
-    return n;
-}
-
 # Raw sysctl(2). `mib` is an array of 32-BIT ints and `miblen` its ELEMENT count
 # (not a byte count); `oldlenp` is IN/OUT — capacity in, actual byte length out.
 # Returns 0 / -errno: Darwin signals failure with the carry flag and a POSITIVE

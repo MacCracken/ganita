@@ -116,6 +116,8 @@ enum SysNr {
     SYS_SETRESUID = 1147;
     SYS_SETRESGID = 1149;
     SYS_RT_SIGPROCMASK = 1135;
+    SYS_RT_SIGPENDING = 1136;
+    SYS_RT_SIGTIMEDWAIT = 1137;
     SYS_FUTEX = 1098;
     SYS_SCHED_YIELD = 1124;
     SYS_PRCTL = 1167;
@@ -355,14 +357,10 @@ fn sys_lstat(path, buf): i64 {
     return sys_fstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
 }
 
-# Duplicate `oldfd` onto `newfd`, closing what `newfd` was. Returns `newfd` or -errno. dup3 refuses the same fd twice
-# (-EINVAL) where dup2 answers it when it is open and -EBADF when it is not, so that case asks fcntl(F_GETFD).
+# Duplicate `oldfd` onto `newfd`, closing what `newfd` was. Returns `newfd` or -errno. By dup3, which
+# refuses the same fd twice: _lc_dup2_by_dup3 (lib/syscalls_linux_common.cyr) answers that case as dup2 does.
 fn sys_dup2(oldfd, newfd): i64 {
-    if (oldfd == newfd) {
-        if (sys_fcntl(oldfd, 1, 0) < 0) { return 0 - 9; }   # F_GETFD; EBADF: not open
-        return oldfd;
-    }
-    return syscall(SYS_DUP3, oldfd, newfd, 0);
+    return _lc_dup2_by_dup3(oldfd, newfd);
 }
 
 # Create the directory `path` with permission bits `mode`.
@@ -442,24 +440,13 @@ fn sys_pause(): i64 {
 }
 
 # A new, empty signal set (8 bytes, bit signum - 1), or 0 when the allocation fails.
-fn sigset_new(): i64 {
-    var set = alloc(8);
-    if (set == 0) { return 0; }
-    store64(set, 0);
-    return set;
-}
+fn sigset_new(): i64 { return _lc_sigset_new(); }
 
 # Add `signum` to the set. Returns 0.
-fn sigset_add(set, signum): i64 {
-    store64(set, load64(set) | (1 << (signum - 1)));
-    return 0;
-}
+fn sigset_add(set, signum): i64 { return _lc_sigset_add(set, signum); }
 
 # 1 when `signum` is in the set, else 0.
-fn sigset_has(set, signum): i64 {
-    if ((load64(set) & (1 << (signum - 1))) != 0) { return 1; }
-    return 0;
-}
+fn sigset_has(set, signum): i64 { return _lc_sigset_has(set, signum); }
 
 # The size of one epoll_event, { u32 events, u64 data }: the stride of the array sys_epoll_wait fills. Only x86_64
 # packs it (12 bytes); here `data` is aligned, at 8.
@@ -473,11 +460,7 @@ fn epoll_event_set(ev, events, data): i64 {
 }
 
 # A new epoll_event, filled, or 0 when the allocation fails.
-fn epoll_event_new(events, data): i64 {
-    var ev = alloc(16);
-    if (ev == 0) { return 0; }
-    return epoll_event_set(ev, events, data);
-}
+fn epoll_event_new(events, data): i64 { return _lc_epoll_event_new(events, data); }
 
 # The events mask of the epoll_event at `ev`.
 fn epoll_event_events(ev): i64 { return load32(ev); }
@@ -492,23 +475,10 @@ fn sys_epoll_wait(epfd, events, maxevents, timeout): i64 {
 }
 
 # A new itimerspec, { interval: {sec, nsec}, value: {sec, nsec} }, in whole seconds, or 0 when the allocation fails.
-fn timerspec_new(interval_sec, initial_sec): i64 {
-    var ts = alloc(32);
-    if (ts == 0) { return 0; }
-    store64(ts, interval_sec);
-    store64(ts + 8, 0);
-    store64(ts + 16, initial_sec);
-    store64(ts + 24, 0);
-    return ts;
-}
+fn timerspec_new(interval_sec, initial_sec): i64 { return _lc_timerspec_new(interval_sec, initial_sec); }
 
 # How often the timer fd has fired since it was last read, or 0.
-fn timerfd_drain(fd): i64 {
-    var buf[8];
-    var n = sys_read(fd, &buf, 8);
-    if (n == 8) { return load64(&buf); }
-    return 0;
-}
+fn timerfd_drain(fd): i64 { return _lc_timerfd_drain(fd); }
 
 # 1 when a system call's result is an error (-errno), else 0.
 fn is_err(ret): i64 {

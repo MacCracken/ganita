@@ -118,7 +118,6 @@ def asin(x): return _call(_F64, "asin", (x,))
 def atan(x): return _call(_F64, "atan", (x,))
 def tanh(x): return _call(_F64, "tanh", (x,))
 def atan2(y, x): return _call(_F64, "atan2", (y, x))
-def hypot(x, y): return _call(_F64, "hypot", (x, y))
 
 
 def is_snan(x):
@@ -133,6 +132,13 @@ def pow(x, y):
     if is_snan(x) or is_snan(y):
         return math.nan
     return _call(_F64, "pow", (x, y))
+
+
+def hypot(x, y):
+    """√(x² + y²) with the same rule: +∞ for an infinite operand holds beside a quiet NaN only."""
+    if is_snan(x) or is_snan(y):
+        return math.nan
+    return _call(_F64, "hypot", (x, y))
 
 
 def _need32(*xs):
@@ -211,6 +217,7 @@ def self_checks():
     assert all(atan(x) == atan2(x, 1.0) for x in (0.1, -0.75, 3.0, 1e300, 5e-324, 2.0 ** -26 * 1.5))
     assert f32_bits(atanf(1.0)) == 0x3F490FDB and f32_bits(atanf(from_bits32(0x3D8D6B23))) == 0x3D8D31C3
     assert bits(sin(0.0)) == 0 and bits(sin(-0.0)) == bits(-0.0) and math.isnan(sin(math.inf))
+    assert math.isnan(hypot(math.inf, from_bits(0x7FF0000000000001)))
     assert hypot(math.inf, math.nan) == math.inf and hypot(3.0, 4.0) == 5.0 and bits(hypot(-0.0, 0.0)) == 0
     assert bits(expm1(-0.0)) == bits(-0.0) and expm1(-math.inf) == -1.0 and bits(log1p(-0.0)) == bits(-0.0)
     assert log1p(-1.0) == -math.inf and log2(8.0) == 3.0 and log10(1000.0) == 3.0 and tanh(math.inf) == 1.0
