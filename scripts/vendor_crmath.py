@@ -31,7 +31,8 @@ analyses) that precede the vendored items. Usage, from the repo root:
     python3 -I -B scripts/vendor_crmath.py . --check    # exit 1 when either differs from what the tags give
 
 Every write also records the two files' sha256 in GENERATED_SHA256 below (this script rewrites those two lines),
-and `--check` verifies that record first. So a hand edit of either file fails `--check` everywhere, including
+and `--check` verifies that record first, and then that ROOTS has every name ganita's own files read, each under its
+sibling (1.6.1). So a hand edit of either file fails `--check` everywhere, including
 without the sibling checkouts beside this one (CI checks out ganita alone; 1.3.1). There `--check` says the tags
 were not re-read and exits 0 once the record matches; with the siblings it also regenerates both files from the
 tags and compares them byte for byte. tests/crmath.tcyr and scripts/oracle/cr_verify.py, which need only MPFR,
@@ -62,7 +63,9 @@ SOURCES = [
     ("jantu", "2.0.1", ["src/crf32.cyr", "src/crmath.cyr"], ["src/crmath_data.cyr"]),
 ]
 
-# The roots, in ganita's names, each with the sibling whose code it is.
+# The roots, in ganita's names, each with the sibling whose code it is: every name that ganita's own files read, so
+# that a new tag which has lost one is refused here, and no name goes because a sibling no longer needs it itself
+# (misplaced_roots holds the list to this).
 ROOTS = [
     ("kimiya", [
         "_gcr_cr_exp", "_gcr_cr_exp_fast", "_gcr_cr_exp_acc",
@@ -80,11 +83,18 @@ ROOTS = [
         "_gcr_atan_acc_td", "_gcr_frexp", "_gcr_cr_pow2", "_gcr_pow_exact", "_gcr_two_sum", "_gcr_two_prod",
         "_gcr_fast_two_sum", "_gcr_td_add", "_gcr_td_add_d", "_gcr_td_mul", "_gcr_td_mul_d", "_gcr_td_div",
         "_gcr_rn3",
+        # what src/crmath_wide.cyr gives public names to beside those (1.6.1), and what its guards read
+        "_gcr_ro_sum", "_gcr_td_norm", "_gcr_td_sqrt", "_gcr_ln_core", "_gcr_ln_special", "_gcr_exp_core",
+        "_gcr_sc_eval", "_gcr_ph_reduce", "_gcr_nan", "_GCR_INF", "_GCR_CR_EXP_OVF", "_GCR_CR_EXP_UNF",
+        "_GCR_CR_SC_INVPIO2", "_GCR_CR_SC_P1", "_GCR_CR_SC_P2", "_GCR_CR_SC_P3",
+        # asin's and its tie-break's (src/crmath_api.cyr)
+        "_gcr_atan_core", "_GCR_CR_SC_PIO2H", "_GCR_CR_LN_IVH", "_GCR_CR_LN_IVM", "_GCR_CR_LN_IVL",
     ]),
     ("pramana", [
         "_gcr_cr_log1p", "_gcr_cr_log1p_fast", "_gcr_cr_log1p_acc", "_gcr_log1p_td",
         "_gcr_cr_tan", "_gcr_cr_tan_fast", "_gcr_cr_tan_acc",
         "_gcr_cr_log2", "_gcr_cr_log2_fast", "_gcr_cr_log2_acc", "_gcr_log2_split",
+        "_GCR_CR_INVLN2_H", "_GCR_CR_INVLN2_M", "_GCR_CR_INVLN2_L",
     ]),
     ("ushma", ["_gcr_cr_tanh", "_gcr_cr_tanh_fast", "_gcr_cr_tanh_acc", "_gcr_expm1_td"]),
     ("impetus", ["_gcr_im_hypot", "_gcr_im_hypot_slow"]),
@@ -377,6 +387,29 @@ def record_mismatches():
     return [rel for rel, want in GENERATED_SHA256.items() if sha256_of(os.path.join(ROOT, rel)) != want]
 
 
+def misplaced_roots():
+    """What is wrong with ROOTS, in words: a root that the generated files do not hold under its sibling, or a vendored
+    name that one of ganita's own files reads and that is no root."""
+    found = {}
+    for path in (OUT_DATA, OUT_FNS):
+        repo = None
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"# ════ from (\w+) |(?:fn|var|const) (\w+)", line)
+                if m and m.group(1):
+                    repo = m.group(1)
+                elif m:
+                    found[m.group(2)] = repo
+    roots = {n: repo for repo, names in ROOTS for n in names}
+    bad = [f"{n} is not {repo}'s in the generated files" for n, repo in roots.items() if found.get(n) != repo]
+    for rel in ("src/crmath_api.cyr", "src/crmath_wide.cyr"):
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+            code = "\n".join(ln.split("#", 1)[0] for ln in f.read().split("\n"))
+        bad += [f"{rel} reads {n}, which is no root" for n in sorted(set(NAME_RE.findall(code)))
+                if n in found and n not in roots]
+    return bad
+
+
 def record(script=__file__):
     """Rewrite GENERATED_SHA256's two lines in this script with the generated files' current sha256."""
     with open(script, encoding="utf-8") as f:
@@ -396,6 +429,10 @@ def main():
         if bad:
             print(f"vendor_crmath: {', '.join(bad)} differ(s) from what this script last wrote (the sha256 record);"
                   " regenerate: python3 -I -B scripts/vendor_crmath.py . (needs the sibling repos)")
+            return 1
+        bad = misplaced_roots()
+        if bad:
+            print("vendor_crmath: ROOTS: " + "; ".join(bad))
             return 1
     missing = [r for r, *_ in SOURCES if not os.path.isdir(os.path.join(REPOS, r, ".git"))]
     if missing:
