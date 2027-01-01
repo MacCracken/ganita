@@ -111,7 +111,7 @@ cyrius distlib --all                      # regenerate dist/ganita.cyr (the fold
 ## Consuming
 
 ganita's product is one bundle, `dist/ganita.cyr`; from 1.3.1 each GitHub release attaches it,
-with `dist/ganita.deps` and their `SHA256SUMS`. It opens with a `# Requires` block that
+with `dist/ganita.deps`, `LICENSE-THIRD-PARTY` and their `SHA256SUMS`. It opens with a `# Requires` block that
 includes the stdlib leaves it needs (`math`, `alloc`, `fmt`; `dist/ganita.deps` lists them),
 so a single include compiles wherever those leaves are in your `lib/`:
 

@@ -19,7 +19,7 @@ jobs:
   # Every gate in CI runs before anything is published — the verified toolchain
   # install, build, smoke, tests (plain, optimized, poison and bounds-checked),
   # the fuzz harness (optimized and in poison mode), bench, lint, format, both
-  # coverage floors, lib/-vs-pin, the four distribution checks, the examples and
+  # coverage floors, lib/-vs-pin, the four distribution checks, the third-party notices, the examples and
   # the archived repros, the generated-file checks, the oracles of the exact sums
   # and of the steps with two and three f64s, and `cyrius audit`.
   ci:
@@ -57,20 +57,20 @@ jobs:
       # three checks and exits 42. The `ci` job above already proved, on this
       # commit, that dist/ regenerates from src/ byte for byte, compiles from its
       # sidecar's leaves and from a raw include, and carries VERSION in its
-      # header, so this job needs no toolchain: it publishes those two files and
-      # their sha256.
-      - name: Release assets — the bundle, its sidecar, SHA256SUMS
+      # header, so this job needs no toolchain: it publishes those two files,
+      # LICENSE-THIRD-PARTY (1.6.2) and their sha256.
+      - name: Release assets — the bundle, its sidecar, LICENSE-THIRD-PARTY, SHA256SUMS
         run: |
           set -euo pipefail
-          for f in dist/ganita.cyr dist/ganita.deps; do
+          for f in dist/ganita.cyr dist/ganita.deps LICENSE-THIRD-PARTY; do
             test -s "$f" || { echo "::error::$f is missing or empty"; exit 1; }
           done
           H=$(sed -n 's/^# Version: //p' dist/ganita.cyr | head -1)
           test "$H" = "${GITHUB_REF_NAME}" || {
             echo "::error::dist/ganita.cyr says version '$H', the tag is ${GITHUB_REF_NAME}"; exit 1; }
           mkdir -p release-assets
-          cp dist/ganita.cyr dist/ganita.deps release-assets/
-          (cd release-assets && sha256sum ganita.cyr ganita.deps > SHA256SUMS && cat SHA256SUMS)
+          cp dist/ganita.cyr dist/ganita.deps LICENSE-THIRD-PARTY release-assets/
+          (cd release-assets && sha256sum ganita.cyr ganita.deps LICENSE-THIRD-PARTY > SHA256SUMS && cat SHA256SUMS)
 
       - name: Create release
         uses: softprops/action-gh-release@v3
@@ -79,4 +79,5 @@ jobs:
           files: |
             release-assets/ganita.cyr
             release-assets/ganita.deps
+            release-assets/LICENSE-THIRD-PARTY
             release-assets/SHA256SUMS
