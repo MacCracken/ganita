@@ -117,10 +117,10 @@ fn ganita_f64_sum2_odd(a: f64, b: f64): f64 {
 # ⚠ Below these sizes the last bits are lost and nothing says so: take the numbers up by a power of two first, for a
 # root by an even one. Above them one of the three parts is a NaN, or the bound still holds. One is a NaN too for a
 # zero divisor, a root of a number below 0, and a part that is an infinity or a NaN, and so is ganita_f64_sum3_cr of
-# the three. It is the first one, but where only a last part came in so: add and mul leave the first alone then. A
-# result of 0 has either sign. Where k bits of a sum cancel, its parts are set apart to one part in 2^(50 − k) only,
-# and past 50 the first need not be the number any more: ganita_td_norm before it is compared, multiplied, divided or
-# rooted. ganita_f64_sum3_cr reads any three parts right.
+# the three. The first part shows it too, as a NaN or an infinity, but where only a last part came in so: add and mul
+# leave the first an ordinary number then. A result of 0 has either sign. Where k bits of a sum cancel, its parts are
+# set apart to one part in 2^(50 − k) only, and past 50 the first need not be the number any more: ganita_td_norm
+# before it is compared, multiplied, divided or rooted. ganita_f64_sum3_cr reads any three parts right.
 
 # The three parts of a0 + a1 + a2 set apart again, the sum kept exactly.
 #must_use

@@ -32,11 +32,13 @@ const CW_NZERO = 0x8000000000000000;
 const CW_SNAN = 0x7FF0000000000ABC;            # a signalling NaN, and it quieted
 const CW_QSNAN = 0x7FF8000000000ABC;
 
-# An f64 from its bits, and its bits.
+# An f64 from its bits.
 fn cw_f(w): f64 {
     var r: f64 = w;
     return r;
 }
+
+# The bits of an f64.
 fn cw_b(x: f64): i64 { return load64(&x); }
 
 # 1 when the word got is the one wanted; CW_ANY_NAN stands for every NaN.
@@ -64,13 +66,19 @@ fn cw_words(p, n, w0, w1, w2, what): i64 {
     }
     return 0;
 }
+
+# One f64 against the bits w0.
 fn cw_1(a: f64, w0, what): i64 { return cw_words(&a, 1, w0, 0, 0, what); }
+
+# Two f64s against the bits w0 and w1.
 fn cw_2(a: f64, b: f64, w0, w1, what): i64 {
     var g: f64[2];
     g[0] = a;
     g[1] = b;
     return cw_words(&g, 2, w0, w1, 0, what);
 }
+
+# Three f64s against the bits w0, w1 and w2.
 fn cw_3(a: f64, b: f64, c: f64, w0, w1, w2, what): i64 {
     var g: f64[3];
     g[0] = a;
@@ -79,8 +87,10 @@ fn cw_3(a: f64, b: f64, c: f64, w0, w1, w2, what): i64 {
     return cw_words(&g, 3, w0, w1, w2, what);
 }
 
-# The next 64 bits of a fixed stream (splitmix64).
+# The stream's place.
 var CW_SEED = 20270101;
+
+# The next 64 bits of a fixed stream (splitmix64).
 fn cw_rnd(): i64 {
     CW_SEED = CW_SEED + 0x9E3779B97F4A7C15;
     var z = CW_SEED;
@@ -134,6 +144,7 @@ fn cw_within(s: *GanitaSum64, allow: f64): i64 {
 # Without error
 # ================================================================
 
+# two_sum, fast_two_sum, two_prod and td_norm lose nothing: what goes in less what comes out is 0. Then their edges.
 fn cw_exact_steps(): i64 {
     var s: GanitaSum64;
     var bad_sum = 0;
@@ -253,6 +264,7 @@ var CW_SUM3: i64[128] = {
     CW_NZERO, 0, CW_NZERO, 0,
 };
 
+# The rows of CW_SUM3, and sum2_odd: which side of the sum its last bit keeps, and the largest f64 on either side.
 fn cw_rounded_sums(): i64 {
     for (var i = 0; i < CW_SUM3_COUNT; i += 1) {
         var r: f64 = ganita_f64_sum3_cr(cw_f(CW_SUM3[4 * i]), cw_f(CW_SUM3[4 * i + 1]), cw_f(CW_SUM3[4 * i + 2]));
@@ -305,6 +317,7 @@ fn cw_take_products(s: *GanitaSum64, a: *f64, b: *f64): i64 {
     return 0;
 }
 
+# 2,000 draws of each step on three f64s: its error, exactly, against the bound in its comment.
 fn cw_td_steps(): i64 {
     var s: GanitaSum64;
     var a: f64[3];
@@ -378,6 +391,7 @@ fn cw_td_steps(): i64 {
     return 0;
 }
 
+# What the steps on three f64s give for a zero, past their sizes, and for an infinity or a NaN among the parts.
 fn cw_td_edges(): i64 {
     var inf: f64 = CW_INF;
     var nan: f64 = CW_ANY_NAN;
@@ -432,6 +446,61 @@ fn cw_td_edges(): i64 {
     cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_sqrt: a NaN as the last part");
     h, m, l = ganita_td_norm(1.0, 0.0, inf);
     cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_norm: an infinity as the last part");
+    return 0;
+}
+
+# 1 when what a step gave is no number as its comment says: the sum of the three parts is a NaN, and where `first` is 1
+# the first part is a NaN or an infinity.
+fn cw_no_number(h: f64, m: f64, l: f64, first): i64 {
+    if (first == 1 && h - h == 0.0) { return 0; }
+    return cw_same(cw_b(ganita_f64_sum3_cr(h, m, l)), CW_ANY_NAN);
+}
+
+# 1 when x is an infinity or a NaN.
+fn cw_wild(x: f64): i64 { return x - x != 0.0; }
+
+# 0, 1, both infinities, a NaN and the largest f64 in every place of every step: wherever a part is no number, one of
+# the three that come back is a NaN, and their sum is; the first shows it too, unless only a last part was none.
+fn cw_td_every_place(): i64 {
+    var v: i64[6];
+    v[0] = 0;
+    v[1] = CW_ONE;
+    v[2] = CW_INF;
+    v[3] = CW_NINF;
+    v[4] = CW_ANY_NAN;
+    v[5] = CW_MAX;
+    var bad = 0;
+    var seen = 0;
+    var d: f64[6];
+    for (var i = 0; i < 46656; i += 1) {
+        var t = i;
+        for (var j = 0; j < 6; j += 1) {
+            d[j] = v[t % 6];
+            t = t / 6;
+        }
+        var a = cw_wild(d[0]) | cw_wild(d[1]);
+        var b = cw_wild(d[3]) | cw_wild(d[4]);
+        if ((a | b | cw_wild(d[2]) | cw_wild(d[5])) == 0) { continue; }
+        seen += 1;
+        var h, m, l = ganita_td_add(d[0], d[1], d[2], d[3], d[4], d[5]);
+        if (cw_no_number(h, m, l, a | b) == 0) { bad += 1; }
+        h, m, l = ganita_td_mul(d[0], d[1], d[2], d[3], d[4], d[5]);
+        if (cw_no_number(h, m, l, a | b) == 0) { bad += 1; }
+        h, m, l = ganita_td_div(d[0], d[1], d[2], d[3], d[4], d[5]);
+        if (cw_no_number(h, m, l, 1) == 0) { bad += 1; }
+        if (i >= 1296 || (a | cw_wild(d[2]) | cw_wild(d[3])) == 0) { continue; }
+        h, m, l = ganita_td_add_f64(d[0], d[1], d[2], d[3]);
+        if (cw_no_number(h, m, l, a | cw_wild(d[3])) == 0) { bad += 1; }
+        h, m, l = ganita_td_mul_f64(d[0], d[1], d[2], d[3]);
+        if (cw_no_number(h, m, l, a | cw_wild(d[3])) == 0) { bad += 1; }
+        if (i >= 216) { continue; }
+        h, m, l = ganita_td_norm(d[0], d[1], d[2]);
+        if (cw_no_number(h, m, l, 1) == 0) { bad += 1; }
+        h, m, l = ganita_td_sqrt(d[0], d[1], d[2]);
+        if (cw_no_number(h, m, l, 1) == 0) { bad += 1; }
+    }
+    assert_eq(seen, 45927, "every place: how many rows have a part that is no number");
+    assert_eq(bad, 0, "every place: a part that is no number shows in the result");
     return 0;
 }
 
@@ -883,6 +952,7 @@ var CW_SPECIAL: i64[256] = {
     5, 1, 1, 0,
 };
 
+# Every row of CW_SPECIAL, with zeros behind the first part.
 fn cw_specials(): i64 {
     var r: f64[3];
     for (var i = 0; i < CW_SPECIAL_COUNT; i += 1) {
@@ -984,6 +1054,7 @@ fn cw_out(): i64 {
 # The private pieces, and why the guards are there
 # ================================================================
 
+# The private helpers by name, and the vendored kernels at the arguments that the public names guard.
 fn cw_private(): i64 {
     cw_1(_gcr_wide_nan(1.0), 0x7FF8000000000000, "wide_nan: of a number");
     assert_eq(cw_b(_gcr_wide_nan(cw_f(CW_SNAN))), CW_QSNAN, "wide_nan: of a NaN");
@@ -1054,6 +1125,7 @@ fn cw_normal(first, second): f64 {
     return r + (s + (long * d + long_rest * c));
 }
 
+# The draws of CW_DRAWS: each normal number is the nearest f64.
 fn cw_formula(): i64 {
     for (var i = 0; i < CW_DRAW_COUNT; i += 1) {
         cw_1(cw_normal(CW_DRAWS[3 * i], CW_DRAWS[3 * i + 1]), CW_DRAWS[3 * i + 2], "a normal number, the nearest");
@@ -1082,6 +1154,7 @@ cw_rounded_sums();
 test_group("three f64s");
 cw_td_steps();
 cw_td_edges();
+cw_td_every_place();
 test_group("functions before they are rounded, against MPFR");
 cw_rows();
 test_group("special values");

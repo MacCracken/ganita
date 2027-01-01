@@ -2668,6 +2668,7 @@ fn t_e_wide_one(h, m, l, want, n, what): i64 {
     return t_e_ok(t_e_ulps(r, want) <= n, what);
 }
 
+# n draws: the steps against their correctly rounded twins and a GanitaSum64, then with any second and third part.
 fn t_e_fam_wide(n): i64 {
     var keep = E_RNG;
     E_RNG = keep ^ 0x3C6EF372FE94F82B;
