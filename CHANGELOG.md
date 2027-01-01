@@ -4,6 +4,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.2] — 2027-01-01 — the notices of fdlibm, from which ganita's hyperbolic functions, pow, tan and fmod are ported
+
+One filing closed, nidhi's. Comments, one text file and a check: no code changes, and every program compiles to the same
+bytes as with 1.6.1, on x86_64 (plain and optimized), aarch64, riscv64, Windows and agnos.
+- **Assertions:** 11,428, as in 1.6.1. **Public functions:** 191, as in 1.6.1. **Toolchain:** 6.8.8, as in 1.6.1.
+
+### Added
+
+- **Sun's notices in `src/math_advanced.cyr`**, and with it in `dist/ganita.cyr`. fdlibm asks that its notice is
+  preserved, and it was nowhere in the repository. Each now stands above the code that is ported from its file, as the
+  file has it in FreeBSD's msun: the expm1 and log1p kernels with the hyperbolic functions on them, the pow core, the
+  tangent, and fmod.
+- **`LICENSE-THIRD-PARTY`**, beside `LICENSE`. It has the same notices, with the file and the function of each. It also
+  names the source of `ganita_f64_tanh_fast`'s six coefficients, Cephes, whose readme lets them be used freely and names
+  no notice to keep. A GitHub release carries the file, and `SHA256SUMS` lists it.
+
+### CI
+
+- One new step: `scripts/notice_check.py` holds the notices in `src/` and in `dist/` to `LICENSE-THIRD-PARTY`, word for
+  word, each above its function.
+
 ## [1.6.1] — 2027-01-01 — public names for the steps with two and three f64s; cyrius 6.8.8
 
 One filing closed, joshua's request for public names for what the correctly rounded tier works with inside. A formula

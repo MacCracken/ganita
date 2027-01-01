@@ -13,8 +13,8 @@ Written in [Cyrius](https://github.com/MacCracken/cyrius).
 
 ## Status
 
-**1.6.1** — toolchain 6.8.8. 1.6.1 gives names to the steps that carry a number in two or three f64s, so
-that a formula is rounded once. 1.6.0 added sums that lose nothing, however long they run. 1.3.1 repaired a deep
+**1.6.2** — toolchain 6.8.8. 1.6.2 adds the notices of fdlibm, and changes no code. 1.6.1 gave names to the steps that
+carry a number in two or three f64s, so that a formula is rounded once. 1.6.0 added sums that lose nothing, however long they run. 1.3.1 repaired a deep
 audit's 84 findings (a few only in part, the remainder documented): linalg's out-param, range and rank contracts; `pow` for large y
 with x near 1; an f32 twin of every `ganita_f64_*` transcendental and a correctly rounded
 `ganita_f32_hypot`; a correctly rounded `atan`; a
@@ -25,6 +25,7 @@ Recent releases in brief:
 
 | | |
 |---|---|
+| **1.6.2** | the notices of fdlibm in `src/` and in the bundle, and [`LICENSE-THIRD-PARTY`](LICENSE-THIRD-PARTY), which a release carries; no code changes; toolchain 6.8.8 |
 | **1.6.1** | 21 public names for the steps below the correctly rounded tier: sums and products without error, arithmetic with three f64s, and ln, log2, exp, expm1, sin and cos in two or three parts, each with its error bound ([ADR 0010](docs/adr/0010-the-steps-below-the-rounding-have-names.md)); no result changes; toolchain 6.8.8 |
 | **1.6.0** | exact running sums: `GanitaSum32`, `GanitaSumProducts` and `GanitaSum64` add, take away and compare without any error and round once where they are read ([ADR 0009](docs/adr/0009-exact-sums-are-fixed-width-integers.md)); `hypot_cr` of an infinity and a signalling NaN is a quiet NaN (was +∞); `ganita_f32_tanh_fast` takes a typed `f32`; `ganita_mat_is_symmetric` is a `bool`; **announced: `ganita_f64_tanh` returns `ganita_f64_tanh_fast`'s bits from 1.7.0**; toolchain 6.8.6 |
 | **1.5.3** | `ganita_mat_print` returns the negative errno of the first write that failed, and writes nothing after it (it returned 0 for text that was lost); toolchain 6.8.3 |
@@ -120,7 +121,7 @@ include "vendor/ganita.cyr"     # this release's dist/ganita.cyr, copied into yo
 ```
 
 cyrius also folds the bundle into its stdlib as `lib/ganita.cyr`, but a fold trails the
-release: cyrius 6.8.7 and 6.8.8, the toolchain ganita 1.6.1 pins, carry **ganita 1.6.0** (no steps with two and
+release: cyrius 6.8.7 and 6.8.8, the toolchain ganita 1.6.2 pins, carry **ganita 1.6.0** (no steps with two and
 three f64s), 6.8.4 to 6.8.6 carry 1.5.3 (no exact sums), 6.8.1 to 6.8.3 carry 1.5.2, 6.7.22 to 6.8.0 carry 1.5.1, 6.7.19 to 6.7.21 carry 1.5.0, and 6.7.18 carries 1.2.15, which has none of 1.3.0's additions
 (the `_cr` tier, `fmod`, `tanh_fast`, `inv_into`) and nothing later. `include "lib/ganita.cyr"` gets whatever your
 toolchain folded, and the file's second line says which (`# Version: …`). To use a newer

@@ -2,10 +2,19 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2027-01-01 (1.6.1 — public names for the steps with two and three f64s; toolchain
-> 6.8.6 → 6.8.8).
+> Last refreshed: 2027-01-01 (1.6.2 — the notices of fdlibm; toolchain unchanged at 6.8.8).
 
 ## Version
+
+**1.6.2** — **the notices of fdlibm** (nidhi's filing). Comments, `LICENSE-THIRD-PARTY` and a check: no code changes.
+Toolchain unchanged at **6.8.8**. 11,428 assertions, 191 public functions and 370/370, as in 1.6.1.
+- **The same bytes as 1.6.1:** the whole bundle for x86_64 (plain and optimized), aarch64, riscv64, Windows and agnos, and
+  the smoke, the four suites, the fuzz harness and the two bench files for x86_64, plain and optimized: 22 programs. So
+  1.6.1's runs on the other targets hold for it.
+- **Six notices in `src/math_advanced.cyr`**, four texts, from twelve files of FreeBSD's msun, each above its code. Cephes,
+  the source of `tanh_fast`'s six coefficients, asks for nothing. The rest of `src/` was looked through: the tables are
+  MPFR's values, and CORE-MATH, LAPACK and the papers gave methods, not code.
+- **`scripts/notice_check.py`**, a CI step: 12 planted faults of 12 found.
 
 **1.6.1** — **public names for the steps with two and three f64s** (joshua's filing). Toolchain 6.8.6 → **6.8.8**.
 **11,428 assertions** (was 11,002), green on x86_64 (plain, optimized, poison, bounds), aarch64 and riscv64 (qemu); the
@@ -714,7 +723,7 @@ hypot_cr counter (Known gaps).
   [ADR 0008](../adr/0008-hot-loops-walk-pointers.md).
 - Single-pass order: matrix → linalg → math_advanced → math_f32 → exact_sum → crmath_data → crmath →
   crmath_api → crmath_wide → `_compat` last, since its aliases reference every `ganita_*` symbol.
-- `dist/ganita.cyr` — regenerated via `cyrius distlib` at 1.6.1 on 6.8.8 (16,135 lines; 15,749 at 1.6.0, 15,379 at 1.5.3, 15,344 at 1.5.2, 15,300 at
+- `dist/ganita.cyr` — regenerated via `cyrius distlib` at 1.6.2 on 6.8.8 (16,209 lines; 16,135 at 1.6.1, 15,749 at 1.6.0, 15,379 at 1.5.3, 15,344 at 1.5.2, 15,300 at
   1.5.1, 14,526 at 1.3.1, 12,451 at 1.3.0, 5,036 from 1.2.13 to 1.2.15). Raw-includable: `include "dist/ganita.cyr"`
   alone compiles (`tests/ganita_raw_include.tcyr`, built `--no-deps` in CI). This is the artifact
   folded into `cyrius/lib/ganita.cyr`, and from 1.3.1 a release asset. Regeneration is idempotent.
@@ -1070,6 +1079,7 @@ consumer-check · raw-include build (`--no-deps`, 1.2.14) · `tests/crmath.tcyr`
 exact sums against Python's whole numbers (`sum_verify.py`, 200,000 calls). **1.6.1 adds two**: the suites and the fuzz
 harness in the optimized build, after the plain run, and the steps with two and three f64s against their comments
 (`wide_verify.py`, 200,000 calls, plain and optimized), after the generated files, which now have that script's rows too.
+**1.6.2 adds one**, before consumer-check: the third-party notices (`notice_check.py`).
 
 Two of the 1.2.3 steps exist because a gate was measuring the wrong thing:
 
@@ -1113,14 +1123,20 @@ Outside the gate:
   (`cyrius test --aarch64`, `--riscv64`): 8,488, 2,414 and 1 passed, 0 failed, on both. The three suites
   and the fuzz harness also ran on hardware: aarch64 Linux and riscv64 Linux with the same counts, and
   macOS arm64, macOS x86_64 and Windows with theirs (*Tests*).
-- **Releases** (`release.yml`) publish `dist/ganita.cyr`, `dist/ganita.deps` and their
+- **Releases** (`release.yml`) publish `dist/ganita.cyr`, `dist/ganita.deps`, from 1.6.2 `LICENSE-THIRD-PARTY`, and their
   `SHA256SUMS` once the CI job passes and the tag matches `VERSION`, the CHANGELOG and
   the bundle's `# Version:` header; the release job needs no toolchain. Through 1.3.0
   they uploaded `build/*`, the smoke binary.
 
 ## Open filings
 
-**None.** 1.6.1 closed the one open, in `issues/archived/` with a resolution banner and a table for whoever converts:
+**None.** 1.6.2 closed the one open, in `issues/archived/` with a resolution banner:
+
+| Severity | Filing | Resolution |
+|---|---|---|
+| LOW | [`the-notice-of-fdlibm`](issues/archived/2027-01-01-the-notice-of-fdlibm.md) (nidhi) | Sun's notices above the ported functions and in `LICENSE-THIRD-PARTY`, held there by CI. |
+
+1.6.1 closed one, with a table for whoever converts:
 
 | Severity | Filing | Resolution |
 |---|---|---|
@@ -1417,7 +1433,7 @@ the hash of every vendored `lib/` file (re-locked at each pin bump, last at 1.6.
 
 - **cyrius** — folds `dist/ganita.cyr` → `lib/ganita.cyr`. cyrius 6.8.7 and 6.8.8 carry ganita **1.6.0**, 6.8.4 to
   6.8.6 carry 1.5.3, 6.8.1 to 6.8.3 carry 1.5.2, 6.7.22 to 6.8.0 carry 1.5.1, 6.7.19 to 6.7.21 carry 1.5.0, 6.7.18 carried
-  1.2.15; 1.6.1 is pinned to the released 6.8.8 and is for the refold in 6.8.9. At 6.8.3 cyrius's `docs/stdlib-reference.md`
+  1.2.15; 1.6.2 is pinned to the released 6.8.8 and is for the refold in 6.8.9. At 6.8.3 cyrius's `docs/stdlib-reference.md`
   describes `mat_svd` as it is, with its status codes; its `mat_print` row does not say what the call answers.
 - **abaco** (expression evaluator) — filed four of the six 1.2.11 filings and the
   overflow band. Its 2.4.9 `abaco_binomial` and 2.4.10 `_eval_k_tan` can go once cyrius
@@ -1432,6 +1448,7 @@ the hash of every vendored `lib/` file (re-locked at each pin bump, last at 1.6.
   once a toolchain it is pinned to carries ganita's. The archived filing lists what differs for the conversion.
 - **joshua** (Rust → Cyrius port) — filed the public names of 1.6.1. By its filing it, kiran and badal call the private
   kernels; the archived filing has the table of what replaces what. The private names stay in this release.
+- **nidhi** — filed the missing notices of fdlibm (1.6.2). It holds ganita through its libraries.
 - **The 1.3.0 filers**, each with a stand-in to convert:
   - the correctly rounded tier: impetus, kimiya, pravash, ushma, pramana, rasayan and bodh; soorat and
     sharira for binary32;
@@ -1450,7 +1467,7 @@ linear-algebra range work (1.4.0: G-9, G-10's overflow half, G-11, G-12; 1.4.1: 
 lift, G-16), 1.5.x added an allocation-free form for everything that allocates (1.5.0: G-8),
 1.6.x settles the typed idioms
 and the bit-changing decisions (1.6.0: G-13, G-19 and the idioms, with the exact running sums; 1.6.1: the public names of
-the steps with two and three f64s),
+the steps with two and three f64s; 1.6.2: the notices of fdlibm),
 1.7.x splits the workflows by platform (G-20) and makes the announced tanh change (G-7), both in 1.7.0,
 then grows the correctly rounded tier (G-6), and the last 1.x line is the freeze
 (G-2, G-3, the re-fold). bayan

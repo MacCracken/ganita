@@ -172,6 +172,9 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   the arithmetic with three f64s and ln, log2, exp, expm1, sin and cos before they are rounded, each with a bound that
   `scripts/oracle/wide_verify.py` holds it to ([ADR 0010](../adr/0010-the-steps-below-the-rounding-have-names.md)).
   Public functions 170 → 191. No result changes.
+- **1.6.2 — The notices of fdlibm (2027-01-01).** Toolchain unchanged at 6.8.8. The one open filing closed, nidhi's, no
+  roadmap item: Sun's notices in `src/math_advanced.cyr` and in `LICENSE-THIRD-PARTY`, which a release carries, and a CI
+  step that holds them there. No code changes.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -223,7 +226,7 @@ formats.
 release that makes it. G-6 follows in the line's later releases.
 
 - **G-20 — the workflows split by platform, and CI from release** (asked for 2026-12-29, for 1.7.0). Today
-  `ci.yml` is one job of 31 steps in a row on x86_64 Linux, so the first failure hides the rest;
+  `ci.yml` is one job of 32 steps in a row on x86_64 Linux, so the first failure hides the rest;
   `aarch64.yml` runs the suites under qemu once a week and gates nothing; riscv64, macOS and Windows are
   run by hand, and 1.6.0 and 1.6.1 went without any of their hardware; and `release.yml` runs all of `ci.yml` before
   it looks at whether the tag matches `VERSION`.
@@ -239,7 +242,7 @@ release that makes it. G-6 follows in the line's later releases.
     name for branch protection to require.
   - **`release.yml`**: the tag, `VERSION`, CHANGELOG and bundle header first, then the gate and every platform,
     then the publishing job, the only one with `contents: write`, which uploads the files the gate built and
-    checked, not a second checkout's.
+    checked, and `LICENSE-THIRD-PARTY`, not a second checkout's.
   - **Kept:** the pin as the only version source, the verified install, `contents: read` by default, no step
     lost in the move, and the assertion count of each platform checked (macOS and Windows have fewer).
   - **To settle when it starts:** which platforms gate a pull request and which only a release; where macOS x86_64
