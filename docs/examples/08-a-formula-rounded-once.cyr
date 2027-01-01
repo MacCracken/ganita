@@ -1,0 +1,173 @@
+# 08 — a formula that is rounded once: two parts, three parts, and a normal number
+#
+#   cyrius build docs/examples/08-a-formula-rounded-once.cyr /tmp/ex08 && /tmp/ex08
+#
+# THE TROUBLE. Every _cr function gives the f64 nearest to its exact value. A
+# formula made of several of them rounds several times, and its result is no
+# longer the nearest: a normal number made of ln, a root and a cosine is up to
+# 3 ulp off.
+#
+# THE ANSWER. Carry what each step rounds away beside its result. The steps of
+# src/crmath_wide.cyr (1.6.1) give a value in two f64s (_dd) or in three (_td):
+# their exact sum is the value, to far more digits than one f64 has. Work the
+# formula out in those, and round where it ends, once.
+#
+# PARTS BELONG TOGETHER. The second part is at most half a unit in the last
+# place of the first. Give a function the parts as another one returned them, or
+# set them apart first (ganita_f64_fast_two_sum, ganita_td_norm).
+#
+# Every result printed below is also CHECKED, and main returns 1 if any check
+# fails, so the CI step that runs the examples fails on a wrong answer, not only
+# on a crash.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+
+# The correctly rounded tier, and the steps below it. They need exact_sum, and
+# nothing else of ganita or of stdlib.
+include "src/exact_sum.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
+include "src/crmath_wide.cyr"
+
+# Checks that failed so far; main's exit status is 1 if this is not 0.
+var FAILED = 0;
+
+# Count a failed check and name it. Silent when ok is 1.
+fn expect(ok, what): i64 {
+    if (ok == 1) { return 0; }
+    FAILED = FAILED + 1;
+    syscall(1, 1, "  ^ FAIL: ", 10);
+    println(what);
+    return 0;
+}
+
+# The bit pattern of an f64, untyped.
+fn bits(v: f64): i64 { return load64(&v); }
+
+# A standard normal number from two draws of 32 bits, first not 0: √(−2 ln u) ·
+# cos 2πv with u = first/2^32 and v = second/2^32 (Box and Muller, 1958).
+fn normal(first, second): f64 {
+    # ln u in two parts, and −2 ln u: a product with a power of two is exact.
+    var part: f64 = 0x3DF0000000000000;                 # 2^-32
+    var h, l = ganita_f64_ln_dd(f64_from(first) * part);
+    h = -2.0 * h;
+    l = -2.0 * l;
+
+    # Its root: f64_sqrt gives the first part, and what the square of that
+    # leaves over, divided by twice the root, the second.
+    var long: f64 = f64_sqrt(h);
+    var p, q = ganita_f64_two_prod(long, long);
+    var long_rest: f64 = ((h - p) - q + l) / (2.0 * long);
+
+    # The angle, less the nearest quarter of a turn. That is exact in whole
+    # numbers; times π, in two parts, it is the rest of the angle in two parts.
+    var quarter = (second + 0x20000000) >> 30;
+    var half: f64 = 0x3E00000000000000;                 # 2^-31
+    var turn: f64 = f64_from(second - (quarter << 30)) * half;
+    var pi: f64 = 0x400921FB54442D18;
+    var pi_rest: f64 = 0x3CA1A62633145C07;
+    var x, y = ganita_f64_two_prod(turn, pi);
+    y = y + turn * pi_rest;
+
+    # cos(x + y + a quarter) is −sin(x + y), two quarters turn the sign.
+    var c: f64 = 0.0;
+    var d: f64 = 0.0;
+    if ((quarter & 1) == 0) { c, d = ganita_f64_cos_dd(x, y); } else { c, d = ganita_f64_sin_dd(-x, -y); }
+    if ((quarter & 3) >= 2) {
+        c = -c;
+        d = -d;
+    }
+
+    # (long + long_rest)·(c + d): the large product exactly, the two small ones
+    # rounded, and then the one rounding that the result meets.
+    var r, s = ganita_f64_two_prod(long, c);
+    return r + (s + (long * d + long_rest * c));
+}
+
+# The same of correctly rounded functions: each of the steps rounds.
+fn normal_of_cr(first, second): f64 {
+    var u: f64 = f64_from(first) / 4294967296.0;
+    var long: f64 = f64_sqrt(-2.0 * ganita_f64_ln_cr(u));
+    var quarter = (second + 0x20000000) >> 30;
+    var x: f64 = f64_from(second - (quarter << 30)) / 2147483648.0 * 3.141592653589793;
+    var c: f64 = if ((quarter & 1) == 0) { ganita_f64_cos_cr(x) } else { -ganita_f64_sin_cr(x) };
+    return if ((quarter & 3) >= 2) { -(long * c) } else { long * c };
+}
+
+# One pair of draws: both forms, and how far the plain one is from the nearest
+# f64, in steps.
+fn row(first, second, nearest, off): i64 {
+    var good: f64 = normal(first, second);
+    var plain: f64 = normal_of_cr(first, second);
+    var d = bits(plain) - nearest;
+    if (d < 0) { d = 0 - d; }
+    syscall(1, 1, "  ", 2);
+    fmt_hex0x(bits(good));
+    syscall(1, 1, "  the _cr functions are ", 24);
+    fmt_int(d);
+    println(" off in the last digit");
+    expect(bits(good) == nearest, "the nearest f64");
+    expect(d == off, "the plain formula's distance");
+    return 0;
+}
+
+# Print the verdict and return main's exit status: 0 only if every check passed.
+fn verdict(): i64 {
+    println("");
+    if (FAILED == 0) {
+        println("every check passed");
+        return 0;
+    }
+    fmt_int(FAILED);
+    println(" check(s) FAILED");
+    return 1;
+}
+
+# Runs the three examples.
+fn main(): i64 {
+    alloc_init();
+
+    # --- what a product loses ---------------------------------------------------
+    # 0.1 · 0.1 rounds. The second part is what it lost: p + e is the product of
+    # the two f64s to the last bit.
+    var p, e = ganita_f64_two_prod(0.1, 0.1);
+    println("0.1 * 0.1 in two parts");
+    syscall(1, 1, "  ", 2); fmt_hex0x(bits(p)); syscall(1, 1, " + ", 3); fmt_hex0x(bits(e)); println("");
+    expect(bits(p) == 0x3F847AE147AE147C, "the product, rounded");
+    expect(bits(e) == 0xBC2EB851EB851EB8, "and what that lost");
+
+    # --- there and back -----------------------------------------------------------
+    # e^(ln 10) with a logarithm that is rounded is not 10 any more. In three
+    # parts it is, when it is read.
+    var once: f64 = ganita_f64_exp_cr(ganita_f64_ln_cr(10.0));
+    var a, b, c = ganita_f64_ln_td(10.0);
+    var h, m, l = ganita_f64_exp_td(a, b, c);
+    var back: f64 = ganita_f64_sum3_cr(h, m, l);
+    println("");
+    println("e^(ln 10)");
+    syscall(1, 1, "  rounded twice  ", 17); fmt_float(once, 16); println("");
+    syscall(1, 1, "  in three parts ", 17); fmt_float(back, 16); println("");
+    expect(bits(once) == 0x4024000000000001, "one step above 10");
+    expect(back == 10.0, "exactly 10");
+
+    # --- a formula --------------------------------------------------------------
+    println("");
+    println("normal numbers from two draws of 32 bits");
+    row(3305234114, 3106388303, 0xBFBEFB6A99F70D27, 2);
+    row(3116472233, 1277954833, 0xBFCE2C70A8684A94, 2);
+    row(3185564027, 2748039862, 0xBFDF9417DD58A6F2, 2);
+    row(4212414301, 863703364, 0x3FAE827E444E2A58, 2);
+    # its exact value lies 7·10^-8 of a step from the middle between two f64s
+    row(3206690202, 285212615, 0x3FE65D3FA6BFB907, 1);
+
+    return verdict();
+}
+
+var r = main();
+syscall(SYS_EXIT, r);

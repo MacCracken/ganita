@@ -186,7 +186,7 @@ fn ganita_f64_ln_dd(x: f64): (f64, f64) {
     return (s, lo - (s - hi));
 }
 
-# ln x in three parts, within 2^-135 of |ln x|. Special values as ganita_f64_ln_dd's. About 50 times its cost.
+# ln x in three parts, within 2^-135 of |ln x|. Special values as ganita_f64_ln_dd's. It takes 50 to 80 times as long.
 #must_use
 fn ganita_f64_ln_td(x: f64): (f64, f64, f64) {
     var v, special = _gcr_ln_special(x);

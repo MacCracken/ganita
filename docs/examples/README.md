@@ -24,16 +24,18 @@ cyrius build docs/examples/01-matrix-basics.cyr /tmp/ex01 && /tmp/ex01
 | 05 | [`05-f32-tier.cyr`](05-f32-tier.cyr) | the single-precision bit-pattern contract, one rounding per call, the sign-magnitude trap, half-to-even rounding, lerp's three roundings |
 | 06 | [`06-correctly-rounded-and-allocation-free.cyr`](06-correctly-rounded-and-allocation-free.cyr) | the correctly rounded `_cr` tier in f64 and f32, called untyped and typed; exact `fmod`; `tanh_fast`; `inv_into` with held scratch and in-place `lu_solve`, and (1.5.0) `eigen_sym_into` and `mul_into`, with the heap measured |
 | 07 | [`07-exact-running-sums.cyr`](07-exact-running-sums.cyr) | a clock, a blend and a distance kept in exact sums (1.6.0), beside the plain f64 and f32 loops that drift; comparing the sum and not what it reads as |
+| 08 | [`08-a-formula-rounded-once.cyr`](08-a-formula-rounded-once.cyr) | a number in two and in three f64s (1.6.1): what a product loses, e^(ln 10) there and back, and a normal number that is rounded once, beside the same formula made of `_cr` functions |
 
 ## Three things every example does, that your code should too
 
 **Carry your own includes.** Each example names every file it uses: the stdlib leaves,
 then the ganita modules it needs, in `cyrius.cyml`'s `[lib].modules` order — matrix,
-linalg, math_advanced, math_f32, crmath_data, crmath, crmath_api, and `_compat` last for
-the deprecated aliases. The compiler is single pass, so a module follows the ones it
-calls: linalg calls into matrix, and math_f32 widens onto math_advanced. The three
-crmath modules are the correctly rounded tier; they need nothing else in ganita and no
-stdlib leaf, and only the `_cr` names and `tanh_fast` need them. A complete list matters
+linalg, math_advanced, math_f32, exact_sum, crmath_data, crmath, crmath_api, crmath_wide, and
+`_compat` last for the deprecated aliases. The compiler is single pass, so a module follows the ones it
+calls: linalg calls into matrix, and math_f32 widens onto math_advanced. crmath_data,
+crmath and crmath_api are the correctly rounded tier; they need nothing else in ganita and no
+stdlib leaf, and only the `_cr` names, `tanh_fast` and crmath_wide need them. crmath_wide
+needs exact_sum too. A complete list matters
 because inside this repo `cyrius build` also prepends `cyrius.cyml`'s `[deps].stdlib`,
 even to a file with includes of its own, which hides a missing stdlib include until the
 file is built somewhere else. `cyrius build --no-deps` compiles with the file's own list
@@ -116,6 +118,11 @@ arithmetic does. See [ADR 0004](../adr/0004-non-finite-input.md).
   arithmetic on it is binary64 (`y + 1` leaves y as it is), so integer work on the
   pattern starts from `load64(&y)`. `ganita_f64_tanh_fast` is untyped; `ganita_f32_tanh_fast`
   is typed like the others from 1.6.0 (it read a typed `f64` by its low 32 bits before).
+- **A number in parts is the sum of its parts** (1.6.1), the largest first, each at most half a
+  unit in the last place of the one before it. The functions that end in `_dd` and `_td` return it so
+  and take it so; the first part alone is the number only to an f64's digits.
+  `ganita_f64_sum3_cr` rounds the whole of it. A NaN among the parts means that there is no number,
+  and it need not be the first.
 - **An exact sum's `_cmp` answers -1, 0 or 1, and -2 for a NaN** (1.6.0), so `< 0` is not its
   failure test: ask `>= 0` for "is it reached". Its other functions return `0`, or `-2` for an
   infinity or a NaN, which changes nothing. A local sum is not zeroed: clear it first.

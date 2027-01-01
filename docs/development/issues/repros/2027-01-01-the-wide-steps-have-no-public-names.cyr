@@ -10,10 +10,13 @@
 #   ./build/wide-steps; echo "exit=$?"
 #
 # Exit 1 while a row is more than 1 ulp off; exit 0 once normal() can be written with public names so that none is.
+#
+# RESOLVED in 1.6.1: normal() is written with the public steps now, and gives the nearest f64 in every row (exit 0).
+# normal_as_filed() is the filing's, with the correctly rounded functions: it is printed beside it, and not judged.
 include "dist/ganita.cyr"
 
-# The normal number of two draws, by public names.
-fn normal(first, second): f64 {
+# The normal number of two draws, by public names, as it was filed.
+fn normal_as_filed(first, second): f64 {
     var part: f64 = 0x3DF0000000000000;                    # 2^-32
     var half: f64 = 0x3E00000000000000;                    # 2^-31
     var pi: f64 = 0x400921FB54442D18;
@@ -27,17 +30,52 @@ fn normal(first, second): f64 {
     return long * c;
 }
 
-# Prints one row. Returns 1 when it is within 1 ulp.
-fn row(first, second, nearest): i64 {
-    var x: f64 = normal(first, second);
+# The same with the steps of 1.6.1: two parts all the way, and one rounding at the end.
+fn normal(first, second): f64 {
+    var part: f64 = 0x3DF0000000000000;                    # 2^-32
+    var half: f64 = 0x3E00000000000000;                    # 2^-31
+    var pi: f64 = 0x400921FB54442D18;
+    var pi_rest: f64 = 0x3CA1A62633145C07;
+    var h, l = ganita_f64_ln_dd(f64_from(first) * part);
+    h = -2.0 * h;                                          # exact
+    l = -2.0 * l;
+    var long: f64 = f64_sqrt(h);                           # and one step of Newton's for the rest of it
+    var p, q = ganita_f64_two_prod(long, long);
+    var long_rest: f64 = ((h - p) - q + l) / (2.0 * long);
+    var quarter = (second + 0x20000000) >> 30;             # the nearest quarter of a turn; what is left is exact
+    var turn: f64 = f64_from(second - (quarter << 30)) * half;
+    var x, y = ganita_f64_two_prod(turn, pi);
+    y = y + turn * pi_rest;
+    var c: f64 = 0.0;
+    var d: f64 = 0.0;
+    if ((quarter & 1) == 0) { c, d = ganita_f64_cos_dd(x, y); } else { c, d = ganita_f64_sin_dd(-x, -y); }
+    if ((quarter & 3) >= 2) {
+        c = -c;
+        d = -d;
+    }
+    var r, s = ganita_f64_two_prod(long, c);
+    return r + (s + (long * d + long_rest * c));
+}
+
+# How far x is from nearest, in the last digit.
+fn steps(x: f64, nearest): i64 {
     var off = load64(&x) - nearest;
     if (off < 0) { off = 0 - off; }
+    return off;
+}
+
+# Prints one row. Returns 1 when normal() is within 1 ulp.
+fn row(first, second, nearest): i64 {
+    var x: f64 = normal(first, second);
+    var off = steps(x, nearest);
     fmt_hex0x(load64(&x));
     sys_write(1, " for ", 5);
     fmt_hex0x(nearest);
     sys_write(1, ", ", 2);
     fmt_int(off);
-    println(" off in the last digit");
+    sys_write(1, " off in the last digit; as filed ", 33);
+    fmt_int(steps(normal_as_filed(first, second), nearest));
+    println("");
     return off <= 1;
 }
 

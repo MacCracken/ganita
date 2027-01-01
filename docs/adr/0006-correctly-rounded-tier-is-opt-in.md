@@ -1,6 +1,6 @@
 # 0006 — The correctly rounded tier is opt-in `_cr` names, vendored from sibling tags
 
-**Status**: Accepted (amended at 1.3.1, 1.5.1, 1.5.2 and 1.6.0, see the end)
+**Status**: Accepted (amended at 1.3.1, 1.5.1, 1.5.2, 1.6.0 and 1.6.1, see the end)
 **Date**: 2026-12-07
 **Version**: 1.3.0
 
@@ -185,3 +185,13 @@ untyped.
 - **`ganita_f32_tanh_fast` is typed** (roadmap G-13): `x: f32`, as every binary32 function of the tier, so the
   "untyped" sentence of *Typed signatures* above holds for `ganita_f64_tanh_fast` alone.
   [ADR 0007](0007-tanh-fast-is-opt-in.md)'s 1.6.0 amendment has what changes for a caller.
+
+## Amended at 1.6.1
+
+- **Some kernels carry a public promise of their own** ([ADR 0010](0010-the-steps-below-the-rounding-have-names.md)).
+  `src/crmath_wide.cyr` gives names to the sums and products without error, the arithmetic in three parts and the
+  logarithm, the exponential, the sine and the cosine before they are rounded. So a new tag of a sibling has to pass
+  `scripts/oracle/wide_verify.py` beside `cr_verify.py`: a kernel can keep its rounded results and lose a bound.
+- **The roots of the vendoring script are all the names that ganita's own files read**, constants too, and `--check`
+  holds the list to that, with or without the siblings. Before, some were vendored only because another kernel needed
+  them, and a new tag could have dropped one. The generated files did not change.

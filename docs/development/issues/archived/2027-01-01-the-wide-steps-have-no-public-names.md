@@ -1,7 +1,29 @@
 # The steps with two and three f64s below the correctly rounded tier have no public names
 
-**Status:** 🟡 **OPEN** (feature request). Verified 2027-01-01 against ganita 1.6.0's `dist/ganita.cyr`, built with cyrius 6.7.24 on x86_64. The repro exits 1.
-**Placement:** unplaced.
+**Status:** ✅ **RESOLVED in 1.6.1.** `src/crmath_wide.cyr` has 21 public names for the three groups of the *Ask* below
+([ADR 0010](../../../adr/0010-the-steps-below-the-rounding-have-names.md)). With them the repro's formula gives the nearest
+f64 in every row, and in 1,000,000 of 1,000,000 random draws. For whoever converts:
+
+| Private name | Public name | What differs |
+|---|---|---|
+| `_gcr_two_sum`, `_gcr_fast_two_sum`, `_gcr_two_prod` | `ganita_f64_two_sum`, `_fast_two_sum`, `_two_prod` | nothing |
+| `_gcr_td_norm`, `_gcr_td_add`, `_gcr_td_mul` | `ganita_td_norm`, `_add`, `_mul` | nothing |
+| `_gcr_td_add_d`, `_gcr_td_mul_d` | `ganita_td_add_f64`, `_mul_f64` | nothing |
+| `_gcr_td_div`, `_gcr_td_sqrt` | `ganita_td_div`, `ganita_td_sqrt` | three values, not three words in memory; the root of 0 is 0 |
+| `_gcr_rn3` | `ganita_f64_sum3_cr` | right for an infinity and past the largest f64 too, where the kernel gives a NaN |
+| `_gcr_ro_sum` | `ganita_f64_sum2_odd` | right for an infinity, and with the largest f64 on either side |
+| `_gcr_ln_core` | `ganita_f64_ln_dd` | takes x, not its bits; two parts set apart, and no third value: the bound is in the comment |
+| `_gcr_sc_eval` | `ganita_f64_sin_dd`, `ganita_f64_cos_dd` | take the angle of any size, not one that is reduced; no quarter: cos(x + π/2) is −sin x |
+| `_gcr_ln_acc_td`, `_gcr_log2_split` | `ganita_f64_ln_td`, `ganita_f64_log2_td` | three values; the special values of `ln_cr` and `log2_cr` |
+| `_gcr_sc_reduce_acc` and then `_gcr_sc_acc_td` | `ganita_f64_sincos_td` | one call, sine and cosine, six words |
+| `_gcr_exp_core`, `_gcr_exp_acc_core` | `ganita_f64_exp_dd`, `ganita_f64_exp_td` | the power of two is in the parts |
+| `_gcr_expm1_td` | `ganita_f64_expm1_td` | three values; right over the whole range, where the kernel is wrong below −708.4 |
+
+The private names stay as they are in this release, so nobody has to move on its day. What is promised is the bound, the
+special values and the same bits on every target, not the bits of a later release. Regression: `tests/crmath_wide.tcyr`
+and `scripts/oracle/wide_verify.py`. The repro keeps the filed formula beside the new one.
+**Originally:** 🟡 OPEN (feature request). Verified 2027-01-01 against ganita 1.6.0's `dist/ganita.cyr`, built with cyrius 6.7.24 on x86_64. The repro exited 1.
+**Placement:** 1.6.1, with cyrius 6.8.9.
 **Discovered:** 2027-01-01, by joshua's Rust → Cyrius port (phase 1.1), for random numbers with a normal distribution. kiran has the same row in its plan since its phase 5.2 (L17).
 **Reporter:** joshua 1.0.0 port (`joshua/docs/development/joshua-port-plan.md` §7, K8).
 **Severity:** Low. No result of ganita's is wrong. Three libraries call private names, and a release may rename those; their builds would then fail.
@@ -32,7 +54,7 @@ The five that joshua calls are the same text in 1.5.1 and 1.6.0.
 
 ## Reproduction
 
-[`repros/2027-01-01-the-wide-steps-have-no-public-names.cyr`](repros/2027-01-01-the-wide-steps-have-no-public-names.cyr), from the ganita root:
+[`repros/2027-01-01-the-wide-steps-have-no-public-names.cyr`](../repros/2027-01-01-the-wide-steps-have-no-public-names.cyr), from the ganita root:
 
 ```sh
 cyrius build docs/development/issues/repros/2027-01-01-the-wide-steps-have-no-public-names.cyr build/wide-steps

@@ -39,8 +39,9 @@ Concretely:
     success).
   - A **flat** array — `out_piv`, `b`, `out_x`, `out_vals`, `out_sigma`, the `scratch` of
     every `_into` form (sized by its `_scratch_bytes` function, 1.5.0), the `data` of
-    `ganita_mat_from` / `ganita_mat_set_row` / `ganita_mat_set_col`, and
-    `ganita_mat_dot`'s arrays — carries no length. ganita writes or reads the number of
+    `ganita_mat_from` / `ganita_mat_set_row` / `ganita_mat_set_col`,
+    `ganita_mat_dot`'s arrays, and the six words of `ganita_f64_sincos_td`'s `out` (1.6.1) —
+    carries no length. ganita writes or reads the number of
     elements its doc comment states and cannot tell whether the buffer is that large:
     **the caller guarantees the length**.
   - An **exact running sum** (1.6.0) is a struct, or any memory of the struct's size
