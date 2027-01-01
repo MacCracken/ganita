@@ -1,6 +1,18 @@
 # The notice of fdlibm is missing
 
-**Status:** 🟡 **OPEN** — a condition of a license, no wrong value. Read in 1.6.1's `src/`, 2027-01-01.
+**Status:** ✅ **RESOLVED in 1.6.2.** Sun's notices stand in `src/math_advanced.cyr`, above the expm1 and log1p kernels,
+the pow core, the tangent and fmod, and so in `dist/ganita.cyr`. `LICENSE-THIRD-PARTY` has them too, and a release carries
+it. `scripts/notice_check.py` holds the three to one text, in CI. What the sources said, read again that day:
+- Each of the twelve files of the table has its own form, and each stands as its file has it. `k_tan.c` is not
+  `e_pow.c`'s, as *The text* below has it: its first line is "Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved."
+- "SunSoft" is in `e_sinh.c`, `e_cosh.c`, `e_acosh.c`, `e_atanh.c` and `e_fmod.c`, "SunPro" in `s_expm1.c`, `s_log1p.c`,
+  `s_tanh.c`, `s_asinh.c` and `s_tan.c`.
+- Cephes: the six coefficients are those of `tanh.c`, release 2.8. Netlib's readme says "What you see here may be used
+  freely but it comes with no support or guarantee.", and names no notice to keep. `LICENSE-THIRD-PARTY` says so.
+- Nothing else in `src/` is taken from others: the tables of the correctly rounded tier are values worked out with MPFR,
+  and what is named there and in linalg (CORE-MATH, LAPACK, papers) is a method.
+
+**Originally:** 🟡 OPEN — a condition of a license, no wrong value. Read in 1.6.1's `src/`, 2027-01-01.
 **Filed:** 2027-01-01, from nidhi 2.3.2, which holds ganita through its libraries.
 **Severity:** Low
 **Affects:** 1.2.8 to 1.6.1, and `lib/ganita.cyr` of cyrius
