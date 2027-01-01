@@ -190,6 +190,21 @@ jobs:
             echo "::error::test build emitted compiler warnings"; exit 1
           fi
 
+      # The same suites in the optimized build (cyrius 6.8.8, 1.6.1): a program that
+      # asks for it with `cyrius build --release` gets ganita's functions written a
+      # second time, with their values in registers. Same rows, same bits.
+      - name: Test — optimized build
+        run: |
+          set -euo pipefail
+          export CYRIUS_RELEASE=1
+          if ! out=$(cyrius test 2>&1); then
+            printf '%s\n' "$out"; echo "::error::tests failed in the optimized build"; exit 1; fi
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+            echo "::error::optimized test build emitted compiler warnings"; exit 1
+          fi
+          cyrius fuzz
+
       # The same suites with every alloc() redzoned (CYRIUS_POISON): a heap write
       # one word past a block fails with exit 86 even when it changes no result
       # the suites assert (lu writing piv[n] passes the plain run). assert_summary()
@@ -317,16 +332,20 @@ jobs:
       # in ganita and no stdlib leaf (docs/adr/0006). `cyrius test` compiles it
       # standalone since 1.3.2 ([build] test_standalone); this step (1.3.1) also
       # builds it with --no-deps, where its own list is all there is, and runs it.
-      - name: Correctly rounded tier — tests/crmath.tcyr builds from its own includes
+      # From 1.6.1 tests/crmath_wide.tcyr too: crmath_wide needs those three and
+      # exact_sum (docs/adr/0010).
+      - name: Correctly rounded tier — its suites build from their own includes
         run: |
           set -euo pipefail
-          bin="${RUNNER_TEMP}/crmath_no_deps"
-          out=$(cyrius build --no-deps tests/crmath.tcyr "$bin" 2>&1) || {
-            printf '%s\n' "$out"; echo "::error::tests/crmath.tcyr needs more than its own includes"; exit 1; }
-          if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
-            printf '%s\n' "$out" | grep -E "$WARN_RE"; echo "::error::crmath build emitted compiler warnings"; exit 1
-          fi
-          "$bin" > /dev/null
+          for t in crmath crmath_wide; do
+            bin="${RUNNER_TEMP}/${t}_no_deps"
+            out=$(cyrius build --no-deps "tests/$t.tcyr" "$bin" 2>&1) || {
+              printf '%s\n' "$out"; echo "::error::tests/$t.tcyr needs more than its own includes"; exit 1; }
+            if printf '%s\n' "$out" | grep -Eq "$WARN_RE"; then
+              printf '%s\n' "$out" | grep -E "$WARN_RE"; echo "::error::$t build emitted compiler warnings"; exit 1
+            fi
+            "$bin" > /dev/null
+          done
 
       # Documentation that is VERIFIED rather than asserted. Every file in
       # docs/examples/ is a real program against the real API, so an example
@@ -388,7 +407,7 @@ jobs:
           set -euo pipefail
           python3 -I -B scripts/oracle/sum_verify.py --calls 200000 --targets elf --work "${RUNNER_TEMP}/sum-verify"
 
-      # The two generated sources must be what their generators write.
+      # The generated sources must be what their generators write.
       # tests/crmath.tcyr is regenerated from MPFR (libmpfr, through ctypes;
       # ubuntu runners carry it with gcc, installed here if not) and compared
       # with the committed file, the MPFR version its header names masked: a
@@ -396,7 +415,8 @@ jobs:
       # image with another MPFR is not a stale file. src/crmath.cyr and
       # src/crmath_data.cyr are checked against the sha256 record
       # scripts/vendor_crmath.py keeps (the sibling repos it vendors from are
-      # not checked out here, so it does not re-read their tags).
+      # not checked out here, so it does not re-read their tags). The reference rows
+      # of tests/crmath_wide.tcyr are scripts/oracle/wide_verify.py's (1.6.1).
       - name: Generated files are current (MPFR oracle, crmath vendor record)
         run: |
           set -euo pipefail
@@ -405,6 +425,16 @@ jobs:
           python3 -I -B scripts/oracle/mpfr_ref.py
           python3 -I -B scripts/oracle/gen_crmath_tests.py . --check
           python3 -I -B scripts/vendor_crmath.py . --check
+          python3 -I -B scripts/oracle/wide_verify.py --rows --check
+
+      # The steps with two and three f64s (1.6.1) against whole numbers of any length and MPFR: 200,000 calls, each
+      # held to the bound that its doc comment states, in the plain and in the optimized build, which must agree bit
+      # for bit; about 10 s. It needs the libmpfr of the step above. The full run (a million calls, aarch64 too) is the
+      # script's default.
+      - name: Steps with two and three f64s against what their comments promise
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/oracle/wide_verify.py --calls 200000 --targets elf,release --work "${RUNNER_TEMP}/wide-verify"
 
       # The project sweep: fmt, lint and docs over src/ AND tests/ (the Lint step
       # above covers src/ only), then the tests and benches once more.

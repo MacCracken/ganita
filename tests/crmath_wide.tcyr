@@ -1,0 +1,1099 @@
+# crmath_wide.tcyr — the steps with two and three f64s (src/crmath_wide.cyr), held to what their comments promise.
+#
+# An error is measured here in a GanitaSum64, which loses nothing: a product of two f64s goes in as one number taken a
+# whole number of times. So "within 2^-153 of |a·b|" is asked of the exact difference, on every target, and nothing of
+# the code under test measures itself. What a logarithm, an exponential, a sine or a cosine must be comes from MPFR, in
+# four f64s, with the error that its comment allows (CW_ROWS, written by scripts/oracle/wide_verify.py --rows, which
+# also holds every function to its bound over its whole range). The special values are written by hand, from the
+# comments. Each guard of the module has rows that end in a wrong number, or in a crash, without it.
+#
+# Its own includes, as tests/crmath.tcyr: it builds with `cyrius build --no-deps` too.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/assert.cyr"
+include "src/exact_sum.cyr"
+include "src/crmath_data.cyr"
+include "src/crmath.cyr"
+include "src/crmath_api.cyr"
+include "src/crmath_wide.cyr"
+
+const CW_INF = 0x7FF0000000000000;
+const CW_NINF = 0xFFF0000000000000;
+const CW_ANY_NAN = 0x7FF8000000000000;         # in a wanted word: any NaN
+const CW_MAX = 0x7FEFFFFFFFFFFFFF;
+const CW_NMAX = 0xFFEFFFFFFFFFFFFF;
+const CW_ONE = 0x3FF0000000000000;
+const CW_NZERO = 0x8000000000000000;
+const CW_SNAN = 0x7FF0000000000ABC;            # a signalling NaN, and it quieted
+const CW_QSNAN = 0x7FF8000000000ABC;
+
+# An f64 from its bits, and its bits.
+fn cw_f(w): f64 {
+    var r: f64 = w;
+    return r;
+}
+fn cw_b(x: f64): i64 { return load64(&x); }
+
+# 1 when the word got is the one wanted; CW_ANY_NAN stands for every NaN.
+fn cw_same(got, want): i64 {
+    if (got == want) { return 1; }
+    return want == CW_ANY_NAN && (got & 0x7FFFFFFFFFFFFFFF) > CW_INF;
+}
+
+# One assertion on n words at p; on a failure what came and what was wanted.
+fn cw_words(p, n, w0, w1, w2, what): i64 {
+    var want: i64[3];
+    want[0] = w0;
+    want[1] = w1;
+    want[2] = w2;
+    var ok = 1;
+    for (var i = 0; i < n; i += 1) { ok = ok & cw_same(load64(p + i * 8), want[i]); }
+    assert(ok, what);
+    if (ok == 1) { return 0; }
+    for (var j = 0; j < n; j += 1) {
+        print("    got ", 8);
+        fmt_hex0x(load64(p + j * 8));
+        print(" want ", 6);
+        fmt_hex0x(want[j]);
+        println("");
+    }
+    return 0;
+}
+fn cw_1(a: f64, w0, what): i64 { return cw_words(&a, 1, w0, 0, 0, what); }
+fn cw_2(a: f64, b: f64, w0, w1, what): i64 {
+    var g: f64[2];
+    g[0] = a;
+    g[1] = b;
+    return cw_words(&g, 2, w0, w1, 0, what);
+}
+fn cw_3(a: f64, b: f64, c: f64, w0, w1, w2, what): i64 {
+    var g: f64[3];
+    g[0] = a;
+    g[1] = b;
+    g[2] = c;
+    return cw_words(&g, 3, w0, w1, w2, what);
+}
+
+# The next 64 bits of a fixed stream (splitmix64).
+var CW_SEED = 20270101;
+fn cw_rnd(): i64 {
+    CW_SEED = CW_SEED + 0x9E3779B97F4A7C15;
+    var z = CW_SEED;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+# ±1.m · 2^e with e from lo to hi; every fourth m is all ones, or one bit, to make carries and ties.
+fn cw_num(lo, hi): f64 {
+    var m = cw_rnd() & 0xFFFFFFFFFFFFF;
+    var k = cw_rnd();
+    if ((k & 7) == 0) { m = 0xFFFFFFFFFFFFF; }
+    if ((k & 7) == 1) { m = 1 << (m % 52); }
+    var e = 1023 + lo + ((k >> 8) & 0xFFFFFF) % (hi - lo + 1);
+    return cw_f((k & 0x8000000000000000) | e << 52 | m);
+}
+
+# A number in three parts at out[0..2]: each part at most half a unit of the one before it, and often just that.
+fn cw_parts(lo, hi, out: *f64): i64 {
+    var h: f64 = cw_num(lo, hi);
+    var half: f64 = cw_f((cw_b(h) & 0x7FF0000000000000) - (53 << 52));      # half a unit in the last place of h
+    var m: f64 = half * cw_num(0 - 20, 0 - 1);
+    if ((cw_rnd() & 3) == 0) { m = -half; }
+    var s, t = ganita_f64_two_sum(h, m);
+    half = cw_f((cw_b(t) & 0x7FF0000000000000) - (53 << 52));
+    out[0] = s;
+    out[1] = t;
+    out[2] = half * cw_num(0 - 20, 0 - 1);
+    return 0;
+}
+
+# Takes a·b from s, exactly, for |a|, |b| and what is in s far from both ends of the range: b is a whole number n of
+# 2^k, and n times a·2^k goes in as it is.
+fn cw_take_product(s: *GanitaSum64, a: f64, b: f64): i64 {
+    if (a == 0.0 || b == 0.0) { return 0; }
+    var w = cw_b(b);
+    var n = (w & 0xFFFFFFFFFFFFF) | 0x10000000000000;
+    if (w < 0) { n = 0 - n; }
+    var k = ((w >> 52) & 0x7FF) - 1075;
+    var up: f64 = cw_f((k + 1023) << 52);
+    return ganita_sum64_add_times(s, a * up, 0 - n);
+}
+
+# 1 when what is in s is at most `allow` in size.
+fn cw_within(s: *GanitaSum64, allow: f64): i64 {
+    return ganita_sum64_cmp(s, allow) <= 0 && ganita_sum64_cmp(s, -allow) >= 0;
+}
+
+# ================================================================
+# Without error
+# ================================================================
+
+fn cw_exact_steps(): i64 {
+    var s: GanitaSum64;
+    var bad_sum = 0;
+    var bad_fast = 0;
+    var bad_prod = 0;
+    var bad_norm = 0;
+    for (var i = 0; i < 2000; i += 1) {
+        var a: f64 = cw_num(0 - 200, 200);
+        var b: f64 = cw_num(0 - 200, 200);
+        if ((i & 1) == 0) { b = a * cw_num(0 - 60, 3); }
+        var h, e = ganita_f64_two_sum(a, b);
+        ganita_sum64_clear(&s);
+        ganita_sum64_add(&s, a);
+        ganita_sum64_add(&s, b);
+        if (cw_b(ganita_sum64_f64(&s)) != cw_b(h)) { bad_sum += 1; }
+        ganita_sum64_sub(&s, h);
+        ganita_sum64_sub(&s, e);
+        if (ganita_sum64_cmp(&s, 0.0) != 0) { bad_sum += 1; }
+        if (f64_abs(a) < f64_abs(b)) {
+            var t: f64 = a;
+            a = b;
+            b = t;
+        }
+        var fh, fe = ganita_f64_fast_two_sum(a, b);
+        if (cw_b(fh) != cw_b(h) || cw_b(fe) != cw_b(e)) { bad_fast += 1; }
+        var p, q = ganita_f64_two_prod(a, b);
+        ganita_sum64_clear(&s);
+        ganita_sum64_add(&s, p);
+        ganita_sum64_add(&s, q);
+        cw_take_product(&s, a, b);
+        if (ganita_sum64_cmp(&s, 0.0) != 0) { bad_prod += 1; }
+        var c: f64 = a * cw_num(0 - 110, 3);
+        var n0, n1, n2 = ganita_td_norm(c, a, b);
+        ganita_sum64_clear(&s);
+        ganita_sum64_add(&s, a);
+        ganita_sum64_add(&s, b);
+        ganita_sum64_add(&s, c);
+        if (cw_b(ganita_sum64_f64(&s)) != cw_b(ganita_f64_sum3_cr(n0, n1, n2))) { bad_norm += 1; }
+        ganita_sum64_sub(&s, n0);
+        ganita_sum64_sub(&s, n1);
+        ganita_sum64_sub(&s, n2);
+        if (ganita_sum64_cmp(&s, 0.0) != 0) { bad_norm += 1; }
+        if (f64_abs(n1) > f64_abs(n0) * cw_f(0x3CA0000000000001)) { bad_norm += 1; }
+    }
+    assert_eq(bad_sum, 0, "two_sum: s is a + b rounded and s + e is a + b");
+    assert_eq(bad_fast, 0, "fast_two_sum: two_sum's bits when |a| >= |b|");
+    assert_eq(bad_prod, 0, "two_prod: p + e is a·b");
+    assert_eq(bad_norm, 0, "td_norm: the same sum, set apart");
+
+    # The edges that the comments name.
+    var h1, e1 = ganita_f64_two_sum(cw_f(5), cw_f(0x8000000000000003));
+    cw_2(h1, e1, 2, 0, "two_sum: subnormal");
+    h1, e1 = ganita_f64_two_sum(cw_f(CW_MAX), cw_f(0xFCA8000000000000));
+    cw_2(h1, e1, 0x7FEFFFFFFFFFFFFE, 0xFC90000000000000, "two_sum: DBL_MAX first");
+    h1, e1 = ganita_f64_two_sum(cw_f(0xFCA8000000000000), cw_f(CW_MAX));
+    cw_2(h1, e1, 0x7FEFFFFFFFFFFFFE, CW_ANY_NAN, "two_sum: DBL_MAX second, its one hole");
+    h1, e1 = ganita_f64_two_sum(cw_f(CW_MAX), cw_f(CW_MAX));
+    cw_2(h1, e1, CW_INF, CW_ANY_NAN, "two_sum: past the largest f64");
+    h1, e1 = ganita_f64_fast_two_sum(1.0, cw_f(0x3C90000000000000));
+    cw_2(h1, e1, CW_ONE, 0x3C90000000000000, "fast_two_sum: 1 + 2^-54");
+    h1, e1 = ganita_f64_fast_two_sum(0.0, 3.0);
+    cw_2(h1, e1, 0x4008000000000000, 0, "fast_two_sum: a = 0");
+    h1, e1 = ganita_f64_two_prod(cw_f(0x7E2FFFFFFFFFFFFF), cw_f(0x0010000000000001));
+    cw_2(h1, e1, 0x3E50000000000000, 0x3AFFFFFFFFFFFFFE, "two_prod: a factor just below 2^996");
+    h1, e1 = ganita_f64_two_prod(cw_f(0x7E40000000000000), 0.5);
+    cw_2(h1, e1, 0x7E30000000000000, CW_ANY_NAN, "two_prod: a factor of 2^997");
+    h1, e1 = ganita_f64_two_prod(cw_f(0x5FF0000000000001), cw_f(0xDFE0000000000001));
+    cw_2(h1, e1, 0xFFE0000000000002, 0xF960000000000000, "two_prod: a product past 2^1023, still right");
+    h1, e1 = ganita_f64_two_prod(cw_f(0x5FEFFFFFFFFFFFFF), cw_f(0x5FEFFFFFFFFFFFFF));
+    cw_2(h1, e1, 0x7FEFFFFFFFFFFFFE, CW_INF, "two_prod: a product just below 2^1024");
+    h1, e1 = ganita_f64_two_prod(-5.0, 0.0);
+    cw_2(h1, e1, CW_NZERO, 0, "two_prod: a zero");
+    h1, e1 = ganita_f64_two_prod(cw_f(CW_INF), 1.0);
+    cw_2(h1, e1, CW_INF, CW_ANY_NAN, "two_prod: an infinity");
+    return 0;
+}
+
+# a, b, c and the f64 nearest to their sum.
+const CW_SUM3_COUNT = 32;
+var CW_SUM3: i64[128] = {
+    # ties, and what lies just beside them
+    CW_ONE, 0x3CA0000000000000, 0, CW_ONE,
+    CW_ONE, 0x3CA0000000000000, 1, 0x3FF0000000000001,
+    CW_ONE, 0x3CA0000000000000, 0x8000000000000001, CW_ONE,
+    0x3FF0000000000001, 0x3CA0000000000000, 0, 0x3FF0000000000002,
+    0x3FF0000000000001, 0x3CA0000000000000, 0xB950000000000000, 0x3FF0000000000001,
+    0x3CA0000000000000, 0x3950000000000000, CW_ONE, 0x3FF0000000000001,
+    1, 2, 0x8000000000000007, 0x8000000000000004,
+    # a partial sum past the largest f64, and a sum that is there itself
+    CW_MAX, CW_MAX, CW_NMAX, CW_MAX,
+    CW_NMAX, CW_MAX, CW_MAX, CW_MAX,
+    CW_NMAX, CW_NMAX, CW_MAX, CW_NMAX,
+    CW_MAX, 0x7C90000000000000, 0, CW_INF,
+    CW_MAX, 0x7C90000000000000, 0x8000000000000001, CW_MAX,
+    CW_MAX, 0x7C80000000000000, 0x7C80000000000000, CW_INF,
+    CW_NMAX, 0xFC80000000000000, 0xFC7FFFFFFFFFFFFF, CW_NMAX,
+    CW_MAX, CW_NMAX, 1, 1,
+    # infinities: no sum of two finite numbers may stand in for one
+    CW_INF, CW_ONE, CW_ONE, CW_INF,
+    CW_ONE, CW_NINF, CW_ONE, CW_NINF,
+    CW_ONE, CW_ONE, CW_INF, CW_INF,
+    CW_NMAX, CW_NMAX, CW_INF, CW_INF,
+    CW_MAX, CW_MAX, CW_NINF, CW_NINF,
+    CW_INF, CW_NMAX, CW_NMAX, CW_INF,
+    CW_MAX, CW_NINF, CW_MAX, CW_NINF,
+    CW_INF, CW_INF, CW_INF, CW_INF,
+    CW_INF, CW_NINF, CW_ONE, 0x7FF8000000000000,
+    CW_NINF, CW_MAX, CW_INF, 0x7FF8000000000000,
+    # the first NaN, quieted
+    CW_SNAN, CW_ONE, CW_ONE, CW_QSNAN,
+    CW_ONE, CW_SNAN, 0x7FF8000000000123, CW_QSNAN,
+    CW_INF, CW_NINF, 0xFFF0000000000123, 0xFFF8000000000123,
+    0x7FF8000000000123, CW_SNAN, CW_INF, 0x7FF8000000000123,
+    # a sum of 0 is +0
+    CW_NZERO, CW_NZERO, CW_NZERO, 0,
+    CW_ONE, 0xBFF0000000000000, CW_NZERO, 0,
+    CW_NZERO, 0, CW_NZERO, 0,
+};
+
+fn cw_rounded_sums(): i64 {
+    for (var i = 0; i < CW_SUM3_COUNT; i += 1) {
+        var r: f64 = ganita_f64_sum3_cr(cw_f(CW_SUM3[4 * i]), cw_f(CW_SUM3[4 * i + 1]), cw_f(CW_SUM3[4 * i + 2]));
+        var w = CW_SUM3[4 * i + 3];
+        assert_eq(cw_b(r), w, "sum3_cr");            # exact, a NaN too: this function makes its own
+    }
+    cw_1(ganita_f64_sum2_odd(1.0, cw_f(0x3C30000000000000)), 0x3FF0000000000001, "sum2_odd: 1 + 2^-60");
+    cw_1(ganita_f64_sum2_odd(1.0, cw_f(0xBC30000000000000)), 0x3FEFFFFFFFFFFFFF, "sum2_odd: 1 - 2^-60");
+    cw_1(ganita_f64_sum2_odd(cw_f(0xBCA0000000000000), -1.0), 0xBFF0000000000001, "sum2_odd: -1 - 2^-53, a tie");
+    cw_1(ganita_f64_sum2_odd(cw_f(0x3FF0000000000001), cw_f(0x3C30000000000000)), 0x3FF0000000000001,
+      "sum2_odd: odd already");
+    cw_1(ganita_f64_sum2_odd(1.5, 0.5), 0x4000000000000000, "sum2_odd: exact, and even");
+    cw_1(ganita_f64_sum2_odd(1.0, -1.0), 0, "sum2_odd: 0");
+    # two_sum has its hole where the largest number comes second, so the larger one goes first
+    cw_1(ganita_f64_sum2_odd(cw_f(CW_NMAX), cw_f(0x7CA8000000000000)), 0xFFEFFFFFFFFFFFFD, "sum2_odd: -DBL_MAX first");
+    cw_1(ganita_f64_sum2_odd(cw_f(0x7CA8000000000000), cw_f(CW_NMAX)), 0xFFEFFFFFFFFFFFFD, "sum2_odd: -DBL_MAX second");
+    cw_1(ganita_f64_sum2_odd(cw_f(CW_MAX), cw_f(0xFCA8000000000000)), 0x7FEFFFFFFFFFFFFD, "sum2_odd: DBL_MAX first");
+    cw_1(ganita_f64_sum2_odd(cw_f(0xFCA8000000000000), cw_f(CW_MAX)), 0x7FEFFFFFFFFFFFFD, "sum2_odd: DBL_MAX second");
+    # where a + b is no finite number, a + b
+    cw_1(ganita_f64_sum2_odd(cw_f(CW_INF), 1.0), CW_INF, "sum2_odd: an infinity");
+    cw_1(ganita_f64_sum2_odd(1.0, cw_f(CW_NINF)), CW_NINF, "sum2_odd: an infinity second");
+    cw_1(ganita_f64_sum2_odd(cw_f(CW_MAX), cw_f(CW_MAX)), CW_INF, "sum2_odd: past the largest f64");
+    cw_1(ganita_f64_sum2_odd(cw_f(CW_INF), cw_f(CW_NINF)), CW_ANY_NAN, "sum2_odd: two infinities");
+    cw_1(ganita_f64_sum2_odd(cw_f(CW_SNAN), 1.0), CW_ANY_NAN, "sum2_odd: a NaN");
+    return 0;
+}
+
+# ================================================================
+# Three f64s
+# ================================================================
+
+# Three parts to out[0..2].
+fn cw_set(out: *f64, h: f64, m: f64, l: f64): i64 {
+    out[0] = h;
+    out[1] = m;
+    out[2] = l;
+    return 0;
+}
+
+# One number in three parts into s.
+fn cw_put(s: *GanitaSum64, h: f64, m: f64, l: f64): i64 {
+    return ganita_sum64_add(s, h) + ganita_sum64_add(s, m) + ganita_sum64_add(s, l);
+}
+
+# The product of two numbers in three parts taken from s.
+fn cw_take_products(s: *GanitaSum64, a: *f64, b: *f64): i64 {
+    for (var i = 0; i < 3; i += 1) {
+        for (var j = 0; j < 3; j += 1) { cw_take_product(s, a[i], b[j]); }
+    }
+    return 0;
+}
+
+fn cw_td_steps(): i64 {
+    var s: GanitaSum64;
+    var a: f64[3];
+    var b: f64[3];
+    var r: f64[3];
+    var bad: i64[6];
+    for (var k = 0; k < 6; k += 1) { bad[k] = 0; }
+    for (var i = 0; i < 2000; i += 1) {
+        cw_parts(0 - 100, 100, &a);
+        cw_parts(0 - 100, 100, &b);
+        if ((i & 3) == 0) {                          # two of one size: the worst for a sum
+            b[0] = cw_num(0, 0) * cw_f(cw_b(a[0]) & 0x7FF0000000000000);
+            b[1] = b[0] * cw_f(0x3C90000000000000);
+            b[2] = b[1] * cw_f(0xBC90000000000000);
+        }
+        var big: f64 = if (f64_abs(a[0]) > f64_abs(b[0])) { f64_abs(a[0]) } else { f64_abs(b[0]) };
+
+        var h, m, l = ganita_td_add(a[0], a[1], a[2], b[0], b[1], b[2]);
+        ganita_sum64_clear(&s);
+        cw_put(&s, h, m, l);
+        cw_put(&s, -a[0], -a[1], -a[2]);
+        cw_put(&s, -b[0], -b[1], -b[2]);
+        if (cw_within(&s, big * cw_f(0x3650000000000000)) == 0) { bad[0] = bad[0] + 1; }      # 2^-154
+
+        h, m, l = ganita_td_add_f64(a[0], a[1], a[2], b[0]);
+        ganita_sum64_clear(&s);
+        cw_put(&s, h, m, l);
+        cw_put(&s, -a[0], -a[1], -a[2]);
+        ganita_sum64_sub(&s, b[0]);
+        if (cw_within(&s, big * cw_f(0x3620000000000000)) == 0) { bad[1] = bad[1] + 1; }      # 2^-157
+
+        h, m, l = ganita_td_mul(a[0], a[1], a[2], b[0], b[1], b[2]);
+        cw_set(&r, h, m, l);
+        ganita_sum64_clear(&s);
+        cw_put(&s, r[0], r[1], r[2]);
+        cw_take_products(&s, &a, &b);
+        if (cw_within(&s, f64_abs(r[0]) * cw_f(0x3660000000000000)) == 0) { bad[2] = bad[2] + 1; }      # 2^-153
+
+        h, m, l = ganita_td_mul_f64(a[0], a[1], a[2], b[0]);
+        cw_set(&r, h, m, l);
+        ganita_sum64_clear(&s);
+        cw_put(&s, r[0], r[1], r[2]);
+        for (var j = 0; j < 3; j += 1) { cw_take_product(&s, a[j], b[0]); }
+        if (cw_within(&s, f64_abs(r[0]) * cw_f(0x3640000000000000)) == 0) { bad[3] = bad[3] + 1; }      # 2^-155
+
+        h, m, l = ganita_td_div(a[0], a[1], a[2], b[0], b[1], b[2]);
+        cw_set(&r, h, m, l);
+        ganita_sum64_clear(&s);
+        cw_put(&s, a[0], a[1], a[2]);                # a − q·b is b times the error
+        cw_take_products(&s, &r, &b);
+        if (cw_within(&s, f64_abs(a[0]) * cw_f(0x3680000000000000)) == 0) { bad[4] = bad[4] + 1; }      # 2^-151
+
+        if (a[0] < 0.0) {
+            a[0] = -a[0];
+            a[1] = -a[1];
+            a[2] = -a[2];
+        }
+        h, m, l = ganita_td_sqrt(a[0], a[1], a[2]);
+        cw_set(&r, h, m, l);
+        ganita_sum64_clear(&s);
+        cw_put(&s, a[0], a[1], a[2]);                # a − s² is 2·√a times the error
+        cw_take_products(&s, &r, &r);
+        if (cw_within(&s, a[0] * cw_f(0x36A0000000000000)) == 0) { bad[5] = bad[5] + 1; }      # 2^-150, twice
+    }
+    assert_eq(bad[0], 0, "td_add: within 2^-154 of the larger");
+    assert_eq(bad[1], 0, "td_add_f64: within 2^-157 of the larger");
+    assert_eq(bad[2], 0, "td_mul: within 2^-153");
+    assert_eq(bad[3], 0, "td_mul_f64: within 2^-155");
+    assert_eq(bad[4], 0, "td_div: within 2^-151");
+    assert_eq(bad[5], 0, "td_sqrt: within 2^-150");
+    return 0;
+}
+
+fn cw_td_edges(): i64 {
+    var inf: f64 = CW_INF;
+    var nan: f64 = CW_ANY_NAN;
+    var big: f64 = 0x7E40000000000000;           # 2^997
+    # 1/3, √2 and 1/10 · 3: three parts, each the one before it times 2^-54 for 1/3
+    var h, m, l = ganita_td_div(1.0, 0.0, 0.0, 3.0, 0.0, 0.0);
+    cw_3(h, m, l, 0x3FD5555555555555, 0x3C75555555555555, 0x3915555555555555, "td_div: 1/3");
+    h, m, l = ganita_td_div(0.0, 0.0, 0.0, -3.0, 0.0, 0.0);
+    assert(h == 0.0 && m == 0.0 && l == 0.0, "td_div: 0/-3 is a zero of some sign");
+    cw_1(ganita_f64_sum3_cr(h, m, l), 0, "td_div: 0/-3, read as +0");
+    h, m, l = ganita_td_div(1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    cw_3(h, m, l, CW_ANY_NAN, CW_ANY_NAN, CW_ANY_NAN, "td_div: 1/0");
+    h, m, l = ganita_td_div(1.0, 0.0, 0.0, inf, 0.0, 0.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_div: 1/inf");
+    h, m, l = ganita_td_div(big, 0.0, 0.0, 0.5, 0.0, 0.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_div: a quotient past 2^996");
+    h, m, l = ganita_td_sqrt(4.0, 0.0, 0.0);
+    cw_3(h, m, l, 0x4000000000000000, 0, 0, "td_sqrt: 4");
+    h, m, l = ganita_td_sqrt(0.0, 0.0, 0.0);
+    cw_3(h, m, l, 0, 0, 0, "td_sqrt: 0");
+    h, m, l = ganita_td_sqrt(-0.0, 0.0, 0.0);
+    cw_3(h, m, l, CW_NZERO, 0, 0, "td_sqrt: -0");
+    # a first part of 0 does not hide what stands behind it
+    h, m, l = ganita_td_sqrt(0.0, nan, 0.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_sqrt: a NaN behind a 0");
+    h, m, l = ganita_td_sqrt(0.0, 0.0, 1.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_sqrt: a third part behind a 0");
+    h, m, l = ganita_td_sqrt(-1.0, 0.0, 0.0);
+    cw_1(h, CW_ANY_NAN, "td_sqrt: -1");
+    h, m, l = ganita_td_sqrt(inf, 0.0, 0.0);
+    cw_1(h, CW_ANY_NAN, "td_sqrt: inf");
+    h, m, l = ganita_td_mul(big, 0.0, 0.0, 1.0, 0.0, 0.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_mul: a factor of 2^997");
+    h, m, l = ganita_td_mul_f64(-2.0, 0.0, 0.0, 0.0);
+    cw_3(h, m, l, 0, 0, 0, "td_mul_f64: a zero is +0");
+    h, m, l = ganita_td_add(1.0, 0.0, 0.0, -1.0, 0.0, 0.0);
+    cw_3(h, m, l, 0, 0, 0, "td_add: 1 - 1");
+    h, m, l = ganita_td_norm(1.0, 2.0, 4.0);
+    cw_3(h, m, l, 0x401C000000000000, 0, 0, "td_norm: 1 + 2 + 4");
+    # a NaN or an infinity in a last part alone: one of the three is a NaN, and so is their sum
+    h, m, l = ganita_td_add(1.0, 0.0, 0.0, 1.0, 0.0, inf);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_add: an infinity as the last part");
+    h, m, l = ganita_td_add_f64(1.0, 0.0, nan, 1.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_add_f64: a NaN as the last part");
+    h, m, l = ganita_td_mul(1.0, 0.0, nan, 1.0, 0.0, 0.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_mul: a NaN as the last part");
+    h, m, l = ganita_td_mul_f64(1.0, 0.0, nan, 1.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_mul_f64: a NaN as the last part");
+    h, m, l = ganita_td_div(1.0, 0.0, nan, 1.0, 0.0, 0.0);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_div: a NaN as the last part");
+    h, m, l = ganita_td_sqrt(1.0, 0.0, nan);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_sqrt: a NaN as the last part");
+    h, m, l = ganita_td_norm(1.0, 0.0, inf);
+    cw_1(ganita_f64_sum3_cr(h, m, l), CW_ANY_NAN, "td_norm: an infinity as the last part");
+    return 0;
+}
+
+# ================================================================
+# Functions before they are rounded
+# ================================================================
+
+# ROWS: GENERATED by scripts/oracle/wide_verify.py --rows (MPFR, whole numbers): do not edit.
+const CW_ROW_COUNT = 136;
+var CW_ROWS: i64[1224] = {
+    # 0: ln_dd
+    0, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0xC0874385446D71C3,
+    0xBD28E569FA8EE781, 0xB9B14EEB3E7C8FB7, 0xB653312B12C34ABB, 0x3C574385446D71C3,
+    0, 0x0010000000000000, 0x0000000000000000, 0x0000000000000000, 0xC086232BDD7ABCD2,
+    0xBD1EEF3FEC1BE37F, 0xB98FA67D2A59309C, 0x360412C5B196FDE6, 0x3C56232BDD7ABCD2,
+    0, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0x40862E42FEFA39EF,
+    0x3D1A9C9E3B39803F, 0x39A7757A079A1934, 0xB64B23E8FA413B27, 0x3C562E42FEFA39EF,
+    0, 0x3FF0000000000001, 0x0000000000000000, 0x0000000000000000, 0x3CAFFFFFFFFFFFFF,
+    0x3615555555555554, 0x32B5555555555559, 0xAF5DDDDDDDDDDDE9, 0x387FFFFFFFFFFFFF,
+    0, 0x3FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0xBCA0000000000000,
+    0xB940000000000000, 0xB5E5555555555556, 0x3275555555555554, 0x3870000000000000,
+    0, 0x3FF0000100000000, 0x0000000000000000, 0x0000000000000000, 0x3EAFFFFF00000AAB,
+    0xBB45755553BBBBD1, 0xB7C10FEC7ED7EC7E, 0x344BA1AD4ED5A77D, 0x3A7FFFFF00000AAA,
+    0, 0x3FE8000000000000, 0x0000000000000000, 0x0000000000000000, 0xBFD269621134DB92,
+    0xBC7E0EFADD9DB02B, 0x39163D5CF0B6F233, 0x35B2AF2195297DC0, 0x3BA269621134DB92,
+    0, 0x3FE7FC0000000000, 0x0000000000000000, 0x0000000000000000, 0xBFD2740D9F870AFB,
+    0xBC6802E6A00A66FE, 0x390A0FE9740CBF6F, 0x35A10E48DCA97714, 0x3BA2740D9F870AFB,
+    0, 0x3FF5000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FD1675CABABA60E,
+    0x3C2CE63EAB883717, 0x3881F833E82521E1, 0xB5182B2CF0DC8F1A, 0x3BA1675CABABA60E,
+    0, 0x400921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0x3FF250D048E7A1BD,
+    0xBC808DB302D279AF, 0xB9016DE0D497C6AB, 0x359221E150C710ED, 0x3BC250D048E7A1BC,
+    0, 0x202EA71D85CEE020, 0x0000000000000000, 0x0000000000000000, 0xC0760296A66B4300,
+    0x395F3545D313AACB, 0x35E5656763122B21, 0x3266980B61AB9A05, 0x3C460296A66B42FF,
+    0, 0x6A562A88613629B6, 0x0000000000000000, 0x0000000000000000, 0x407D6479EBA7C971,
+    0x391CD1E2A7F5232F, 0xB5BAB9A7F5E02D8E, 0x323AB6AA557518C4, 0x3C4D6479EBA7C971,
+    0, 0x3DF0000000000000, 0x0000000000000000, 0x0000000000000000, 0xC0362E42FEFA39EF,
+    0xBCCABC9E3B39803F, 0xB957B57A079A1934, 0x35FACE93A4EBE5D1, 0x3C062E42FEFA39EF,
+    # 1: ln_td
+    1, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0xC0874385446D71C3,
+    0xBD28E569FA8EE781, 0xB9B14EEB3E7C8FB7, 0xB653312B12C34ABB, 0x38174385446D71C3,
+    1, 0x0010000000000000, 0x0000000000000000, 0x0000000000000000, 0xC086232BDD7ABCD2,
+    0xBD1EEF3FEC1BE37F, 0xB98FA67D2A59309C, 0x360412C5B196FDE6, 0x3816232BDD7ABCD2,
+    1, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0x40862E42FEFA39EF,
+    0x3D1A9C9E3B39803F, 0x39A7757A079A1934, 0xB64B23E8FA413B27, 0x38162E42FEFA39EF,
+    1, 0x3FF0000000000001, 0x0000000000000000, 0x0000000000000000, 0x3CAFFFFFFFFFFFFF,
+    0x3615555555555554, 0x32B5555555555559, 0xAF5DDDDDDDDDDDE9, 0x343FFFFFFFFFFFFF,
+    1, 0x3FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0xBCA0000000000000,
+    0xB940000000000000, 0xB5E5555555555556, 0x3275555555555554, 0x3430000000000000,
+    1, 0x3FF0000100000000, 0x0000000000000000, 0x0000000000000000, 0x3EAFFFFF00000AAB,
+    0xBB45755553BBBBD1, 0xB7C10FEC7ED7EC7E, 0x344BA1AD4ED5A77D, 0x363FFFFF00000AAA,
+    1, 0x3FE8000000000000, 0x0000000000000000, 0x0000000000000000, 0xBFD269621134DB92,
+    0xBC7E0EFADD9DB02B, 0x39163D5CF0B6F233, 0x35B2AF2195297DC0, 0x376269621134DB92,
+    1, 0x3FE7FC0000000000, 0x0000000000000000, 0x0000000000000000, 0xBFD2740D9F870AFB,
+    0xBC6802E6A00A66FE, 0x390A0FE9740CBF6F, 0x35A10E48DCA97714, 0x3762740D9F870AFB,
+    1, 0x3FF5000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FD1675CABABA60E,
+    0x3C2CE63EAB883717, 0x3881F833E82521E1, 0xB5182B2CF0DC8F1A, 0x3761675CABABA60E,
+    1, 0x400921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0x3FF250D048E7A1BD,
+    0xBC808DB302D279AF, 0xB9016DE0D497C6AB, 0x359221E150C710ED, 0x378250D048E7A1BC,
+    1, 0x202EA71D85CEE020, 0x0000000000000000, 0x0000000000000000, 0xC0760296A66B4300,
+    0x395F3545D313AACB, 0x35E5656763122B21, 0x3266980B61AB9A05, 0x38060296A66B42FF,
+    1, 0x6A562A88613629B6, 0x0000000000000000, 0x0000000000000000, 0x407D6479EBA7C971,
+    0x391CD1E2A7F5232F, 0xB5BAB9A7F5E02D8E, 0x323AB6AA557518C4, 0x380D6479EBA7C971,
+    1, 0x3DF0000000000000, 0x0000000000000000, 0x0000000000000000, 0xC0362E42FEFA39EF,
+    0xBCCABC9E3B39803F, 0xB957B57A079A1934, 0x35FACE93A4EBE5D1, 0x37C62E42FEFA39EF,
+    # 2: log2_td
+    2, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0xC090C80000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3820C80000000000,
+    2, 0x0010000000000000, 0x0000000000000000, 0x0000000000000000, 0xC08FF00000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x381FF00000000000,
+    2, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0x4090000000000000,
+    0xBCA71547652B82FE, 0xB94CF33BA5220647, 0xB5EF220FF2DF7C99, 0x381FFFFFFFFFFFFF,
+    2, 0x3FF0000000000001, 0x0000000000000000, 0x0000000000000000, 0x3CB71547652B82FD,
+    0x3957B365759F7D4F, 0xB5F622AF38560150, 0xB267D15BF56E5DBE, 0x34471547652B82FD,
+    2, 0x3FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0xBCA71547652B82FE,
+    0xB94CF33BA5220647, 0xB5EF220FF2DF7C99, 0x3276F783BAD78634, 0x34371547652B82FE,
+    2, 0x3FF0000100000000, 0x0000000000000000, 0x0000000000000000, 0x3EB71546AC814F86,
+    0x3B5F5EA66B0903C6, 0xB7E0594061F65904, 0xB48159A3A06D3390, 0x36471546AC814F86,
+    2, 0x3FE8000000000000, 0x0000000000000000, 0x0000000000000000, 0xBFDA8FF971810A5E,
+    0xBC5817FD3B7D7E5D, 0xB8D48BB6C3065717, 0xB57A64FBF841A6FB, 0x376A8FF971810A5E,
+    2, 0x3FE7FC0000000000, 0x0000000000000000, 0x0000000000000000, 0xBFDA9F5E3EDEB9E6,
+    0xBC772EED193A2114, 0x390A0CA02A202699, 0xB5AE7A353A8158B3, 0x376A9F5E3EDEB9E6,
+    2, 0x3FF5000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FD91BBA891F1709,
+    0xBC72D352BEA51E59, 0x38F56185DBA8BEBA, 0x358E58C059BDDDB3, 0x37691BBA891F1708,
+    2, 0x400921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0x3FFA6C873498DDF7,
+    0x3C7A36F477A776FB, 0x390A725A28DFFE28, 0xB597E9A647A394A1, 0x378A6C873498DDF7,
+    2, 0x202EA71D85CEE020, 0x0000000000000000, 0x0000000000000000, 0xC07FC0FE2B9D51B6,
+    0x3D0078439BC66414, 0xB9A77365ABD10A00, 0x362707511A6B8CF3, 0x380FC0FE2B9D51B5,
+    2, 0x6A562A88613629B6, 0x0000000000000000, 0x0000000000000000, 0x408533C3253ED9E7,
+    0xBD0E44A7431F9E71, 0xB9684226C69B3DD9, 0x35EAEC0AC0C0BED9, 0x381533C3253ED9E6,
+    2, 0x3DF0000000000000, 0x0000000000000000, 0x0000000000000000, 0xC040000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x37D0000000000000,
+    # 3: exp_dd
+    3, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3BA0000000000000,
+    3, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3BA0000000000000,
+    3, 0x3C90000000000000, 0xB930000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0x3C90000000000000, 0xB920000000000000, 0xB5CAAAAAAAAAAAAB, 0x3BA0000000000000,
+    3, 0x3FF0000000000000, 0xBC90000000000000, 0x0000000000000000, 0x4005BF0A8B145769,
+    0xBC5D31750C6AC5E8, 0x38F07D428996B04A, 0xB5930C018E850C22, 0x3BB5BF0A8B145768,
+    3, 0xC024000000000000, 0x3CC5000000000000, 0x0000000000000000, 0x3F07CD79B5647C9F,
+    0xBBAEFBB8F20CBD72, 0xB842788C23DFCC31, 0xB4DA89A181EB81A7, 0x3AB7CD79B5647C9E,
+    3, 0x40862E42FEFA39EF, 0xBD20000000000000, 0x0000000000000000, 0x7FEFFFFFFFFFFE2A,
+    0x7C6B0E26340B8087, 0x7904FF9775888304, 0xF5840E20390CA6C8, 0x7B9FFFFFFFFFFE2A,
+    3, 0xC083880000000000, 0x3D29000000000000, 0x0000000000000000, 0x0793E996E012FFDB,
+    0x0431F6DB3F28930C, 0x80DA7A940A3E0087, 0x8000000000000163, 0x0343E996E012FFDB,
+    3, 0x3FE62E42FEFA39EF, 0x3C7ABC9E3B39803F, 0x0000000000000000, 0x4000000000000000,
+    0xB917B57A079A1934, 0x35BACE93A4EBE5D1, 0x32546C471610A7D2, 0x3BAFFFFFFFFFFFFF,
+    3, 0xC086232BDD7ABCD2, 0x3D28000000000000, 0x0000000000000000, 0x001000000000013C,
+    0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x0000000000000002,
+    3, 0xC0874385446D71C3, 0xBD30000000000000, 0x0000000000000000, 0x0000000000000001,
+    0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x0000000000000002,
+    # 4: exp_td
+    4, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3780000000000000,
+    4, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3780000000000000,
+    4, 0x3C90000000000000, 0xB930000000000000, 0x35D0000000000000, 0x3FF0000000000000,
+    0x3C90000000000000, 0xB920000000000000, 0x35A5555555555557, 0x3780000000000000,
+    4, 0x3FF0000000000000, 0xBC90000000000000, 0x3930000000000000, 0x4005BF0A8B145769,
+    0xBC5D31750C6AC5DD, 0x38E0BD27D8433AD2, 0x358F8512CA205BF7, 0x3795BF0A8B145768,
+    4, 0xC024000000000000, 0x3CC5000000000000, 0xB961000000000000, 0x3F07CD79B5647C9F,
+    0xBBAEFBB8F20CBD75, 0xB84CCB16A9B5EF75, 0x34EA16D348768985, 0x3697CD79B5647C9E,
+    4, 0x40862E42FEFA39EF, 0xBD20000000000000, 0x0000000000000000, 0x7FEFFFFFFFFFFE2A,
+    0x7C6B0E26340B8087, 0x7904FF9775888304, 0xF5840E20390CA6C8, 0x777FFFFFFFFFFE2A,
+    4, 0xC083880000000000, 0x3D29000000000000, 0x39B0000000000000, 0x0793E996E012FFDB,
+    0x0431F6DB3F28935B, 0x00CE38981183B582, 0x80000000000003AC, 0x00000027D32DC027,
+    4, 0x3FE62E42FEFA39EF, 0x3C7ABC9E3B39803F, 0x3907B57A079A1934, 0x4000000000000000,
+    0x35BACE93A4EBE5D1, 0x32523A2A82EA0C24, 0xAEED881B7AEB2615, 0x3790000000000000,
+    4, 0xC086232BDD7ABCD2, 0x3D28000000000000, 0x0000000000000000, 0x001000000000013C,
+    0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x0000000000000002,
+    4, 0xC0874385446D71C3, 0xBD30000000000000, 0x0000000000000000, 0x0000000000000001,
+    0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x0000000000000002,
+    # 5: expm1_td
+    5, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0x0000000000000001,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    5, 0xBCA8000000000000, 0x0000000000000000, 0x0000000000000000, 0xBCA7FFFFFFFFFFFF,
+    0xB94C000000000001, 0x35EC000000000000, 0x328B000000000000, 0x3437FFFFFFFFFFFF,
+    5, 0x3F8F000000000000, 0x0000000000000000, 0x0000000000000000, 0x3F8F3C5DE00D14B7,
+    0x3BEC996B84FE7A63, 0x388CF5F48D540688, 0x352136671DBB1CAE, 0x371F3C5DE00D14B7,
+    5, 0x3F90100000000000, 0x0000000000000000, 0x0000000000000000, 0x3F90306B76A410D2,
+    0xBC361FFC2D5A08B2, 0xB8AC240AF9B4896D, 0x354AA44BF78675EB, 0x3720306B76A410D1,
+    5, 0xBF90100000000000, 0x0000000000000000, 0x0000000000000000, 0xBF8FDFD5BFEE6C75,
+    0xBC26A3276D53DB27, 0xB8CFFA75E470B3B8, 0xB55FE0C029E6ADE1, 0x371FDFD5BFEE6C75,
+    5, 0x3FF0000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FFB7E151628AED3,
+    0xBC9655023A9DFD8C, 0xB92618713A31D3E2, 0x35CC5A6D2B53C26D, 0x378B7E151628AED2,
+    5, 0xBFF8000000000000, 0x0000000000000000, 0x0000000000000000, 0xBFE8DC1E236D28F9,
+    0x3C8646BE925F7106, 0xB92D2C410A1D16B4, 0x35B21DFECCC1ADB4, 0x3778DC1E236D28F8,
+    5, 0x4058F00000000000, 0x0000000000000000, 0x0000000000000000, 0x48EE0A553676AB61,
+    0xC54844310BC7347B, 0x41D7EB65645E9344, 0x3E39DD7FAA965293, 0x407E0A553676AB60,
+    5, 0x4059100000000000, 0x0000000000000000, 0x0000000000000000, 0x48F8C39B9134BAC4,
+    0x45756775EC333673, 0xC215D5A06D173A22, 0x3EBCFD3CA249BD74, 0x4088C39B9134BAC4,
+    5, 0xC059100000000000, 0x0000000000000000, 0x0000000000000000, 0xBFF0000000000000,
+    0x36E4ACD31E167EBB, 0xB371E6A6D01602C6, 0xB009BC4F78C8AFC0, 0x377FFFFFFFFFFFFF,
+    5, 0x40862E42FEFA39EE, 0x0000000000000000, 0x0000000000000000, 0x7FEFFFFFFFFFFB2A,
+    0x7C6B0E26345B8DFE, 0x788A5E645CF306B4, 0x7529FA18F6B12BAB, 0x777FFFFFFFFFFB2A,
+    5, 0xC086200000000000, 0x0000000000000000, 0x0000000000000000, 0xBFF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3780000000000000,
+    5, 0xC087400000000000, 0x0000000000000000, 0x0000000000000000, 0xBFF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3780000000000000,
+    # 6: sin_dd
+    6, 0x0170000000000000, 0x8000000000100000, 0x0000000000000000, 0x0170000000000000,
+    0x8000000000100000, 0x0000000000000000, 0x0000000000000000, 0x00000000000000FF,
+    6, 0x3FC0000000000000, 0x3C60000000000000, 0x0000000000000000, 0x3FBFEAAEEE86EE36,
+    0x3C5241BBF419E3B6, 0xB8D544F1CFDFD9BC, 0x355BBFED3145B911, 0x3B9FEAAEEE86EE36,
+    6, 0x3FE921FB54442D18, 0x3C81A62633145C07, 0x0000000000000000, 0x3FE6A09E667F3BCD,
+    0xBC8BDD3413B26456, 0x392AFCA4F3373E8C, 0x3590C9C8AB91373B, 0x3BC6A09E667F3BCC,
+    6, 0x3FE921FB54442D19, 0x0000000000000000, 0x0000000000000000, 0x3FE6A09E667F3BCD,
+    0x3C63A4E169292F60, 0x390FBB96F03E2C17, 0xB56228D9FA49CDC5, 0x3BC6A09E667F3BCE,
+    6, 0xBFF8000000000000, 0xBC90000000000000, 0x0000000000000000, 0xBFEFEB7A9B2C6D8B,
+    0x3C6883FD5A705438, 0x3907F2E522B8C140, 0xB5957E5F505134DB, 0x3BCFEB7A9B2C6D8D,
+    6, 0x3FF921FB54442D18, 0x3C91A62633145C07, 0x0000000000000000, 0x3FF0000000000000,
+    0xB23E396A47941A45, 0xAED8FF2D6AE19E40, 0xAB3E4BFD484C2D6E, 0x3BD0000000000001,
+    6, 0x400921FB54442D18, 0x3CA1A62633145C07, 0x0000000000000000, 0xB92F1976B7ED8FBC,
+    0x35C4CF98E804177D, 0x32631D89CD9128A5, 0x2EC0F31C6809BBE0, 0x38A921FB54442D18,
+    6, 0xC00921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0xBCA1A62633145C07,
+    0x392F1976B7ED8FBD, 0xB5CB8BB67F5FB7F8, 0xB254EF715FED9F12, 0x38AD8B84E1094419,
+    6, 0x412FFFFF00000000, 0x3DC0000000000000, 0x0000000000000000, 0xBFC4CB30574830CF,
+    0x3C6F0CB51E6BD0C5, 0xB901AD1064A8BEBB, 0xB5AEC497DD6F470A, 0x3BA4CB3057C830CA,
+    6, 0x4130000000000000, 0xBDD0000000000000, 0x0000000000000000, 0x3FD526CCB2ED6C7F,
+    0xBC6071CD1E0D876C, 0xB9011DA6BB73CC88, 0xB5AF6D076339C827, 0x3BB526CCB32D6C7E,
+    6, 0x42023456789ABCDE, 0x3EA3579BDF02468A, 0x0000000000000000, 0x3FDDD6121A4A4DB0,
+    0xBC64D7DA557AB1AC, 0xB8D81A18662163D8, 0xB53674CED342DA46, 0x3BBDD61B347589FD,
+    6, 0xC28FFFFFFFFFFFFF, 0x3F28000000000000, 0x0000000000000000, 0xBFEFD774A2788E01,
+    0xBC6C46F4A2FD8206, 0x38E0B60FCACCCB09, 0xB54BC8039409883F, 0x3BCFDF74A2788E01,
+    6, 0x4290000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FEFD6E8410105EC,
+    0x3C88B44A9723CF7E, 0x3922152F48ADAFA2, 0xB5B578BF8587B01A, 0x3BCFD6E8410105EC,
+    6, 0x7506AC5B262CA1FF, 0x0000000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0xB842B089EA1E692B, 0x34EB667CC5BCAF8E, 0x316897F74A572767, 0x3BCFFFFFFFFFFFFF,
+    6, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0x3F7452FC98B34E97,
+    0xBC127BB193D960DF, 0x38A4897BCC9F11CB, 0x3545F200D980163A, 0x3B5452FC98B34E96,
+    6, 0x7FEF6A7A2955385E, 0x0000000000000000, 0x0000000000000000, 0x3FEE9B8E900901F3,
+    0xBC752D6226FB6A6A, 0xB8F458E754CB01C4, 0x358336ABA1E8229B, 0x3BCE9B8E900901F2,
+    # 7: cos_dd
+    7, 0x0170000000000000, 0x8000000000100000, 0x0000000000000000, 0x3FF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3BD0000000000000,
+    7, 0x3FC0000000000000, 0x3C60000000000000, 0x0000000000000000, 0x3FEFC015527D5BD3,
+    0x3C8AE94894DAD3FF, 0xB922EFBBFBF415A6, 0xB5C014D1D83E2CD4, 0x3BCFC015527D5BD3,
+    7, 0x3FE921FB54442D18, 0x3C81A62633145C07, 0x0000000000000000, 0x3FE6A09E667F3BCD,
+    0xBC8BDD3413B26456, 0x391FFBAF050C88BC, 0x35AC89BCDDEBC315, 0x3BC6A09E667F3BCC,
+    7, 0x3FE921FB54442D19, 0x0000000000000000, 0x0000000000000000, 0x3FE6A09E667F3BCC,
+    0x3C5AE2FBF2875BDE, 0x38FC929F5479ED19, 0x359B5757A1BE4C2C, 0x3BC6A09E667F3BCD,
+    7, 0xBFF8000000000000, 0xBC90000000000000, 0x0000000000000000, 0x3FB21BD54FC5F9A3,
+    0x3C51A0E45D4E6226, 0x38FBCE7FCB6A3B1D, 0x3596B622D8DBA25D, 0x3B921BD54FC5F9BB,
+    7, 0x3FF921FB54442D18, 0x3C91A62633145C07, 0x0000000000000000, 0xB91F1976B7ED8FBC,
+    0x35B4CF98E804177D, 0x32531D89CD9128A5, 0x2EB0F31C6809BBDF, 0x389921FB54442D18,
+    7, 0x400921FB54442D18, 0x3CA1A62633145C07, 0x0000000000000000, 0xBFF0000000000000,
+    0x325E396A47941A45, 0x2EF8FF2D6AE19E40, 0x2B5E4BFD484C2D6E, 0x3BD0000000000003,
+    7, 0xC00921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0xBFF0000000000000,
+    0x394377CE858A5D48, 0xB5B8AC58C5EC6757, 0x32561A37379064DB, 0x3BD0000000000003,
+    7, 0x412FFFFF00000000, 0x3DC0000000000000, 0x0000000000000000, 0x3FEF932EC65BC3CB,
+    0xBC89F3F8DBA77362, 0xB92DDD3D2EEDE8E7, 0xB5A3CECC76E357D5, 0x3BCF932EC67BC3C9,
+    7, 0x4130000000000000, 0xBDD0000000000000, 0x0000000000000000, 0x3FEE33ADA9328788,
+    0xBC8F7088208A9385, 0x391047C93464D1B9, 0xB561C4AABB985C1F, 0x3BCE33ADA9528787,
+    7, 0x42023456789ABCDE, 0x3EA3579BDF02468A, 0x0000000000000000, 0xBFEC4F55336AEFB0,
+    0xBC59051BFCE40829, 0xB8E8B59A857D60D2, 0xB5464C7BCF2E77F3, 0x3BCC4F59C0808DD6,
+    7, 0xC28FFFFFFFFFFFFF, 0x3F28000000000000, 0x0000000000000000, 0xBFB97031BB94DA36,
+    0xBC4791C5595F052E, 0xB8E733EBDAF23D6E, 0xB5821BA611AF55C7, 0x3B99B031BB94DA36,
+    7, 0x4290000000000000, 0x0000000000000000, 0x0000000000000000, 0xBFB99BF99B8CD518,
+    0x3C5274D7B97568B4, 0xB8B594386A8E905D, 0x355E3CCACA3F2F4A, 0x3B999BF99B8CD517,
+    7, 0x7506AC5B262CA1FF, 0x0000000000000000, 0x0000000000000000, 0xBC214AE72E6BA22F,
+    0x38973EEF1477D90E, 0x3524FADE1E51055D, 0x318D4BFEA2AB67A2, 0x38014AE72E6BA22E,
+    7, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0xBFEFFFE62ECFAB75,
+    0xBC7E038D934070F1, 0xB90AEF38C3E2B357, 0x35979067D68EA21A, 0x3BCFFFE62ECFAB75,
+    7, 0x7FEF6A7A2955385E, 0x0000000000000000, 0x0000000000000000, 0x3FD2AC57012511FC,
+    0xBC6AF74263FEC008, 0xB905E51F21039F8E, 0x35A0A43D33DE8445, 0x3BB2AC57012511FB,
+    # 8: sincos_td, its sine
+    8, 0x0170000000000000, 0x8000000000100000, 0x0000000000000000, 0x0170000000000000,
+    0x8000000000100000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    8, 0x3FC0000000000000, 0x3C60000000000000, 0xB900000000000000, 0x3FBFEAAEEE86EE36,
+    0x3C5241BBF419E3B5, 0x38FAEEAE398AADBE, 0xB5992D49C1C6786E, 0x374FEAAEEE86EE36,
+    8, 0x3FE921FB54442D18, 0x3C81A62633145C07, 0x0000000000000000, 0x3FE6A09E667F3BCD,
+    0xBC8BDD3413B26456, 0x392AFCA4F3373E8C, 0x3590C9C8AB91373B, 0x3776A09E667F3BCC,
+    8, 0x3FE921FB54442D19, 0x0000000000000000, 0x0000000000000000, 0x3FE6A09E667F3BCD,
+    0x3C63A4E169292F60, 0x390FBB96F03E2C17, 0xB56228D9FA49CDC5, 0x3776A09E667F3BCD,
+    8, 0xBFF8000000000000, 0xBC90000000000000, 0x3930000000000000, 0xBFEFEB7A9B2C6D8B,
+    0x3C6883FD5A705439, 0xB90EFF30356441EF, 0x35AE1142867E96A7, 0x377FEB7A9B2C6D8A,
+    8, 0x3FF921FB54442D18, 0x3C91A62633145C07, 0x0000000000000000, 0x3FF0000000000000,
+    0xB23E396A47941A45, 0xAED8FF2D6AE19E40, 0xAB3E4BFD484C2D6E, 0x3780000000000000,
+    8, 0x400921FB54442D18, 0x3CA1A62633145C07, 0xB92F1976B7ED8FBC, 0x35C4CF98E804177D,
+    0x32631D89CD9128A5, 0x2EC0F31C6809BBDF, 0x2B5519B3CD3A431B, 0x33A921FB54442D18,
+    8, 0xC00921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0xBCA1A62633145C07,
+    0x392F1976B7ED8FBD, 0xB5CB8BB67F5FB7F8, 0xB254EF715FED9F12, 0x3431A62633145C06,
+    8, 0x412FFFFF00000000, 0x3DC0000000000000, 0x3A50000000000000, 0xBFC4CB30574830CF,
+    0x3C6F0CB51E73B590, 0x390AB8ABD800C446, 0x35A380F385CF4C8F, 0x3754CB30574840CE,
+    8, 0x4130000000000000, 0xBDD0000000000000, 0x0000000000000000, 0x3FD526CCB2ED6C7F,
+    0xBC6071CD1E0D876C, 0xB9011DA6BB73CC88, 0xB5AF6D076339C827, 0x376526CCB2ED747E,
+    8, 0x42023456789ABCDE, 0x3EA3579BDF02468A, 0xBB41000000000000, 0x3FDDD6121A4A4DB0,
+    0xBC64D7D692F160D8, 0x38F3E42ABB230418, 0x358DD31D2300AA60, 0x376DD6121B6D9317,
+    8, 0xC28FFFFFFFFFFFFF, 0x3F28000000000000, 0xBBC0000000000000, 0xBFEFD774A2788E01,
+    0xBC6C468EE23693B3, 0x390E63B326299FD2, 0xB5AEC63182EF95E5, 0x377FD775A2788E01,
+    8, 0x4290000000000000, 0x0000000000000000, 0x0000000000000000, 0x3FEFD6E8410105EC,
+    0x3C88B44A9723CF7E, 0x3922152F48ADAFA2, 0xB5B578BF8587B01A, 0x377FD6E8410105EC,
+    8, 0x7506AC5B262CA1FF, 0x0000000000000000, 0x0000000000000000, 0x3FF0000000000000,
+    0xB842B089EA1E692B, 0x34EB667CC5BCAF8E, 0x316897F74A572767, 0x377FFFFFFFFFFFFF,
+    8, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0x3F7452FC98B34E97,
+    0xBC127BB193D960DF, 0x38A4897BCC9F11CB, 0x3545F200D980163A, 0x370452FC98B34E96,
+    8, 0x7FEF6A7A2955385E, 0x0000000000000000, 0x0000000000000000, 0x3FEE9B8E900901F3,
+    0xBC752D6226FB6A6A, 0xB8F458E754CB01C4, 0x358336ABA1E8229B, 0x377E9B8E900901F2,
+    # 9: sincos_td, its cosine
+    9, 0x0170000000000000, 0x8000000000100000, 0x0000000000000000, 0x3FF0000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3780000000000000,
+    9, 0x3FC0000000000000, 0x3C60000000000000, 0xB900000000000000, 0x3FEFC015527D5BD3,
+    0x3C8AE94894DAD3FF, 0xB92270114039F9ED, 0xB5C9CBCAE86DC545, 0x377FC015527D5BD3,
+    9, 0x3FE921FB54442D18, 0x3C81A62633145C07, 0x0000000000000000, 0x3FE6A09E667F3BCD,
+    0xBC8BDD3413B26456, 0x391FFBAF050C88BC, 0x35AC89BCDDEBC315, 0x3776A09E667F3BCC,
+    9, 0x3FE921FB54442D19, 0x0000000000000000, 0x0000000000000000, 0x3FE6A09E667F3BCC,
+    0x3C5AE2FBF2875BDE, 0x38FC929F5479ED19, 0x359B5757A1BE4C2C, 0x3776A09E667F3BCC,
+    9, 0xBFF8000000000000, 0xBC90000000000000, 0x3930000000000000, 0x3FB21BD54FC5F9A3,
+    0x3C51A0E45D4E622A, 0x38FB2A54A4CDA775, 0xB59A51D7DC050614, 0x37421BD54FC5F9A3,
+    9, 0x3FF921FB54442D18, 0x3C91A62633145C07, 0x0000000000000000, 0xB91F1976B7ED8FBC,
+    0x35B4CF98E804177D, 0x32531D89CD9128A5, 0x2EB0F31C6809BBDF, 0x339921FB54442D56,
+    9, 0x400921FB54442D18, 0x3CA1A62633145C07, 0xB92F1976B7ED8FBC, 0xBFF0000000000000,
+    0x2B8B1183CE32EA0B, 0x281F1C5EC6DAC000, 0x0000000000000000, 0x3780000000000000,
+    9, 0xC00921FB54442D18, 0x0000000000000000, 0x0000000000000000, 0xBFF0000000000000,
+    0x394377CE858A5D48, 0xB5B8AC58C5EC6757, 0x32561A37379064DB, 0x377FFFFFFFFFFFFF,
+    9, 0x412FFFFF00000000, 0x3DC0000000000000, 0x3A50000000000000, 0x3FEF932EC65BC3CB,
+    0xBC89F3F8DBA72036, 0x39227A0B01E09AE6, 0x35A7B7747C725FCE, 0x377F932EC65BC7CA,
+    9, 0x4130000000000000, 0xBDD0000000000000, 0x0000000000000000, 0x3FEE33ADA9328788,
+    0xBC8F7088208A9385, 0x391047C93464D1B9, 0xB561C4AABB985C1F, 0x377E33ADA9328B87,
+    9, 0x42023456789ABCDE, 0x3EA3579BDF02468A, 0xBB41000000000000, 0xBFEC4F55336AEFB0,
+    0xBC5905180675A0AB, 0xB8F4C676A5141021, 0x3599A643DC7487EF, 0x377C4F5533FC9263,
+    9, 0xC28FFFFFFFFFFFFF, 0x3F28000000000000, 0xBBC0000000000000, 0xBFB97031BB94DA36,
+    0xBC47A1B113B04175, 0xB8E75774B32A90B0, 0x3587028301C1E31D, 0x37497039BB94DA36,
+    9, 0x4290000000000000, 0x0000000000000000, 0x0000000000000000, 0xBFB99BF99B8CD518,
+    0x3C5274D7B97568B4, 0xB8B594386A8E905D, 0x355E3CCACA3F2F4A, 0x37499BF99B8CD517,
+    9, 0x7506AC5B262CA1FF, 0x0000000000000000, 0x0000000000000000, 0xBC214AE72E6BA22F,
+    0x38973EEF1477D90E, 0x3524FADE1E51055D, 0x318D4BFEA2AB67A2, 0x33B14AE72E6BA22E,
+    9, 0x7FEFFFFFFFFFFFFF, 0x0000000000000000, 0x0000000000000000, 0xBFEFFFE62ECFAB75,
+    0xBC7E038D934070F1, 0xB90AEF38C3E2B357, 0x35979067D68EA21A, 0x377FFFE62ECFAB75,
+    9, 0x7FEF6A7A2955385E, 0x0000000000000000, 0x0000000000000000, 0x3FD2AC57012511FC,
+    0xBC6AF74263FEC008, 0xB905E51F21039F8E, 0x35A0A43D33DE8445, 0x3762AC57012511FB,
+};
+
+# Two draws, and the f64 nearest to their normal number.
+const CW_DRAW_COUNT = 24;
+var CW_DRAWS: i64[72] = {
+    3305234114, 3106388303, 0xBFBEFB6A99F70D27,
+    3116472233, 1277954833, 0xBFCE2C70A8684A94,
+    3185564027, 2748039862, 0xBFDF9417DD58A6F2,
+    4212414301, 863703364, 0x3FAE827E444E2A58,
+    3206690202, 285212615, 0x3FE65D3FA6BFB907,
+    3444882498, 2320143642, 0xBFE49427D99794BE,
+    2229567827, 3062141547, 0xBFD0E6FBC46DC46E,
+    4017972263, 1351243956, 0xBFC2751700CE35B9,
+    3244916466, 1972250329, 0xBFE72DC06AE4265A,
+    2746832250, 1359263818, 0xBFD88C1A9973F19A,
+    1469479684, 2521214677, 0xBFF40484D6EF32BB,
+    3355279255, 396918395, 0x3FE2CD2E702DE827,
+    2665369870, 1433189182, 0xBFDF61492D1A44B3,
+    3970542614, 1819905913, 0xBFD6821AA63E3C05,
+    2093053834, 371779839, 0x3FF06A83FA46E64F,
+    323768517, 778045350, 0x3FEE80D2CFEACFE3,
+    2362757579, 1553991249, 0xBFE69B30097FEE5A,
+    2598633949, 797540337, 0x3FD93942F94647E5,
+    288543528, 549298798, 0x3FF9CF6039877530,
+    2149520362, 1623952706, 0xBFEB235312878181,
+    806141174, 874159775, 0x3FE0D930A05A8BBE,
+    203506523, 3382426271, 0x3FE276DEBE099075,
+    1461518007, 2343416112, 0xBFF688D432AEBF6C,
+    2678416351, 3784504886, 0x3FE6D29E37A3EEA7,
+};
+# END OF ROWS
+
+# Function k of CW_ROWS at x0 + x1 + x2: its parts at out[0..2].
+fn cw_call(k, x0: f64, x1: f64, x2: f64, out: *f64): i64 {
+    var h: f64 = 0.0;
+    var m: f64 = 0.0;
+    var l: f64 = 0.0;
+    if (k == 0) { h, m = ganita_f64_ln_dd(x0); }
+    if (k == 1) { h, m, l = ganita_f64_ln_td(x0); }
+    if (k == 2) { h, m, l = ganita_f64_log2_td(x0); }
+    if (k == 3) { h, m = ganita_f64_exp_dd(x0, x1); }
+    if (k == 4) { h, m, l = ganita_f64_exp_td(x0, x1, x2); }
+    if (k == 5) { h, m, l = ganita_f64_expm1_td(x0); }
+    if (k == 6) { h, m = ganita_f64_sin_dd(x0, x1); }
+    if (k == 7) { h, m = ganita_f64_cos_dd(x0, x1); }
+    if (k < 8) { return cw_set(out, h, m, l); }
+    var both: f64[6];
+    var status = ganita_f64_sincos_td(x0, x1, x2, &both);
+    var at = (k - 8) * 3;
+    cw_set(out, both[at], both[at + 1], both[at + 2]);
+    return status;
+}
+
+# The name of function k.
+fn cw_name(k): i64 {
+    if (k == 0) { return "ln_dd"; }
+    if (k == 1) { return "ln_td"; }
+    if (k == 2) { return "log2_td"; }
+    if (k == 3) { return "exp_dd"; }
+    if (k == 4) { return "exp_td"; }
+    if (k == 5) { return "expm1_td"; }
+    if (k == 6) { return "sin_dd"; }
+    if (k == 7) { return "cos_dd"; }
+    if (k == 8) { return "sincos_td, sine"; }
+    return "sincos_td, cosine";
+}
+
+# Every row of CW_ROWS: the error, exactly, against what the comment allows.
+fn cw_rows(): i64 {
+    var s: GanitaSum64;
+    var r: f64[3];
+    for (var i = 0; i < CW_ROW_COUNT; i += 1) {
+        var at = 9 * i;
+        cw_call(CW_ROWS[at], cw_f(CW_ROWS[at + 1]), cw_f(CW_ROWS[at + 2]), cw_f(CW_ROWS[at + 3]), &r);
+        ganita_sum64_clear(&s);
+        var st = cw_put(&s, r[0], r[1], r[2]);
+        for (var j = 4; j < 8; j += 1) { ganita_sum64_sub(&s, cw_f(CW_ROWS[at + j])); }
+        var ok = st == 0 && cw_within(&s, cw_f(CW_ROWS[at + 8]));
+        assert(ok, cw_name(CW_ROWS[at]));
+        if (ok == 0) {
+            print("    row ", 8);
+            fmt_int(i);
+            print(" first part ", 12);
+            fmt_hex0x(cw_b(r[0]));
+            println("");
+        }
+    }
+    return 0;
+}
+
+# Function, argument, and the parts that it must give: a NaN that came in goes out quiet, any other is the quiet NaN.
+const CW_SPECIAL_COUNT = 64;
+var CW_SPECIAL: i64[256] = {
+    0, 0, CW_NINF, 0,
+    0, CW_NZERO, CW_NINF, 0,
+    0, 0x8000000000000001, 0x7FF8000000000000, 0,
+    0, CW_NINF, 0x7FF8000000000000, 0,
+    0, CW_INF, CW_INF, 0,
+    0, CW_SNAN, CW_QSNAN, 0,
+    0, CW_ONE, 0, 0,
+    1, 0, CW_NINF, 0,
+    1, CW_NZERO, CW_NINF, 0,
+    1, 0xBFF0000000000000, 0x7FF8000000000000, 0,
+    1, CW_INF, CW_INF, 0,
+    1, CW_SNAN, CW_QSNAN, 0,
+    1, CW_ONE, 0, 0,
+    2, 0, CW_NINF, 0,
+    2, CW_NZERO, CW_NINF, 0,
+    2, 0xBFF0000000000000, 0x7FF8000000000000, 0,
+    2, CW_INF, CW_INF, 0,
+    2, CW_SNAN, CW_QSNAN, 0,
+    2, CW_ONE, 0, 0,
+    2, 0x4020000000000000, 0x4008000000000000, 0,
+    2, 1, 0xC090C80000000000, 0,
+    2, 0x7FE0000000000000, 0x408FF80000000000, 0,
+    3, 0, CW_ONE, 0,
+    3, CW_NZERO, CW_ONE, 0,
+    3, CW_INF, CW_INF, 0,
+    3, CW_NINF, 0, 0,
+    3, 0x40862E42FEFA39F0, CW_INF, 0,
+    3, 0xC0874910D52D3052, 0, 0,
+    3, 0xC0874910D52D3051, 1, 0,
+    3, CW_SNAN, CW_QSNAN, 0,
+    4, 0, CW_ONE, 0,
+    4, CW_NZERO, CW_ONE, 0,
+    4, CW_INF, CW_INF, 0,
+    4, CW_NINF, 0, 0,
+    4, 0x40862E42FEFA39F0, CW_INF, 0,
+    4, 0xC0874910D52D3052, 0, 0,
+    4, 0xC0874910D52D3051, 1, 0,
+    4, CW_SNAN, CW_QSNAN, 0,
+    5, 0, 0, 0,
+    5, CW_NZERO, CW_NZERO, 0,
+    5, CW_INF, CW_INF, 0,
+    5, CW_NINF, 0xBFF0000000000000, 0,
+    5, 0x40862E42FEFA39F0, CW_INF, 0,
+    5, 0xC0874910D52D3052, 0xBFF0000000000000, 0,
+    5, CW_SNAN, CW_QSNAN, 0,
+    6, 0, 0, 0,
+    6, CW_NZERO, CW_NZERO, 0,
+    6, CW_INF, 0x7FF8000000000000, 0,
+    6, CW_NINF, 0x7FF8000000000000, 0,
+    6, CW_SNAN, CW_QSNAN, 0,
+    7, 0, CW_ONE, 0,
+    7, CW_NZERO, CW_ONE, 0,
+    7, CW_INF, 0x7FF8000000000000, 0,
+    7, CW_NINF, 0x7FF8000000000000, 0,
+    7, CW_SNAN, CW_QSNAN, 0,
+    8, 0, 0, 0,
+    8, CW_NZERO, CW_NZERO, 0,
+    8, CW_NINF, 0x7FF8000000000000, 0,
+    8, CW_SNAN, CW_QSNAN, 0,
+    9, 0, CW_ONE, 0,
+    9, CW_NZERO, CW_ONE, 0,
+    9, CW_INF, 0x7FF8000000000000, 0,
+    9, CW_SNAN, CW_QSNAN, 0,
+    5, 1, 1, 0,
+};
+
+fn cw_specials(): i64 {
+    var r: f64[3];
+    for (var i = 0; i < CW_SPECIAL_COUNT; i += 1) {
+        var k = CW_SPECIAL[4 * i];
+        cw_call(k, cw_f(CW_SPECIAL[4 * i + 1]), 0.0, 0.0, &r);
+        var ok = cw_b(r[0]) == CW_SPECIAL[4 * i + 2] && r[1] == 0.0 && r[2] == 0.0;
+        assert(ok, cw_name(k));
+        if (ok == 0) {
+            print("    at ", 7);
+            fmt_hex0x(CW_SPECIAL[4 * i + 1]);
+            print(" got ", 5);
+            fmt_hex0x(cw_b(r[0]));
+            println("");
+        }
+    }
+    return 0;
+}
+
+# A second or a third part that is none: a NaN comes back where the angle has to be reduced, and nothing is read past
+# the kernel's table (the first rows ended the process without the guard). From 2^42 on no second part is taken.
+fn cw_wrong_parts(): i64 {
+    var bad: i64[6];
+    bad[0] = CW_ANY_NAN;
+    bad[1] = CW_INF;
+    bad[2] = 0x4000000000000000;                 # 2.0
+    bad[3] = 0x41CDCD6500000000;                 # 1e9
+    bad[4] = 0xC1CDCD6500000000;
+    bad[5] = CW_NMAX;
+    var at: i64[3];
+    at[0] = 0;
+    at[1] = CW_ONE;
+    at[2] = 0xC13FFFFFFFFFFFFF;                  # just above -2^21
+    var out: f64[6];
+    for (var i = 0; i < 3; i += 1) {
+        for (var j = 0; j < 6; j += 1) {
+            var x: f64 = at[i];
+            var y: f64 = bad[j];
+            var h, l = ganita_f64_sin_dd(x, y);
+            cw_2(h, l, CW_ANY_NAN, 0, "sin_dd: no second part");
+            h, l = ganita_f64_cos_dd(x, y);
+            cw_2(h, l, CW_ANY_NAN, 0, "cos_dd: no second part");
+            if (i == 0) { continue; }
+            assert_eq(ganita_f64_sincos_td(x, y, 0.0, &out), 0, "sincos_td: its status");
+            cw_2(out[0], out[3], CW_ANY_NAN, CW_ANY_NAN, "sincos_td: no second part");
+            ganita_f64_sincos_td(x, 0.0, y, &out);
+            cw_2(out[0], out[3], CW_ANY_NAN, CW_ANY_NAN, "sincos_td: no third part");
+        }
+    }
+    # Below π/4 nothing is reduced: a NaN shows in the sum, and a part that is far too large only has to do no harm.
+    for (var k = 0; k < 6; k += 1) {
+        var z: f64 = bad[k];
+        var p, q = ganita_f64_sin_dd(0.5, z);
+        var u, v = ganita_f64_cos_dd(-0.5, z);
+        ganita_f64_sincos_td(0.5, z, z, &out);
+        var eh, el = ganita_f64_exp_dd(0.5, z);
+        var t0, t1, t2 = ganita_f64_exp_td(0.5, z, z);
+        if (k == 0) {
+            cw_2(p, u, CW_ANY_NAN, CW_ANY_NAN, "sin_dd, cos_dd: a NaN beside 0.5");
+            cw_2(out[0], out[3], CW_ANY_NAN, CW_ANY_NAN, "sincos_td: a NaN beside 0.5");
+            cw_2(ganita_f64_sum3_cr(eh, el, 0.0), ganita_f64_sum3_cr(t0, t1, t2), CW_ANY_NAN, CW_ANY_NAN,
+              "exp_dd, exp_td: a NaN beside 0.5");
+        }
+    }
+    # 1 less a quarter turn is -0.57; with -0.25 the angle is just past the table's last row, 0.787
+    var c, d = ganita_f64_sin_dd(1.0, -0.25);
+    cw_2(c, d, CW_ANY_NAN, 0, "sin_dd: a reduced angle of -0.82");
+    ganita_f64_sincos_td(1.0, -0.25, 0.0, &out);
+    cw_2(out[0], out[3], CW_ANY_NAN, CW_ANY_NAN, "sincos_td: a reduced angle of -0.82");
+    var far: f64 = 0x4290000000000000;           # 2^42
+    var tiny: f64 = 0x0010000000000000;
+    c, d = ganita_f64_sin_dd(far, tiny);
+    cw_2(c, d, CW_ANY_NAN, 0, "sin_dd: 2^42 with a second part");
+    c, d = ganita_f64_cos_dd(-far, tiny);
+    cw_2(c, d, CW_ANY_NAN, 0, "cos_dd: -2^42 with a second part");
+    ganita_f64_sincos_td(far, 0.0, tiny, &out);
+    cw_2(out[0], out[3], CW_ANY_NAN, CW_ANY_NAN, "sincos_td: 2^42 with a third part");
+    c, d = ganita_f64_sin_dd(far, 0.0);
+    cw_1(ganita_f64_sum3_cr(c, d, 0.0), cw_b(ganita_f64_sin_cr(far)), "sin_dd: 2^42 alone is taken");
+    c, d = ganita_f64_sin_dd(cw_f(0x428FFFFFFFFFFFFF), tiny);
+    cw_1(ganita_f64_sum3_cr(c, d, 0.0), cw_b(ganita_f64_sin_cr(cw_f(0x428FFFFFFFFFFFFF))), "sin_dd: below 2^42");
+    return 0;
+}
+
+# sincos_td writes six words, not a seventh, and a null out is -2 (docs/adr/0001).
+fn cw_out(): i64 {
+    var w: i64[8];
+    for (var i = 0; i < 8; i += 1) { w[i] = 77; }
+    assert_eq(ganita_f64_sincos_td(1.0, 0.0, 0.0, &w + 8), 0, "sincos_td: status");
+    assert(w[0] == 77 && w[7] == 77, "sincos_td: six words and no more");
+    assert_eq(w[1], cw_b(ganita_f64_sin_cr(1.0)), "sincos_td: sin 1 first");
+    assert_eq(w[4], cw_b(ganita_f64_cos_cr(1.0)), "sincos_td: cos 1 fourth");
+    ganita_f64_sincos_td(cw_f(CW_INF), 0.0, 0.0, &w + 8);
+    assert(w[0] == 77 && w[7] == 77 && w[2] == 0 && w[6] == 0, "sincos_td: six words for a NaN too");
+    assert_eq(ganita_f64_sincos_td(1.0, 0.0, 0.0, 0), 0 - 2, "sincos_td: a null out");
+    return 0;
+}
+
+# ================================================================
+# The private pieces, and why the guards are there
+# ================================================================
+
+fn cw_private(): i64 {
+    cw_1(_gcr_wide_nan(1.0), 0x7FF8000000000000, "wide_nan: of a number");
+    assert_eq(cw_b(_gcr_wide_nan(cw_f(CW_SNAN))), CW_QSNAN, "wide_nan: of a NaN");
+    cw_1(_gcr_wide_sum3_far(1.0, 2.0, 4.0), 0x401C000000000000, "wide_sum3_far: a finite sum");
+    var bad = 0;
+    for (var e = 0 - 1074; e <= 1023; e += 1) {
+        var s, t = _gcr_wide_scale(e);
+        var want = if (e < 0 - 1022) { 1 << (e + 1074) } else { (e + 1023) << 52 };
+        if (cw_b(s * t) != want) { bad += 1; }
+    }
+    assert_eq(bad, 0, "wide_scale: 2^e from -1074 to 1023");
+    var s1, t1 = _gcr_wide_scale(1024);
+    cw_2(s1, t1, 0x7FE0000000000000, 0x4000000000000000, "wide_scale: 2^1024 in two");
+    var v, sp = _gcr_wide_exp_special(1.0);
+    assert_eq(sp, 0, "wide_exp_special: 1 needs the work");
+    v, sp = _gcr_wide_exp_special(cw_f(CW_NINF));
+    assert(v == 0.0 && sp == 1, "wide_exp_special: -inf");
+    var h, l = _gcr_wide_sc(0.5, 0.0, 0);        # the way for every angle takes a small one too
+    cw_1(ganita_f64_sum3_cr(h, l, 0.0), cw_b(ganita_f64_sin_cr(0.5)), "wide_sc: sin 0.5");
+    var o: f64[6];
+    assert_eq(_gcr_wide_sc_none(1.0, &o), 0, "wide_sc_none");
+    cw_3(o[0], o[1], o[3], 0x7FF8000000000000, 0, 0x7FF8000000000000, "wide_sc_none: two NaNs");
+
+    # What the vendored kernels do where the public names guard them. A new tag that repairs one shows here, and the
+    # guard can go.
+    cw_1(_gcr_rn3(cw_f(CW_INF), 1.0, 1.0), CW_ANY_NAN, "kernel: rn3 of an infinity");
+    cw_1(_gcr_rn3(cw_f(CW_NMAX), cw_f(CW_MAX), cw_f(CW_MAX)), CW_ANY_NAN, "kernel: rn3 past the largest f64");
+    cw_1(_gcr_ro_sum(cw_f(CW_INF), 1.0), CW_MAX, "kernel: ro_sum of an infinity");
+    var r: f64[3];
+    _gcr_td_sqrt(0.0, 0.0, 0.0, &r);
+    cw_1(r[0], CW_ANY_NAN, "kernel: td_sqrt of 0");
+    var k0, k1, k2 = _gcr_ln_core(0, 0);
+    assert(k0 < -700.0, "kernel: ln_core of 0 is a number");
+    _gcr_expm1_td(-710.0, &r);
+    assert(r[0] != -1.0, "kernel: expm1_td below -708.4");
+    return 0;
+}
+
+# ================================================================
+# What they are for
+# ================================================================
+
+# The normal number of two draws of 32 bits, √(−2 ln u) · cos 2πv, rounded at the end
+# (docs/examples/08-a-formula-rounded-once.cyr has it line by line).
+fn cw_normal(first, second): f64 {
+    var part: f64 = 0x3DF0000000000000;          # 2^-32
+    var half: f64 = 0x3E00000000000000;          # 2^-31
+    var pi: f64 = 0x400921FB54442D18;
+    var pi_rest: f64 = 0x3CA1A62633145C07;
+    var h, l = ganita_f64_ln_dd(f64_from(first) * part);
+    h = -2.0 * h;
+    l = -2.0 * l;
+    var long: f64 = f64_sqrt(h);
+    var p, q = ganita_f64_two_prod(long, long);
+    var long_rest: f64 = ((h - p) - q + l) / (2.0 * long);
+    var quarter = (second + 0x20000000) >> 30;
+    var turn: f64 = f64_from(second - (quarter << 30)) * half;
+    var x, y = ganita_f64_two_prod(turn, pi);
+    y = y + turn * pi_rest;
+    var c: f64 = 0.0;
+    var d: f64 = 0.0;
+    if ((quarter & 1) == 0) { c, d = ganita_f64_cos_dd(x, y); } else { c, d = ganita_f64_sin_dd(-x, -y); }
+    if ((quarter & 3) >= 2) {
+        c = -c;
+        d = -d;
+    }
+    var r, s = ganita_f64_two_prod(long, c);
+    return r + (s + (long * d + long_rest * c));
+}
+
+fn cw_formula(): i64 {
+    for (var i = 0; i < CW_DRAW_COUNT; i += 1) {
+        cw_1(cw_normal(CW_DRAWS[3 * i], CW_DRAWS[3 * i + 1]), CW_DRAWS[3 * i + 2], "a normal number, the nearest");
+    }
+    return 0;
+}
+
+# Values cross by their bits when they have no type, as everywhere in the correctly rounded tier, and a typed f32 is
+# widened.
+fn cw_untyped(): i64 {
+    var x = 0x3FF8000000000000;                  # 1.5
+    var h, l = ganita_f64_ln_dd(x);
+    assert_eq(cw_b(ganita_f64_sum3_cr(h, l, 0.0)), cw_b(ganita_f64_ln_cr(1.5)), "untyped: ln 1.5");
+    var three = 0x4008000000000000;
+    var a, b, c = ganita_td_div(x, 0, 0, three, 0, 0);
+    cw_3(a, b, c, 0x3FE0000000000000, 0, 0, "untyped: 1.5/3");
+    var n: f32 = 0.75;
+    assert_eq(cw_b(ganita_f64_sum2_odd(n, n)), 0x3FF8000000000000, "typed f32: widened");
+    return 0;
+}
+
+test_group("sums and products without error");
+cw_exact_steps();
+test_group("sums rounded once, and to odd");
+cw_rounded_sums();
+test_group("three f64s");
+cw_td_steps();
+cw_td_edges();
+test_group("functions before they are rounded, against MPFR");
+cw_rows();
+test_group("special values");
+cw_specials();
+test_group("parts that are none");
+cw_wrong_parts();
+cw_out();
+test_group("the private pieces and the kernels' edges");
+cw_private();
+test_group("a formula, rounded once");
+cw_formula();
+cw_untyped();
+
+var cw_status = assert_summary();
+sys_exit_group(cw_status);

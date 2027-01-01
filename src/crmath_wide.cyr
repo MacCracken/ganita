@@ -1,0 +1,383 @@
+# ganita crmath_wide — the steps below the correctly rounded tier: sums and products that lose nothing, numbers held in
+# three f64s, and the logarithm, the exponential, the sine and the cosine before they are rounded (1.6.1).
+#
+# WHY THIS EXISTS. Every `_cr` function rounds once, and right, so a formula made of several of them rounds several
+# times: a standard normal number, √(−2 ln u)·cos 2πv, comes out up to 3 ulp off. Worked out in these steps and
+# rounded at the end it is the nearest f64 (1,000,000 of 1,000,000 draws). Asked for by joshua, for kiran and badal too
+# (docs/development/issues/archived/2027-01-01-the-wide-steps-have-no-public-names.md, docs/adr/0010).
+#
+# WHAT A NUMBER IN PARTS IS. Two or three f64s whose exact sum is the number, the largest first, each at most half a
+# unit in the last place of the one before it, to one part in 2^50: (h, l) from a `_dd` function, (h, m, l) from
+# a `_td` one or a ganita_td_ step. What these functions return is so, and what they take has to be: a second or third
+# part that is larger than that, or a NaN, gives a NaN or a number that means nothing, and never a read past a table.
+# The sum keeps 2^-106 of the number in two parts and 2^-159 in three, as long as the last part does not underflow:
+# from about 2^-900 up.
+#
+# WHAT IS PROMISED. The bound beside each function, over every argument it takes, and its special values; the same bits
+# on every target, a NaN's sign and payload apart. The bits themselves may move in a later release (its CHANGELOG says
+# so), a correctly rounded result's never: round at the end with ganita_f64_sum3_cr. Each bound is from a count of the
+# operations, src/crmath.cyr's or the one below, and scripts/oracle/wide_verify.py holds every function to it.
+#
+# WHERE IT COMES FROM. The kernels are src/crmath.cyr's, vendored (docs/adr/0006). This file names them, and guards
+# those that answer wrongly in silence, or read past a table, outside the arguments they were written for. Only
+# + − × ÷, f64_sqrt and integer operations, no fused multiply-add. ganita_f64_sum3_cr needs src/exact_sum.cyr.
+
+# A NaN for what has no value here: x itself, quieted, when it is one, else the quiet NaN.
+#must_use
+fn _gcr_wide_nan(x: f64): f64 {
+    if (x != x) {
+        var q: f64 = _gcr_api_quiet(x);
+        return q;
+    }
+    var n: f64 = _gcr_nan();
+    return n;
+}
+
+# ================================================================
+# Without error
+# ================================================================
+
+# (s, e) with s + e = a + b exactly: s is a + b rounded, e what that lost (Knuth's TwoSum). For every a and b whose sum
+# is finite, subnormal ones too, but for b = ±DBL_MAX: put the larger first then. Past that, e is a NaN.
+#inline
+#must_use
+fn ganita_f64_two_sum(a: f64, b: f64): (f64, f64) { return _gcr_two_sum(a, b); }
+
+# ganita_f64_two_sum in three operations for six (Dekker's FastTwoSum), for |a| >= |b|, or a = 0. ⚠ With |a| < |b| s
+# is right and e may not be, and nothing says so. Past the largest f64 e is a NaN or an infinity.
+#inline
+#must_use
+fn ganita_f64_fast_two_sum(a: f64, b: f64): (f64, f64) { return _gcr_fast_two_sum(a, b); }
+
+# (p, e) with p + e = a·b exactly: p is a·b rounded (Dekker's product on Veltkamp's split: no fused multiply-add is
+# needed, and with one the two are the same). For |a|, |b| < 2^996 and 2^-969 <= |a·b| < 2^1023, or a·b = 0. Above, e
+# is a NaN or an infinity, or still right. ⚠ Below 2^-969 the last bits of the product are below the smallest f64:
+# p + e is off by up to 2^-1073, and nothing says so.
+#inline
+#must_use
+fn ganita_f64_two_prod(a: f64, b: f64): (f64, f64) { return _gcr_two_prod(a, b); }
+
+# The f64 nearest to a + b + c when a partial sum went past the largest f64, or one of them is no number.
+#must_use
+fn _gcr_wide_sum3_far(a: f64, b: f64, c: f64): f64 {
+    var s: GanitaSum64;
+    ganita_sum64_clear(&s);
+    if (ganita_sum64_add(&s, a) + ganita_sum64_add(&s, b) + ganita_sum64_add(&s, c) == 0) {
+        var r: f64 = ganita_sum64_f64(&s);
+        return r;
+    }
+    if (a != a) { return _gcr_wide_nan(a); }
+    if (b != b) { return _gcr_wide_nan(b); }
+    if (c != c) { return _gcr_wide_nan(c); }
+    var inf: f64 = _GCR_INF;
+    if (f64_abs(a) != inf) { a = 0.0; }          # with b finite too, a + b could be an infinity of its own
+    var t: f64 = (a + b) + c;                    # infinities of one sign, or of both
+    if (t != t) { return _gcr_nan(); }
+    return t;
+}
+
+# The f64 nearest to a + b + c, rounded once, ties to even, for every a, b and c, in any order: the last step of a
+# formula in parts. ±∞ past the largest f64, never because a partial sum is; a sum of 0 is +0. An infinity gives itself,
+# infinities of both signs a NaN, and a NaN argument comes back quieted (the first of them).
+#must_use
+fn ganita_f64_sum3_cr(a: f64, b: f64, c: f64): f64 {
+    var r: f64 = _gcr_rn3(a, b, c);
+    if (r == r) { return r; }
+    var t: f64 = _gcr_wide_sum3_far(a, b, c);
+    return t;
+}
+
+# a + b rounded to odd: itself when it is an f64, else the one of its two neighbours whose last bit is 1. What is
+# rounded so keeps which side of a tie it was on, so it can be rounded again to fewer bits without a second error.
+# Where a + b is no finite number, a + b.
+#must_use
+fn ganita_f64_sum2_odd(a: f64, b: f64): f64 {
+    var s: f64 = a + b;
+    if (s - s != 0.0) { return s; }
+    if (f64_abs(a) > f64_abs(b)) {               # the larger one first: see ganita_f64_two_sum
+        var r: f64 = _gcr_ro_sum(a, b);
+        return r;
+    }
+    var t: f64 = _gcr_ro_sum(b, a);
+    return t;
+}
+
+# ================================================================
+# Three f64s
+# ================================================================
+
+# What the steps below promise, and for numbers of what size:
+#   norm      the same sum, exactly                         any three f64s up to 2^1020
+#   add       within 2^-154 of the larger of |a| and |b|    up to 2^1020
+#   add_f64   within 2^-157 of the larger of |a| and |d|    up to 2^1020
+#   mul       within 2^-153 of |a·b|                        |a|, |b| < 2^996 and 2^-900 <= |a·b| <= 2^1020
+#   mul_f64   within 2^-155 of |a·d|                        |a|, |d| < 2^996 and 2^-900 <= |a·d| <= 2^1020
+#   div       within 2^-151 of |a/b|                        2^-900 <= |a| <= 2^1020, |b| and 2^-900 <= |a/b| < 2^996
+#   sqrt      within 2^-150 of √a                           2^-900 <= a <= 2^1020
+# ⚠ Below these sizes the last bits are lost and nothing says so: take the numbers up by a power of two first, for a
+# root by an even one. Above them one of the three parts is a NaN, or the bound still holds. One is a NaN too for a
+# zero divisor, a root of a number below 0, and a part that is an infinity or a NaN, and so is ganita_f64_sum3_cr of
+# the three. It is the first one, but where only a last part came in so: add and mul leave the first alone then. A
+# result of 0 has either sign. Where k bits of a sum cancel, its parts are set apart to one part in 2^(50 − k) only,
+# and past 50 the first need not be the number any more: ganita_td_norm before it is compared, multiplied, divided or
+# rooted. ganita_f64_sum3_cr reads any three parts right.
+
+# The three parts of a0 + a1 + a2 set apart again, the sum kept exactly.
+#must_use
+fn ganita_td_norm(a0: f64, a1: f64, a2: f64): (f64, f64, f64) { return _gcr_td_norm(a0, a1, a2); }
+
+# a + b. Subtract with the three parts of b negated.
+#must_use
+fn ganita_td_add(a0: f64, a1: f64, a2: f64, b0: f64, b1: f64, b2: f64): (f64, f64, f64) {
+    return _gcr_td_add(a0, a1, a2, b0, b1, b2);
+}
+
+# a + d for an f64 d.
+#must_use
+fn ganita_td_add_f64(a0: f64, a1: f64, a2: f64, d: f64): (f64, f64, f64) { return _gcr_td_add_d(a0, a1, a2, d); }
+
+# a·b.
+#must_use
+fn ganita_td_mul(a0: f64, a1: f64, a2: f64, b0: f64, b1: f64, b2: f64): (f64, f64, f64) {
+    return _gcr_td_mul(a0, a1, a2, b0, b1, b2);
+}
+
+# a·d for an f64 d.
+#must_use
+fn ganita_td_mul_f64(a0: f64, a1: f64, a2: f64, d: f64): (f64, f64, f64) { return _gcr_td_mul_d(a0, a1, a2, d); }
+
+# a/b.
+#must_use
+fn ganita_td_div(a0: f64, a1: f64, a2: f64, b0: f64, b1: f64, b2: f64): (f64, f64, f64) {
+    var q: f64[3];
+    _gcr_td_div(a0, a1, a2, b0, b1, b2, &q);
+    return (q[0], q[1], q[2]);
+}
+
+# √a. √±0 is ±0.
+#must_use
+fn ganita_td_sqrt(a0: f64, a1: f64, a2: f64): (f64, f64, f64) {
+    if (a0 == 0.0 && a1 == 0.0 && a2 == 0.0) { return (a0, 0.0, 0.0); }
+    var s: f64[3];
+    _gcr_td_sqrt(a0, a1, a2, &s);
+    return (s[0], s[1], s[2]);
+}
+
+# ================================================================
+# Functions before they are rounded
+# ================================================================
+
+# ln x in two parts, within 2^-67 of |ln x|. Special values as ganita_f64_ln_cr's, in the first part, the others 0.
+# About its cost.
+#must_use
+fn ganita_f64_ln_dd(x: f64): (f64, f64) {
+    var b = load64(&x);
+    var up = 0;
+    if (((b - 0x0010000000000000) ^ 0x8000000000000000) >= 0xFFE0000000000000) {
+        var v, special = _gcr_ln_special(x);
+        if (special == 1) { return (_gcr_api_quiet(v), 0.0); }
+        var p54: f64 = 0x4350000000000000;       # a subnormal, 2^54 up
+        var xs: f64 = x * p54;
+        b = load64(&xs);
+        up = 0 - 54;
+    }
+    var hi, lo, err = _gcr_ln_core(b, up);
+    var s: f64 = hi + lo;
+    return (s, lo - (s - hi));
+}
+
+# ln x in three parts, within 2^-135 of |ln x|. Special values as ganita_f64_ln_dd's. About 50 times its cost.
+#must_use
+fn ganita_f64_ln_td(x: f64): (f64, f64, f64) {
+    var v, special = _gcr_ln_special(x);
+    if (special == 1) { return (_gcr_api_quiet(v), 0.0, 0.0); }
+    var r: f64[3];
+    _gcr_ln_acc_td(x, &r);
+    return (r[0], r[1], r[2]);
+}
+
+# log2 x in three parts, within 2^-135 of |log2 x|; log2(2^k) is k and two zeros. Special values as
+# ganita_f64_log2_cr's, in the first part.
+#must_use
+fn ganita_f64_log2_td(x: f64): (f64, f64, f64) {
+    var v, special = _gcr_ln_special(x);
+    if (special == 1) { return (_gcr_api_quiet(v), 0.0, 0.0); }
+    var e, mb = _gcr_log2_split(x);
+    var ef: f64 = f64_from(e);
+    if (mb == 0x3FF0000000000000) { return (ef, 0.0, 0.0); }
+    var m: f64 = mb;
+    var r: f64[3];
+    _gcr_ln_acc_td(m, &r);
+    var h, n, l = _gcr_td_mul(r[0], r[1], r[2], _GCR_CR_INVLN2_H, _GCR_CR_INVLN2_M, _GCR_CR_INVLN2_L);
+    return _gcr_td_add_d(h, n, l, ef);
+}
+
+# 2^e as two factors (first, second), for e from −1100 to 1100: what it scales meets one rounding, in the second.
+#must_use
+fn _gcr_wide_scale(e): (f64, f64) {
+    if (e > 1023) { return (_gcr_cr_pow2(e - 1), 2.0); }
+    if (e < 0 - 1022) { return (_gcr_cr_pow2(e + 1022), _gcr_cr_pow2(0 - 1022)); }
+    return (_gcr_cr_pow2(e), 1.0);
+}
+
+# What the exponential is where it needs no work: (its value, 1) for a NaN, past the largest f64 and below the smallest.
+#must_use
+fn _gcr_wide_exp_special(x: f64): (f64, i64) {
+    if (x != x) { return (_gcr_wide_nan(x), 1); }
+    var ovf: f64 = _GCR_CR_EXP_OVF;
+    var unf: f64 = _GCR_CR_EXP_UNF;
+    if (x > ovf) {
+        var inf: f64 = _GCR_INF;
+        return (inf, 1);
+    }
+    if (x < unf) { return (0.0, 1); }
+    return (0.0, 0);
+}
+
+# e^(x0 + x1) in two parts, within 2^-69 of it, and 2^-1073 more below 2^-900. By x0: +∞ above 709.782712893384, 0
+# below −745.1332191019411, a NaN quieted, each with a second part of 0.
+#must_use
+fn ganita_f64_exp_dd(x0: f64, x1: f64): (f64, f64) {
+    var v, special = _gcr_wide_exp_special(x0);
+    if (special == 1) { return (v, 0.0); }
+    var hi, lo, e = _gcr_exp_core(x0, x1);
+    var h, l = _gcr_fast_two_sum(hi, lo);
+    var s, t = _gcr_wide_scale(e);
+    return ((h * s) * t, (l * s) * t);
+}
+
+# e^(x0 + x1 + x2) in three parts, within 2^-135 of it, and 2^-1073 more below 2^-900. The ends as ganita_f64_exp_dd's.
+#must_use
+fn ganita_f64_exp_td(x0: f64, x1: f64, x2: f64): (f64, f64, f64) {
+    var v, special = _gcr_wide_exp_special(x0);
+    if (special == 1) { return (v, 0.0, 0.0); }
+    var r: f64[3];
+    var e = _gcr_exp_acc_core(x0, x1, x2, &r);
+    var s, t = _gcr_wide_scale(e);
+    return ((r[0] * s) * t, (r[1] * s) * t, (r[2] * s) * t);
+}
+
+# e^x − 1 in three parts, within 2^-135 of it. ±0 gives ±0; above 709.782712893384 +∞, below −745.1332191019411 −1.
+#must_use
+fn ganita_f64_expm1_td(x: f64): (f64, f64, f64) {
+    if (x == 0.0) { return (x, 0.0, 0.0); }
+    var v, special = _gcr_wide_exp_special(x);
+    if (special == 1) { return (if (x < 0.0) { -1.0 } else { v }, 0.0, 0.0); }
+    if (f64_abs(x) > 100.0) {                    # the kernel's scale wraps below -708.4 and is infinite at 709.782
+        var e0, e1, e2 = ganita_f64_exp_td(x, 0.0, 0.0);
+        return _gcr_td_add_d(e0, e1, e2, -1.0);
+    }
+    var r: f64[3];
+    _gcr_expm1_td(x, &r);
+    return (r[0], r[1], r[2]);
+}
+
+# sin (sel 0) or cos (sel 1) of x0 + x1 in two parts where |x0| > π/4, is 0, or is no number: what is not plain
+# _gcr_sc_eval.
+#must_use
+fn _gcr_wide_sc(x0: f64, x1: f64, sel): (f64, f64) {
+    var b = load64(&x0);
+    var a = b & 0x7FFFFFFFFFFFFFFF;
+    if (a == 0 && x1 == 0.0) { return (if (sel == 0) { x0 } else { 1.0 }, 0.0); }
+    if (a >= 0x7FF0000000000000) { return (_gcr_wide_nan(x0), 0.0); }
+    if (a >= 0x4290000000000000 && x1 != 0.0) { return (_gcr_nan(), 0.0); }      # 2^42: x1 may be a part of a turn
+    var x: f64 = a;
+    var y: f64 = x1;
+    if (b < 0) {                                 # cos is even, sin odd: two quarters on
+        y = -x1;
+        sel = sel + 2 - 2 * (sel & 1);
+    }
+    var k = 0;
+    var r0: f64 = 0.0;
+    var r1: f64 = 0.0;
+    if (a >= 0x4130000000000000) {               # from 2^20 on: Payne–Hanek
+        var r: f64[3];
+        k = _gcr_ph_reduce(a, &r);
+        r0 = r[0];
+        r1 = r[1];
+    } else {
+        var inv: f64 = _GCR_CR_SC_INVPIO2;
+        var p1: f64 = _GCR_CR_SC_P1;
+        var p2: f64 = _GCR_CR_SC_P2;
+        var p3: f64 = _GCR_CR_SC_P3;
+        var tt: f64 = (x * inv) + 6755399441055744.0;
+        var kd: f64 = tt - 6755399441055744.0;
+        k = load64(&tt) - 0x4338000000000000;
+        var s, e = _gcr_two_sum(x - (kd * p1), -(kd * p2));      # both differences exact
+        r0 = s;
+        r1 = e - (kd * p3);
+    }
+    var t, f = _gcr_two_sum(r0, y);
+    var rh, rl = _gcr_two_sum(t, r1 + f);
+    if (!(f64_abs(rh) < 0.787)) { return (_gcr_nan(), 0.0); }    # x1 was no second part, or a NaN: past the table
+    var hi, lo, err = _gcr_sc_eval((k + sel) & 3, rh, rl, 0.0);
+    return _gcr_fast_two_sum(hi, lo);
+}
+
+# sin(x0 + x1) in two parts, within 2^-66 of it, and for |x0| > π/4 2^-118·|x0| more, which counts only beside a
+# multiple of π; from 2^20 on with x1 = 0 it is 2^-66 alone. sin(±0) = ±0. A NaN for an infinite x0 and, quieted, for a
+# NaN; and for |x0| >= 2^42 with an x1 that is not 0, which may be whole turns there: take them off first. With x1 = 0
+# every x0 is taken.
+#must_use
+fn ganita_f64_sin_dd(x0: f64, x1: f64): (f64, f64) {
+    var a = load64(&x0) & 0x7FFFFFFFFFFFFFFF;
+    if (a == 0 || a > 0x3FE921FB54442D18) { return _gcr_wide_sc(x0, x1, 0); }
+    var hi, lo, err = _gcr_sc_eval(0, x0, x1, 0.0);              # |x0| <= π/4: nothing to reduce
+    var s: f64 = hi + lo;
+    return (s, lo - (s - hi));
+}
+
+# cos(x0 + x1) in two parts, as ganita_f64_sin_dd.
+#must_use
+fn ganita_f64_cos_dd(x0: f64, x1: f64): (f64, f64) {
+    var a = load64(&x0) & 0x7FFFFFFFFFFFFFFF;
+    if (a == 0 || a > 0x3FE921FB54442D18) { return _gcr_wide_sc(x0, x1, 1); }
+    var hi, lo, err = _gcr_sc_eval(1, x0, x1, 0.0);
+    var s: f64 = hi + lo;
+    return (s, lo - (s - hi));
+}
+
+# No sine and no cosine: a NaN in both first parts at out[0..5], and 0.
+fn _gcr_wide_sc_none(x0: f64, out: *f64): i64 {
+    for (var i = 0; i < 6; i += 1) { out[i] = 0.0; }
+    out[0] = _gcr_wide_nan(x0);
+    out[3] = out[0];
+    return 0;
+}
+
+# sin and cos of x0 + x1 + x2 in three parts each, at out[0..2] and out[3..5]: within 2^-135 of them, and with an x1 or
+# an x2 that is not 0 beside an |x0| > π/4 2^-198·|x0| more. The arguments ganita_f64_sin_dd gives a NaN for give one
+# here, in both first parts. Returns 0, or -2 for a null out.
+fn ganita_f64_sincos_td(x0: f64, x1: f64, x2: f64, out: *f64): i64 {
+    if (out == 0) { return 0 - 2; }
+    var b = load64(&x0);
+    var a = b & 0x7FFFFFFFFFFFFFFF;
+    var rest = x1 != 0.0 || x2 != 0.0;           # true for a NaN too
+    if (a >= 0x7FF0000000000000 || (a >= 0x4290000000000000 && rest)) { return _gcr_wide_sc_none(x0, out); }
+    var r: f64[3];
+    r[0] = x0;
+    r[1] = x1;
+    r[2] = x2;
+    var k = 0;
+    if (a > 0x3FE921FB54442D18) {
+        k = _gcr_sc_reduce_acc(a, &r);
+        if (b < 0) {
+            k = 0 - k;
+            r[0] = -r[0];
+            r[1] = -r[1];
+            r[2] = -r[2];
+        }
+        if (rest) {
+            var s0, s1, s2 = _gcr_td_add_d(r[0], r[1], r[2], x1);
+            var t0, t1, t2 = _gcr_td_add_d(s0, s1, s2, x2);
+            var n0, n1, n2 = _gcr_td_norm(t0, t1, t2);
+            r[0] = n0;
+            r[1] = n1;
+            r[2] = n2;
+            if (!(f64_abs(n0) < 0.787)) { return _gcr_wide_sc_none(x0, out); }
+        }
+    }
+    _gcr_sc_acc_td(k & 3, r[0], r[1], r[2], 1, out);
+    if (a == 0 && !rest) { out[0] = x0; }        # the kernel gives +0 for -0
+    return 0;
+}
