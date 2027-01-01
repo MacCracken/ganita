@@ -98,6 +98,33 @@ fn _gn_is_nan_pat(v): bool { return (v & 0x7FFFFFFFFFFFFFFF) > 0x7FF000000000000
 # (Sun, 1993; the FreeBSD msun copies)
 # ================================================================
 #
+# SUN'S NOTICES (1.6.2). fdlibm asks that its notice is preserved. Each stands in this file above the code it
+# belongs to, as its source file has it, and once more in LICENSE-THIRD-PARTY: keep them where they are.
+# scripts/notice_check.py compares the two and dist/ganita.cyr. In brackets is the function here.
+#
+# In s_expm1.c (_gn_expm1), s_log1p.c (_gn_log1p), s_tanh.c (ganita_f64_tanh) and s_asinh.c (ganita_f64_asinh):
+#
+# ====================================================
+# Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#
+# Developed at SunPro, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
+# In e_sinh.c (ganita_f64_sinh), e_cosh.c (ganita_f64_cosh), e_acosh.c (ganita_f64_acosh) and
+# e_atanh.c (ganita_f64_atanh):
+#
+# ====================================================
+# Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#
+# Developed at SunSoft, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
 # e^x - 1 and ln(1 + x) at small x are what every cancelling hyperbolic form
 # needs, and neither can be had from f64_exp / f64_ln: e^x near 1 carries an
 # absolute rounding of 2^-53, which is all of a small answer, and 1 + x is
@@ -545,6 +572,17 @@ fn ganita_f64_pow(base, exp): i64 {
 # pow core — a port of fdlibm's e_pow.c (Sun, 1993/2004; the FreeBSD msun copy)
 # ================================================================
 #
+# Sun's notice (see the expm1 / log1p kernels above).
+# In e_pow.c (_gn_pow_pos):
+#
+# ====================================================
+# Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+#
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
 # _gn_pow_pos(ax, y) = ax^y for a FINITE ax > 0 (subnormals included) and a finite,
 # non-zero y — every special case is answered by ganita_f64_pow before it. The method:
 # log2(ax) = t1 + t2 in about 70 bits (t1 has its low 32 bits clear), y·log2(ax) =
@@ -973,6 +1011,28 @@ fn ganita_f64_cbrt(x): i64 {
 # the tangent directly leaves one polynomial, and the divisions it still needs are
 # arranged so their rounding lands in a small correction term, not in the answer.
 #
+# Sun's notices (see the expm1 / log1p kernels above).
+# In s_tan.c (ganita_f64_tan):
+#
+# ====================================================
+# Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#
+# Developed at SunPro, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
+# In k_tan.c (_gn_k_tan):
+#
+# ====================================================
+# Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+#
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
 # A port of fdlibm 5.3 s_tan.c + k_tan.c (Sun; the FreeBSD msun copy), on stdlib
 # math's `_f64_rem_pio2` — the fdlibm argument reduction that f64_sin and f64_cos
 # lower to on every target. So tan reduces exactly as they do, for every finite
@@ -1240,6 +1300,8 @@ fn ganita_f64_atan2(y, x): i64 {
 # ================================================================
 # Inverse hyperbolic
 # ================================================================
+# Sun's notices for the log1p forms below stand above the expm1 / log1p kernels.
+#
 # Closes the symmetry with `ganita_f64_sinh` / `cosh` / `tanh` that's been
 # in this file since day one. Identity-based, except where the identity
 # cancels: `ln(1 + small)` rounds the 1 + small before ln sees it, and `x² − 1`
@@ -1520,6 +1582,18 @@ fn ganita_f64_hypot(x, y): i64 {
 # The forms people write instead are not fmod: x - trunc(x/y)·y and x - floor(x/y)·y
 # round the quotient (both give 0 for fmod(1, 0.1) = 0.09999999999999995), and the
 # floor form takes the divisor's sign (docs/development/issues/archived/2026-11-11-no-fmod.md).
+#
+# Sun's notice (see the expm1 / log1p kernels above).
+# In e_fmod.c (ganita_f64_fmod):
+#
+# ====================================================
+# Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#
+# Developed at SunSoft, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
 #
 # A port of hisab 3.4.1's f64_fmod (same author, same license), itself fdlibm's e_fmod
 # shape: integer bit operations only, so no toolchain, stdlib or target changes a bit.

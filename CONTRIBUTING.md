@@ -101,4 +101,5 @@ all four agree.
 
 ## License
 
-GPL-3.0-only.
+GPL-3.0-only. `LICENSE-THIRD-PARTY` names the code that is not ganita's own, with each notice word for word; the
+same notices stand in `src/`, above that code.

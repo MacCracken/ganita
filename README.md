@@ -175,4 +175,5 @@ cyrius build docs/examples/01-matrix-basics.cyr /tmp/ex01 && /tmp/ex01
 
 ## License
 
-GPL-3.0-only
+GPL-3.0-only. Some functions are ported from Sun's fdlibm, and one has coefficients from Cephes:
+[`LICENSE-THIRD-PARTY`](LICENSE-THIRD-PARTY) names them, with Sun's notices, which `dist/ganita.cyr` holds too.

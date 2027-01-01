@@ -1,0 +1,84 @@
+LICENSE-THIRD-PARTY: what ganita takes from other people's code
+
+ganita's own license is in LICENSE. Code in src/ is ported from fdlibm, and one function has its coefficients from
+Cephes. Each notice is written here as its source has it. Sun's stand in src/math_advanced.cyr and in dist/ganita.cyr
+too, above the code that they belong to; scripts/notice_check.py compares the three.
+
+
+1. fdlibm, by Sun Microsystems
+
+From FreeBSD's msun: https://github.com/freebsd/freebsd-src, lib/msun/src, branch main, read on 2027-01-01. The notice
+asks that it is preserved. In brackets is the function of src/math_advanced.cyr that is a port of the file, or that
+takes its form from it.
+
+In s_expm1.c (_gn_expm1), s_log1p.c (_gn_log1p), s_tanh.c (ganita_f64_tanh) and s_asinh.c (ganita_f64_asinh):
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+In e_sinh.c (ganita_f64_sinh), e_cosh.c (ganita_f64_cosh), e_acosh.c (ganita_f64_acosh) and
+e_atanh.c (ganita_f64_atanh):
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+In e_pow.c (_gn_pow_pos):
+
+====================================================
+Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+In s_tan.c (ganita_f64_tan):
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+In k_tan.c (_gn_k_tan):
+
+====================================================
+Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+In e_fmod.c (ganita_f64_fmod):
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+
+2. The Cephes Math Library, by Stephen L. Moshier
+
+The six coefficients of ganita_f64_tanh_fast below 0.625 (src/crmath_api.cyr) are those of its tanh.c (release 2.8,
+June 2000, "Copyright 1984, 1995, 2000 by Stephen L. Moshier"); https://www.netlib.org/cephes/readme says "What you see
+here may be used freely but it comes with no support or guarantee." and names no notice to keep.
