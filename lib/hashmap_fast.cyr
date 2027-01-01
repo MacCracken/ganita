@@ -3,9 +3,7 @@
 # Includes its own definers: alloc.cyr, string.cyr, vec.cyr, fnptr.cyr, hashseed.cyr.
 #
 # **Status: experimental.** Not in cyrius.cyml's `[deps].stdlib`
-# auto-prepend, and no program calls it (kavach, agnosai and agnostic
-# list it in their stdlib, but none calls an fhm_* fn — surveyed at
-# 6.7.3). Its tests: tests/tcyr/stdlib/hashmap_fast_*.tcyr and
+# auto-prepend. Its tests: tests/tcyr/stdlib/hashmap_fast_*.tcyr and
 # hashmap_ext.tcyr. Production code uses `lib/hashmap.cyr`
 # (open-addressing, 3 key-type surfaces). Kept in tree as a future
 # optimization candidate — promote it only once a consumer benchmarks

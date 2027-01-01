@@ -730,9 +730,10 @@ fn tcp_socket() : Result {
 
 # Create a UDP socket. Returns Result(fd). v6.2.3: AGNOS does NOT model BSD
 # UDP sockets — its datagram surface is a listener table (udp_bind #51 →
-# listener_id, udp_send/recv #52/#53). Agnos UDP consumers (dig/DNS) call the
-# raw sys_udp_* wrappers directly (see lib/syscalls_x86_64_agnos.cyr), so this
-# BSD shim fails loud on agnos rather than emitting an invalid socket() (#41).
+# listener_id, udp_send/recv #52/#53). A program that sends datagrams of its own there calls the
+# raw sys_udp_* wrappers (see lib/syscalls_x86_64_agnos.cyr), as this file's name lookup does
+# (_net_agnos_dns_ask, 6.8.8), so this BSD shim fails loud on agnos rather than emitting an
+# invalid socket() (#41).
 fn udp_socket() : Result {
     #ifdef CYRIUS_TARGET_AGNOS
     return Err(1);   # use sys_udp_bind/send/recv/unbind (#51-#54) on agnos
@@ -957,9 +958,8 @@ fn sock_accept(fd) : Result {
     # caller needing the peer addr should add sock_accept_from(fd, out) instead.
     var cfd = _net_os_accept(fd);
     if (cfd < 0) {
-        # v6.4.61 (Fix B): the would-block (-EAGAIN) return is the poll-loop's steady
-        # state — hand back the shared singleton instead of boxing a fresh Result
-        # each poll. A real error (rare) still boxes its own Err.
+        # The would-block (-EAGAIN) return is the poll-loop's steady state: it has a name of its own. (Since
+        # 6.6.0 no `Err` allocates, this one or another.)
         if ((0 - cfd) == _NET_EAGAIN) { return _net_eagain(); }
         return Err(0 - cfd);
     }
@@ -1064,20 +1064,10 @@ fn sock_recv(fd, buf, len) : Result {
 
 # ── Allocator-parameterised send/recv (v6.5.41) ──
 #
-# THE DEFECT (sandhi, filed against 6.4.86, reproducing unchanged on 6.5.39): every
-# `sock_send` / `sock_recv` allocates a **16-byte Result box from the GLOBAL bump allocator**
-# — measured `100x sock_send` → the global allocator grows exactly 1600 B. Its only reclaim is
-# `alloc_reset()`, which invalidates every pointer it has ever handed out, so a long-running
-# server can never call it. Unbounded growth, no consumer-side workaround.
-#
-# These peers take an allocator (`arena_allocator(n)`) and box through it instead, so a server
-# can reset a per-request arena. Layout is identical, so `is_ok` / `is_err_result` /
-# `result_unwrap` / `?` all work on the returned box unchanged.
-#
-# ⚠ THEY REDO THE SYSCALL RATHER THAN DELEGATING, and that is required, not stylistic:
-# `sock_send_a(a, ...) { var r = sock_send(...); ... }` would allocate the global box FIRST and
-# then re-box it, leaving the growth exactly as it was. Delegation cannot fix an allocation
-# that happens inside the callee.
+# NOTHING HERE ALLOCATES SINCE 6.6.0, when a `Result` became a pair of registers: `a` is taken and not used, and the
+# two answer what `sock_send` / `sock_recv` do. They came because a `Result` was a 16-byte box from the GLOBAL bump
+# allocator (a server that sent for ever grew for ever), and drew it from the caller's arena instead. The names stay
+# for the code that adopted them, as `ok_via` / `err_via` do (lib/result.cyr).
 #
 # ⚠ ONLY send/recv HAVE PEERS, and the reason is a drift hazard, not scope. These two are three
 # lines over the `_net_os_send`/`_net_os_recv` primitives with no per-target branches of their own. The other seven
@@ -1086,16 +1076,8 @@ fn sock_recv(fd, buf, len) : Result {
 # branches with genuinely different semantics per target — AGNOS merges bind+listen, its accept
 # is non-blocking, its connect does socket()+connect() in one. Duplicating those into `_a`
 # copies would fork per-target logic into two places that then drift, which is the defect class
-# this repo keeps finding. They are also cold: the filed measurement is the send/recv loop.
-# If they are ever needed, the right move is to make the ONE implementation allocator-aware,
-# not to clone it.
-#
-# ⭐ The real fix is upstream of all of this and is a different size class: the allocation is
-# not a `Result` or a net.cyr property at all — the enum payload-variant constructor lowering
-# (`src/frontend/parse/types/enum.cyr`) unconditionally calls the global `alloc`, so EVERY
-# payload-carrying enum in the language does this. Changing that representation touches 24 enum
-# declarations and 516 construction sites. See lib/result.cyr's `ok_via` header.
-# Send on a socket, boxing the Result through the caller's allocator. Returns Ok(n)/Err(errno).
+# this repo keeps finding.
+# Send on a socket, `a` not used. Returns Ok(n)/Err(errno).
 # Both `_a` forms are declared `: Result`, what they return (lib/result.cyr's ok_via / err_via,
 # 6.7.13's D37): `cyrius header` printed `cyr_val` for the pair, and callers compile
 # byte-identical. CHANGELOG [6.7.14]
@@ -1105,7 +1087,7 @@ fn sock_send_a(a, fd, buf, len): Result {
     return ok_via(a, n);
 }
 
-# Receive from a socket, boxing the Result through the caller's allocator. Ok(n)/Err(errno).
+# Receive from a socket, `a` not used. Ok(n)/Err(errno).
 fn sock_recv_a(a, fd, buf, len): Result {
     var n = _net_os_recv(fd, buf, len);
     if (n < 0) { return err_via(a, 0 - n); }
@@ -1873,8 +1855,9 @@ fn net_nameserver_ipv6(path, out16, out_scope): i64 {
 }
 
 # A 16-bit DNS transaction id from the kernel CSPRNG — a guessable id is what lets an off-path
-# attacker forge the answer (the Kaminsky class). /dev/urandom if getrandom fails (POSIX only);
-# -1 when neither yields 2 bytes, and the caller fails the lookup.
+# attacker forge the answer (the Kaminsky class). /dev/urandom if getrandom fails (Linux and macOS
+# only); -1 when neither yields 2 bytes, and the caller fails the lookup. On agnos the query's source
+# port is drawn here too (_net_agnos_udp_open).
 # ⛔ NEVER add a weak fallback (clock, stack address, pid): a predictable TXID is worse than a
 # failed lookup, which is exactly what the entropy-fallback hardening item closed. CHANGELOG [6.6.9]
 fn _net_dns_id(): i64 {
@@ -1882,14 +1865,17 @@ fn _net_dns_id(): i64 {
     store64(&b, 0);
     if (sys_getrandom(&b, 2, 0) == 2) { return load16(&b); }
     #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
     # ⛔ Not on Windows: sys_getrandom there is ProcessPrng, and "/dev/urandom" is a DRIVE-RELATIVE
     # path (C:\dev\urandom) that any local user can create and fill with fixed bytes. CHANGELOG [6.6.11]
+    # Nor on agnos, which has no such device: a file of that name would be somebody's. CHANGELOG [6.8.8]
     var fd = file_open("/dev/urandom", 0, 0);
     if (fd >= 0) {
         var n = file_read(fd, &b, 2);
         file_close(fd);
         if (n == 2) { return load16(&b); }
     }
+    #endif
     #endif
     return 0 - 1;
 }
@@ -1997,48 +1983,144 @@ fn _net_dns_answer(r, n, q, qlen): i64 {
     return 0 - 1;
 }
 
-# One datagram from the non-blocking socket `fd` into r[0, 512): its length, or -errno.
-fn _net_dns_recv(fd, r): i64 {
-    var n = _net_os_recv(fd, r, 512);
+#ifdef CYRIUS_TARGET_AGNOS
+# ── agnos: the datagrams of a lookup ──
+#
+# agnos has no datagram socket. A program takes a port (udp_bind#51, a listener of the kernel's table of
+# 8), sends from it (#52), asks whether something came to it (#53, which never waits) and gives it back
+# (#54). Until 6.8.8 no lookup used them, so a name was -1 there. CHANGELOG [6.8.8]
+# ⛔ No socket is connected, so three things are done here that the kernel does for a connected one: the
+# port is random, the sender is compared, and the listener is given back whatever the lookup came to.
+#
+# `h`, a lookup's 32 bytes: the listener (0), the nameserver as the kernel packs it (8), its port (16) and
+# both ports as #52 takes them (24).
+
+# The nameserver the kernel has from the DHCP lease (its gateway when the lease names none), packed as
+# net_parse_ipv4 packs, or -1: none yet, or a kernel that does not know the field. ⚠ The kernel's own form is
+# the other byte order: 10.0.2.3 is 0x0A000203 there and 0x0302000A here.
+fn _net_agnos_dns_server(): i64 {
+    var ns = sys_net_dns_server();
+    if (ns <= 0) { return 0 - 1; }
+    return _agnos_bswap32(ns);
+}
+
+# A listener on a random port from 1024 on: its id, the port in the 8 bytes at `sport`; or -1. The kernel
+# says -1 both to a port that is taken and when its table is full, so eight ports are tried.
+# ⛔ No fixed port when no random bytes are to be had: with the id it is all that a host off the path has to
+# guess (CYRIUS-2026-0062 was an id that never changed).
+fn _net_agnos_udp_open(sport): i64 {
+    for (var k = 0; k < 8; k += 1) {
+        var p = _net_dns_id();
+        if (p < 0) { return 0 - 1; }
+        if (p >= 1024) {
+            var lid = sys_udp_bind(p);
+            if (lid >= 0) { store64(sport, p); return lid; }
+        }
+    }
+    return 0 - 1;
+}
+
+# _net_dns_recv on agnos. What another address, or another port of the nameserver, sent is dropped here and
+# is no guess at the id: a connected socket never shows it either.
+# ⛔ 1 ms between two looks, after a stray one too. No longer: the kernel keeps ONE datagram for a listener,
+# the newest (its ABI note, agnos 1.45), so a stray one that comes behind the answer replaces it. No less: a
+# flood, or a clock that stands still, would hold the program for ever. The time spent is the clock's or the
+# sleeps', whichever is more.
+fn _net_agnos_dns_recv(h, r, ms): i64 {
+    var from[16];
+    var t0 = clock_now_ns();
+    var slept = 0;
+    while (1 == 1) {
+        memset(&from, 0, 16);
+        var n = sys_udp_recv(load64(h), r, 512, &from);
+        if (n < 0) { return 0 - 9; }
+        if (n > 0 && load64(&from) == load64(h + 8) && load64(&from + 8) == load64(h + 16)) { return n; }
+        var el = (clock_now_ns() - t0) / 1000000;
+        if (slept > el) { el = slept; }
+        if (el >= ms) { return 0 - 110; }
+        sys_sleep_ms(1);
+        slept += 1;
+    }
+    return 0 - 110;
+}
+
+# _net_dns_lookup's half of agnos: ask the nameserver `ns` (packed, network byte order) at `port` the query
+# q[0, qlen), as _net_dns_exchange. The one place that takes a listener, and the one that gives it back.
+fn _net_agnos_dns_ask(q, qlen, ns, port, ms): i64 {
+    var h[32];
+    var sport[8];
+    store64(&h, _net_agnos_udp_open(&sport));
+    if (load64(&h) < 0) { return 0 - 1; }
+    store64(&h + 8, _agnos_bswap32(ns));
+    store64(&h + 16, port & 0xFFFF);
+    store64(&h + 24, (load64(&sport) << 16) | (port & 0xFFFF));
+    var found = _net_dns_exchange(&h, q, qlen, ms);
+    sys_udp_unbind(load64(&h));
+    return found;
+}
+#endif
+
+# Send the query q[0, qlen) to the nameserver: true when all of it is out. `h` here and in the two below
+# is the non-blocking datagram socket connected to it, and on agnos _net_agnos_dns_ask's record (#52 answers
+# the length of the whole frame there, not the query's).
+fn _net_dns_send(h, q, qlen): bool {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sys_udp_send(load64(h + 8), load64(h + 24), q, qlen) > 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sock_send_all(h, q, qlen) == qlen;
+    #endif
+}
+
+# The nameserver's next datagram into r[0, 512), waited for at most `ms` milliseconds (> 0): its length, or
+# -errno; -110 when none came in that time.
+fn _net_dns_recv(h, r, ms): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _net_agnos_dns_recv(h, r, ms);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (_net_wait_ms(h, 0, ms) != 1) { return 0 - 110; }
+    var n = _net_os_recv(h, r, 512);
     #ifdef CYRIUS_TARGET_WIN
     # A datagram longer than the buffer: Windows fills the buffer and answers WSAEMSGSIZE, where
     # POSIX cuts it and answers 512. A stray one must not end the wait on either.
     if (n == 0 - _NET_EMSGSIZE) { return 512; }
     #endif
     return n;
+    #endif
 }
 
-# Send the query q[0, qlen) on `fd` — a non-blocking datagram socket connected to the nameserver —
-# and wait for its reply: the first A address, or a negative number. Two sends at most, each waited
-# on for 2 s from its send; with a bound `ms` >= 0 both are over by `ms`, and the first gives way at
-# half of it, so that a lost query is asked again however short the bound.
+# Send the query q[0, qlen) to the nameserver behind `h` (see _net_dns_send) and wait for its reply:
+# the first A address, or a negative number. Two sends at most, each waited on for 2 s from its send;
+# with a bound `ms` >= 0 both are over by `ms`, and the first gives way at half of it, so that a lost
+# query is asked again however short the bound. One loop for every target since 6.8.8.
 # ⛔ The clock ends a wait, never a datagram: each read used to wait its own 2 s, so a stray datagram
 # every 1.9 s held a lookup for 30 s, and an EMPTY datagram or a signal handler ended the try.
 # Eight strays still end one (each is a guess at the transaction id). CHANGELOG [6.7.22]
-fn _net_dns_exchange(fd, q, qlen, ms): i64 {
+fn _net_dns_exchange(h, q, qlen, ms): i64 {
     var r[512];
     var t0 = clock_now_ns();
     var found = 0 - 2;
     var tries = 0;
     while (found == 0 - 2 && tries < 2) {
-        if (sock_send_all(fd, q, qlen) != qlen) { return 0 - 1; }
-        var until = clock_now_ns() + 2000000000;
+        if (!_net_dns_send(h, q, qlen)) { return 0 - 1; }
+        var now = clock_now_ns();
+        var until = now + 2000000000;
         if (ms >= 0) {
             var cut = t0 + ms * 1000000;
-            if (tries == 0) { cut = t0 + ms * 500000; }
+            if (tries == 0 || now == t0) { cut = t0 + ms * 500000; }      # a clock that stands still: half for each
             if (cut < until) { until = cut; }
         }
         var reads = 0;
         while (found == 0 - 2 && reads < 8) {
             var left = until - clock_now_ns();
             if (left <= 0) { break; }
-            if (_net_wait_ms(fd, 0, (left + 999999) / 1000000) != 1) { break; }
-            var n = _net_dns_recv(fd, &r);
+            var n = _net_dns_recv(h, &r, (left + 999999) / 1000000);
             if (n >= 0) {
                 found = _net_dns_answer(&r, n, q, qlen);
                 reads += 1;
             } elif (n != 0 - 4 && n != 0 - 11 && n != 0 - 35) {
-                break;      # not EINTR, nor EAGAIN (Linux 11, Darwin 35): the port is closed, the net down
+                break;      # not EINTR, nor EAGAIN (Linux 11, Darwin 35): no reply came, or the net is down
             }
         }
         tries += 1;
@@ -2049,8 +2131,8 @@ fn _net_dns_exchange(fd, q, qlen, ms): i64 {
 # Resolve `host` by ONE DNS A query over UDP to the nameserver `ns` (packed, network byte
 # order) at `port`. Returns the first A address of the reply, or -1: a name DNS cannot carry,
 # no entropy for the query id, no socket, NXDOMAIN / no A record, or no reply (two sends, 2 s
-# each). Datagrams that are not the reply to this query are ignored, and the socket is
-# connected so only `ns` is heard.
+# each). Datagrams that are not the reply to this query are ignored, and only `ns` at `port` is
+# heard: the socket is connected, or on agnos the sender compared (6.8.8).
 # No heap: the query and reply buffers are on the stack (512 B — no EDNS is offered).
 fn net_dns_query_ipv4(host, ns, port): i64 {
     return net_dns_query_ipv4_ms(host, ns, port, 0 - 1);
@@ -2064,6 +2146,7 @@ fn net_dns_query_ipv4_ms(host, ns, port, ms): i64 {
     return _net_dns_lookup(host, ns, 0, 0, port, ms);
 }
 
+#ifndef CYRIUS_TARGET_AGNOS
 # A datagram socket connected to the nameserver at `port`: the packed IPv4 `ns`, or, when `ns6` is
 # not 0, the IPv6 address in the 16 bytes there on the interface with index `scope` (0: no scope).
 # The fd, or -1.
@@ -2075,16 +2158,14 @@ fn _net_dns_open(ns, ns6, scope, port): i64 {
         if (is_err_result(ct) == 1) { sock_close(fd); return 0 - 1; }
         return fd;
     }
-    #ifndef CYRIUS_TARGET_AGNOS
     var fd6 = sys_socket(AF_INET6, SOCK_DGRAM, 0);
     if (fd6 < 0) { return 0 - 1; }
     if (net_connect_nb6_scoped(fd6, ns6, port, scope, 2000) != _NET_CONN_NB_OK) { sock_close(fd6); return 0 - 1; }
     return fd6;
-    #endif
-    return 0 - 1;
 }
+#endif
 
-# net_dns_query_ipv4_ms against the nameserver _net_dns_open's arguments name.
+# net_dns_query_ipv4_ms against the nameserver _net_dns_open's arguments name (agnos has no IPv6: `ns6` is 0).
 fn _net_dns_lookup(host, ns, ns6, scope, port, ms): i64 {
     var lim = ms;
     if (lim > _NET_WAIT_MS_MAX) { lim = 0 - 1; }
@@ -2094,11 +2175,16 @@ fn _net_dns_lookup(host, ns, ns6, scope, port, ms): i64 {
     if (id < 0) { return 0 - 1; }
     var qlen = _net_dns_build(&q, id, host);
     if (qlen < 0) { return 0 - 1; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    var found = _net_agnos_dns_ask(&q, qlen, ns, port, lim);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var fd = _net_dns_open(ns, ns6, scope, port);
     if (fd < 0) { return 0 - 1; }
     var found = 0 - 1;
     if (sock_set_nonblocking(fd) >= 0) { found = _net_dns_exchange(fd, &q, qlen, lim); }
     sock_close(fd);
+    #endif
     if (found < 0) { return 0 - 1; }
     return found;
 }
@@ -2107,17 +2193,18 @@ fn _net_dns_lookup(host, ns, ns6, scope, port, ms): i64 {
 # takes, or -1. In order: a dotted-quad literal; `localhost` and any `*.localhost` name, which
 # are always 127.0.0.1 (RFC 6761); the IPv4 entries of /etc/hosts; one DNS A query to the first
 # IPv4 `nameserver` in /etc/resolv.conf, else to its first IPv6 one (6.7.22) — 127.0.0.1 when it
-# names none, as glibc does. agnos
-# has no BSD UDP socket, so there only the first three steps can succeed. On Windows the last
-# two steps are the system resolver instead (see _net_resolve_win).
+# names none, as glibc does. On agnos the query goes to the kernel's nameserver (the DHCP lease's), and to
+# the first IPv4 one in /etc/resolv.conf only when the kernel has none; with neither the answer is -1 (6.8.8:
+# until then only the first three steps could succeed there). On Windows the last two steps are the system
+# resolver instead (see _net_resolve_win).
 fn net_resolve_ipv4(host): i64 {
     return net_resolve_ipv4_ms(host, 0 - 1);
 }
 
 # net_resolve_ipv4 that is over within `ms` milliseconds: -1 when the time passes first, as for a
 # name that does not resolve (the caller holds the clock). < 0: no bound of its own, as
-# net_resolve_ipv4. The steps that ask no server — a literal, `localhost` and, on Linux and macOS, a
-# hosts-file name — answer whatever `ms` is, 0 included. On Windows the hosts file is part of the
+# net_resolve_ipv4. The steps that ask no server — a literal, `localhost` and, everywhere but on Windows,
+# a hosts-file name — answer whatever `ms` is, 0 included. On Windows the hosts file is part of the
 # system resolver's lookup, which is cancelled when the time passes (_net_resolve_win_ms); a Windows
 # before 8 has no lookup that can be cancelled, and answers -1 rather than run past `ms`.
 # CHANGELOG [6.7.22]
@@ -2142,19 +2229,28 @@ fn net_resolve_ipv4_ms(host, ms): i64 {
 # ⛔ An IPv6 nameserver is asked when no IPv4 one is listed: a resolv.conf that holds only IPv6 ones
 # (an IPv6-only network's, a container's) sent every lookup to 127.0.0.1, where nothing usually
 # answers. CHANGELOG [6.7.22]
+# ⛔ On agnos the kernel's nameserver goes first, and none is -1: nothing answers on 127.0.0.1 there, and
+# whoever takes port 53 would. CHANGELOG [6.8.8]
 fn _net_resolve_files(host, hosts, conf, port, ms): i64 {
     var t0 = clock_now_ns();
     var h = net_hosts_ipv4(hosts, host);
     if (h != 0 - 1) { return h; }
-    var ns = net_nameserver_ipv4(conf);
     var ns6 = 0;
     var b6[16];
     var scope[8];
     store64(&scope, 0);
+    #ifdef CYRIUS_TARGET_AGNOS
+    var ns = _net_agnos_dns_server();
+    if (ns == 0 - 1) { ns = net_nameserver_ipv4(conf); }
+    if (ns == 0 - 1) { return 0 - 1; }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var ns = net_nameserver_ipv4(conf);
     if (ns == 0 - 1) {
         if (net_nameserver_ipv6(conf, &b6, &scope) == 0) { ns6 = &b6; }
         else { ns = INADDR_LOOPBACK(); }
     }
+    #endif
     var left = ms;
     if (ms > 0) {
         left = ms - (clock_now_ns() - t0) / 1000000;

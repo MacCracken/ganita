@@ -42,12 +42,8 @@ var GRP_BUF_MAX = 0x1000000;
 var _grp_slot: i64[4];
 
 # Force a re-read of /etc/group on the next lookup. Use after
-# editing the file (e.g. `groupadd` from cyrius tooling).
-# No current downstream caller (audited v5.11.21); part of the
-# NSS cache-invalidation trio (pwd / grp / shadow) — intended
-# consumer is agnos / kavach user-management primitives. Trio
-# stays as a coherent surface; revisit at v6.0.0 dead-code sweep
-# if no claimant. See docs/audit/2026-05-11-zero-call-stdlib.md.
+# editing the file (e.g. `groupadd` from cyrius tooling), as its
+# two fellows do for lib/pwd.cyr and lib/shadow.cyr.
 # ⚠ Not while another thread looks something up here: the text it is reading becomes 0 (lib/pwd.cyr). CHANGELOG [6.8.3]
 fn grp_invalidate_cache(): i64 { return _io_keep_drop(&_grp_slot); }
 

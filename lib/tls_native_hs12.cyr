@@ -282,7 +282,8 @@ fn tls_native_12_verify_data(cipher, master48, label, label_len, handshake_hash,
 # ec_point_formats(uncompressed), and
 # signature_algorithms. NO supported_versions / key_share (those are
 # 1.3 — and the client's ECDHE share rides ClientKeyExchange, not the
-# hello). Buffers the message into CH_BUF/CH_LEN for the retroactive
+# hello). A second try (tls_native_set_fallback) says so with TLS_FALLBACK_SCSV
+# behind the suites (RFC 7507 §4). Buffers the message into CH_BUF/CH_LEN for the retroactive
 # transcript init. Returns the message length or a negative TLS_ERR_*:
 # TLS_ERR_BUFFER_FULL when `out` is too small, or when a long host name makes
 # the extensions more than the 65,535 bytes their length field can say
@@ -324,8 +325,11 @@ fn tls_native_12_build_client_hello(ctx, out, out_max): i64 {
     var sg_ext = 6 + 2 * _tn_groups_n(_tn_groups(ctx));
     var ext_block = sni_ext + sg_ext + 6 + 20 + 5 + 4 + alpn_ext;
     if (ext_block > 0xFFFF) { return _tn_ctx_fail(ctx, TLS_ERR_BUFFER_FULL); }
-    # cipher_suites = 2-byte len + six supported suites (12 bytes; .83 added RSA + AES-128)
-    var body_len = 2 + 32 + 1 + 2 + 12 + 2 + 2 + ext_block;
+    # cipher_suites = 2-byte len + six supported suites (12 bytes; .83 added RSA + AES-128) + a second try's SCSV
+    var again = load64(ctx + TLS_CTX_OFF_LOWERED);
+    var cs_len = 12;
+    if (again == 1) { cs_len = 14; }
+    var body_len = 2 + 32 + 1 + 2 + cs_len + 2 + 2 + ext_block;
     var total = _TLS_HANDSHAKE_HEADER_LEN + body_len;
     if (total > out_max) { return _tn_ctx_fail(ctx, TLS_ERR_BUFFER_FULL); }
     tls_native_handshake_write_header(out, TLS_HS_CLIENT_HELLO, body_len);
@@ -333,13 +337,14 @@ fn tls_native_12_build_client_hello(ctx, out, out_max): i64 {
     _tn_be16_w(p, 0x0303); p = p + 2;
     memcpy(p, crand, 32); p = p + 32;
     store8(p, 0); p = p + 1;                          # legacy_session_id (empty)
-    _tn_be16_w(p, 12); p = p + 2;                      # cipher_suites length (6 suites); see CHANGELOG [6.0.83]
+    _tn_be16_w(p, cs_len); p = p + 2;                  # cipher_suites length (6 suites); see CHANGELOG [6.0.83]
     _tn_be16_w(p, TLS12_ECDHE_ECDSA_AES256_GCM_SHA384); p = p + 2;
     _tn_be16_w(p, TLS12_ECDHE_ECDSA_CHACHA20_SHA256); p = p + 2;
     _tn_be16_w(p, TLS12_ECDHE_ECDSA_AES128_GCM_SHA256); p = p + 2;
     _tn_be16_w(p, TLS12_ECDHE_RSA_AES256_GCM_SHA384); p = p + 2;
     _tn_be16_w(p, TLS12_ECDHE_RSA_AES128_GCM_SHA256); p = p + 2;
     _tn_be16_w(p, TLS12_ECDHE_RSA_CHACHA20_SHA256); p = p + 2;
+    if (again == 1) { _tn_be16_w(p, _TN_FALLBACK_SCSV); p = p + 2; }
     store8(p, 1); p = p + 1; store8(p, 0); p = p + 1;  # legacy_compression null
     _tn_be16_w(p, ext_block); p = p + 2;
     if (sni_ext > 0) {
@@ -492,17 +497,18 @@ fn _tn_sh_is_tls13(sh, sh_len): i64 {
 # (_tn_client_alpn_answer: exactly one name we offered), and
 # reverse-maps the chosen wire ciphersuite to the internal AEAD identity
 # (rejecting unsupported), storing the identity at OFF_CIPHER plus the
-# server random and version 0x0303. (No RFC 8446 §4.1.3
-# downgrade-sentinel check — a 1.2-pinned client never offered 1.3, so
-# there is nothing to downgrade from.) Returns TLS_OK or a negative
+# server random and version 0x0303. The mark of RFC 8446 §4.1.3 in the
+# random, a server that has TLS 1.3, is refused on a second try alone
+# (tls_native_set_fallback): a client that asked for TLS 1.2 first never
+# offered 1.3, and there is nothing it was lowered from. Returns TLS_OK or a negative
 # TLS_ERR_* (ctx → ERROR) with the alert for the server recorded
 # (_tn_hs_refuse; tls_native_connect_12 sends it): malformed, a session
 # id over 32 bytes or a non-empty extended_master_secret echo
 # (decode_error); a message other than a ServerHello
 # (unexpected_message); a version other than 0x0303
 # (protocol_version); an extension we did not offer, supported_versions
-# included (unsupported_extension); a suite we did not offer, a
-# non-null compression method, an extension carried twice, an ALPN
+# included (unsupported_extension); the mark on a second try, a suite we
+# did not offer, a non-null compression method, an extension carried twice, an ALPN
 # protocol we did not offer (illegal_parameter); a renegotiation_info
 # that is not empty (handshake_failure, RFC 5746 §3.4).
 # ⛔ 6.7.14 — WHY. This looked up supported_versions, renegotiation_info,
@@ -526,13 +532,15 @@ fn tls_native_client_parse_server_hello_12(ctx, sh, sh_len): i64 {
     }
     var body = sh + _TLS_HANDSHAKE_HEADER_LEN;
     if (blen < 2 + 32 + 1 + 2 + 1) { return _tn_hs_refuse(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
-    if (_tn_be16_r(body) != 0x0303) { return _tn_hs_refuse(ctx, TLS_AD_PROTOCOL_VERSION, TLS_ERR_PROTOCOL); }
+    # No version in common: TLS_ERR_VERSION, as libssl has it (it was TLS_ERR_PROTOCOL). CHANGELOG [6.8.8]
+    if (_tn_be16_r(body) != 0x0303) { return _tn_hs_refuse(ctx, TLS_AD_PROTOCOL_VERSION, TLS_ERR_VERSION); }
     var rnd = body + 2;
-    # No RFC 8446 §4.1.3 downgrade-sentinel check here: this path is only
-    # reached on a 1.2-pinned client (max_ver==1.2), which never offered
-    # 1.3, so there is no downgrade to detect — and a 1.3-capable peer that
-    # legitimately negotiates 1.2 sets the sentinel, so checking it would
-    # wrongly abort conformant servers.
+    # On a second try the mark proves that the first one was broken on the way: this server has TLS 1.3. Without
+    # the call it says nothing, and every conformant server sets it for a client that asks for TLS 1.2, so to refuse
+    # it then would shut them out. CHANGELOG [6.8.8]
+    if (load64(ctx + TLS_CTX_OFF_LOWERED) == 1) {
+        if (_tn_random_lowered(rnd) == 1) { return _tn_hs_refuse(ctx, TLS_AD_ILLEGAL_PARAMETER, TLS_ERR_VERSION); }
+    }
     var srand = _tn_alloc(ctx, _TLS_RANDOM_LEN);
     if (srand == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
     memcpy(srand, rnd, 32);
@@ -1067,7 +1075,9 @@ fn _tn_srv_next_msg(ctx, fd, rbuf, rcap, hb, hcap, hlenp, hposp, is13): i64 {
             pl = tls_native_server_open_handshake(ctx, rbuf, rl, hb + hl, hcap - hl, &ct);
             if (pl < 0) { return _tn_ctx_fail(ctx, pl); }              # 6.6.14: an open error fails the ctx
         }
-        var hx = _tn_hs_expect_ct(ctx, ct, TLS_CT_HANDSHAKE);
+        var body = rbuf + TLS_RECORD_HEADER_LEN;
+        if (is13 == 1) { body = hb + hl; }
+        var hx = _tn_hs_expect_ct(ctx, ct, TLS_CT_HANDSHAKE, body, pl);
         if (hx != TLS_OK) { return hx; }
         if (pl <= 0) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_RECORD); }
         if (is13 == 0) {
@@ -1418,16 +1428,35 @@ fn _tn_ch_is_tls13(ch_msg, ch_len): i64 {
     var found = _tn_find_ext(body + pos, ext_total, TLS_EXT_SUPPORTED_VERSIONS, &dp, &dl);
     if (found == 0 - 1) { return 0 - 1; }
     if (found == 0) { return 0; }
+    return _tn_versions_have(dp, dl, 0x0304);
+}
+
+# 1 if a ClientHello's supported_versions (`dp`, `dl` bytes) lists version `v`, 0 if not, -1 if it is malformed.
+fn _tn_versions_have(dp, dl, v): i64 {
     if (dl < 3) { return 0 - 1; }
     var n = load8(dp) & 0xFF;
     if (1 + n != dl) { return 0 - 1; }
     if ((n & 1) != 0) { return 0 - 1; }
     var i = 0;
     while (i + 2 <= n) {
-        if (_tn_be16_r(dp + 1 + i) == 0x0304) { return 1; }
+        if (_tn_be16_r(dp + 1 + i) == v) { return 1; }
         i = i + 2;
     }
     return 0;
+}
+
+# 1 if the client whose ClientHello body starts at `body`, with `ext_total` bytes of extensions at `ext`, can do TLS
+# 1.2, 0 if not, -1 for a malformed supported_versions. That extension decides where it is sent (RFC 8446 §4.2.1: a
+# server "MUST only select a version of TLS present in that extension"); without it client_version is the highest the
+# client has (RFC 5246 §E.1), and one above TLS 1.2 can do that too.
+fn _tn_ch_has_12(body, ext, ext_total): i64 {
+    var dp = 0;
+    var dl = 0;
+    if (_tn_find_ext(ext, ext_total, TLS_EXT_SUPPORTED_VERSIONS, &dp, &dl) == 1) {
+        return _tn_versions_have(dp, dl, 0x0303);
+    }
+    if (_tn_be16_r(body) < 0x0303) { return 0; }
+    return 1;
 }
 
 # Server: parse a TLS 1.2 ClientHello body — capture client_random, pick the first offered
@@ -1440,6 +1469,8 @@ fn _tn_ch_is_tls13(ch_msg, ch_len): i64 {
 # in TLS 1.2 the client's list also bounds an ECDSA certificate's curve (RFC 8422 §5.1: an ECC
 # suite only if the handshake completes within the client's curves), so a list without it leaves
 # no suite to negotiate: handshake_failure. (An Ed25519 certificate is not bound by the list.)
+# A client that cannot do TLS 1.2 is refused with protocol_version (_tn_ch_has_12), and a second try, at a server that
+# has TLS 1.3 too, with inappropriate_fallback (6.8.8).
 # Returns the chosen WIRE ciphersuite (>0) or a negative TLS_ERR_* with the alert recorded
 # (_tn_hs_fail).
 # ⛔ 6.6.15 — WHY. The 1.2 server never read supported_groups and sent an x25519
@@ -1467,6 +1498,7 @@ fn _tn_12_parse_client_hello(ctx, body, blen): i64 {
     if (pos + cs_len > blen) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
     # cipher_suites holds 2-byte values: half a one was left unread. CHANGELOG [6.8.3]
     if ((cs_len & 1) != 0) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
+    var cs = body + pos;
     var chosen = 0;
     var j = 0;
     while (j + 2 <= cs_len) {
@@ -1514,6 +1546,19 @@ fn _tn_12_parse_client_hello(ctx, body, blen): i64 {
         if (xw == 0) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
         has_ext = 1;
     }
+    # The version first. ⛔ 6.8.8 — WHY. This parser never asked for it: a client with TLS 1.3 alone was told
+    # handshake_failure, as if no suite would do, and may not try again for that; one with TLS 1.1 got a TLS 1.2
+    # ServerHello, whatever its hello said. CHANGELOG [6.8.8]
+    var v12 = _tn_ch_has_12(body, body + pos, ext_total);
+    if (v12 < 0) { return _tn_hs_fail(ctx, TLS_AD_DECODE_ERROR, TLS_ERR_BAD_HANDSHAKE); }
+    if (v12 == 0) { return _tn_hs_fail(ctx, TLS_AD_PROTOCOL_VERSION, TLS_ERR_VERSION); }
+    # A second try with TLS 1.2 (RFC 7507 §3) at a server that has TLS 1.3: the first one was broken on the way, or the
+    # client gave up too soon. It is told, and gets no TLS 1.2 connection. CHANGELOG [6.8.8]
+    if (load64(ctx + TLS_CTX_OFF_LOWERED) == 1) {
+        if (_tn_suites_have(cs, cs_len, _TN_FALLBACK_SCSV) == 1) {
+            return _tn_hs_fail(ctx, TLS_AD_INAPPROPRIATE_FALLBACK, TLS_ERR_VERSION);
+        }
+    }
     if (_tn_12_cm_has_null(cmp, cm_len) != 1) {
         return _tn_hs_fail(ctx, TLS_AD_ILLEGAL_PARAMETER, TLS_ERR_HANDSHAKE_FAILED);
     }
@@ -1548,6 +1593,20 @@ fn _tn_12_parse_client_hello(ctx, body, blen): i64 {
     store64(ctx + TLS_CTX_OFF_GROUP, group);
     store64(ctx + TLS_CTX_OFF_CIPHER, tls_native_12_cipher_aead_identity(chosen));
     return chosen;
+}
+
+# TLS_FALLBACK_SCSV (RFC 7507): no cipher suite, but a client's word in the list of them that it has tried a higher
+# version before. No server can choose it.
+const _TN_FALLBACK_SCSV = 0x5600;
+
+# 1 if a ClientHello's cipher_suites (`cs`, `n` bytes, an even number) lists `w`, else 0.
+fn _tn_suites_have(cs, n, w): i64 {
+    var i = 0;
+    while (i < n) {
+        if (_tn_be16_r(cs + i) == w) { return 1; }
+        i = i + 2;
+    }
+    return 0;
 }
 
 # 1 if a TLS 1.2 ClientHello's compression_methods (`cm`, `n` bytes, n >= 1) lists the null method
@@ -1725,9 +1784,10 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
     while (fdone == 0) {
         var rl = _tn_read_rec(ctx, sock_fd, inbuf, cap, _TN_CCS_REFUSE);
         if (rl < 0) { return _tn_read_fail(ctx, rl); }
-        var hx_rec = _tn_hs_expect_ct(ctx, load8(inbuf) & 0xFF, TLS_CT_HANDSHAKE);
-        if (hx_rec != TLS_OK) { return hx_rec; }
         var paylen = rl - TLS_RECORD_HEADER_LEN;
+        var hx_rec = _tn_hs_expect_ct(ctx, load8(inbuf) & 0xFF, TLS_CT_HANDSHAKE,
+          inbuf + TLS_RECORD_HEADER_LEN, paylen);
+        if (hx_rec != TLS_OK) { return hx_rec; }
         # A zero-length handshake record makes no progress; reject it so a peer
         # streaming empty records can't spin this loop forever. See CHANGELOG [6.0.83].
         if (paylen <= 0) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_RECORD); }
@@ -1825,7 +1885,7 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
     var sct = 0;
     var sfinlen = tls_native_12_open(ctx, inbuf, srl, sfin, 64, &sct);
     if (sfinlen < 0) { return _tn_ctx_fail(ctx, sfinlen); }
-    var hx_sfin = _tn_hs_expect_ct(ctx, sct, TLS_CT_HANDSHAKE);
+    var hx_sfin = _tn_hs_expect_ct(ctx, sct, TLS_CT_HANDSHAKE, sfin, sfinlen);
     if (hx_sfin != TLS_OK) { return hx_sfin; }
     var vr = tls_native_12_verify_finished(ctx, sfin, sfinlen, "server finished");
     if (vr != TLS_OK) { return _tn_ctx_fail(ctx, vr); }
@@ -1875,6 +1935,10 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     if (_tn_rand_bytes(srand, _TLS_RANDOM_LEN) != _TLS_RANDOM_LEN) {
         return _tn_ctx_fail(ctx, TLS_ERR_INTERNAL);
     }
+    # RFC 8446 §4.1.3: a server that has TLS 1.3 and answers with TLS 1.2 MUST end its random so (_tn_random_lowered).
+    # ⛔ 6.8.8 — WHY. It did not, so a client whose TLS 1.3 was taken out of its first try on the way could not find out.
+    # CHANGELOG [6.8.8]
+    if (load64(ctx + TLS_CTX_OFF_LOWERED) == 1) { memcpy(srand + 24, "DOWNGRD\x01", 8); }
     store64(ctx + TLS_CTX_OFF_SERVER_RANDOM, srand);
     var er = _tn_ephemeral_keygen(ctx, group);
     if (er != TLS_OK) { return _tn_ctx_fail(ctx, er); }
@@ -1978,7 +2042,7 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     var fct = 0;
     var cfinlen = tls_native_12_open(ctx, inbuf, crl, cfin, 64, &fct);
     if (cfinlen < 0) { return _tn_ctx_fail(ctx, cfinlen); }
-    var hx_cfin = _tn_hs_expect_ct(ctx, fct, TLS_CT_HANDSHAKE);
+    var hx_cfin = _tn_hs_expect_ct(ctx, fct, TLS_CT_HANDSHAKE, cfin, cfinlen);
     if (hx_cfin != TLS_OK) { return hx_cfin; }
     var vr = tls_native_12_verify_finished(ctx, cfin, cfinlen, "client finished");
     if (vr != TLS_OK) { return _tn_ctx_fail(ctx, vr); }

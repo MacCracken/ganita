@@ -1004,7 +1004,8 @@ fn _async_resolve_task(ctx): i64 {
 # without an A record, a closed port, or no reply to two sends of 2 s each. The query's id is
 # random, and only the reply to this query is taken: its id and its question, from the
 # nameserver's address. `host` is read here, not later. The reactor parks on the UDP reply, so
-# other tasks run concurrently; async_with_timeout bounds a lookup more tightly. Linux only.
+# other tasks run concurrently; async_with_timeout bounds a lookup more tightly. This arm is
+# Linux's: agnos and Windows have their own (lib/async_agnos.cyr, lib/async_win.cyr), macOS none.
 # v6.4.40 (async DNS). CHANGELOG [6.8.2]
 fn async_resolve(rt, ns_addr, ns_port, host): i64 {
     var q[288];

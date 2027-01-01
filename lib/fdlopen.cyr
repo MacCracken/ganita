@@ -123,8 +123,8 @@ include "lib/dynlib.cyr"
 include "lib/fnptr.cyr"
 include "lib/io.cyr"         # env_block: the helper path's HOME (_fdlopen_helper_path)
 
-# Error codes — cyrius enums don't accept negative literals, so these
-# live as plain constants. Returned as negative values from init:
+# Error codes, returned as negative values from init. The names stand in this text
+# alone, no constant has them: compare with the number.
 #
 #   FDL_ERR_HELPER_MISSING    = -1  ~/.cyrius/dlopen-helper not found (how to build it: ERROR CODES, above)
 #   FDL_ERR_LDSO_MISSING      = -2  ld-linux-x86-64.so.2 not found

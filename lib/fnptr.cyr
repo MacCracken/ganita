@@ -95,9 +95,10 @@
 #   * float / double args — SysV puts them in xmm0..xmm7, AAPCS64 in
 #     v0..v7. fncallN doesn't touch SSE / FP registers.
 #   * variadic callees — SysV variadic requires AL = number of SSE
-#     regs used; fncallN doesn't set AL. On aarch64 variadic uses x8
-#     as the indirect result register, which fncallN also doesn't
-#     set up.
+#     regs used; fncallN doesn't set AL. On an Apple-silicon Mac C
+#     reads the variable arguments from the stack, where fncallN puts
+#     none of its first six. (Integers to a variadic C function work on
+#     aarch64 and riscv64 Linux.)
 #   * C functions with >6 args on aarch64 — cyrius's 6-register
 #     convention diverges from AAPCS64's 8-register convention.
 #     fncall7/fncall8 are cyrius-to-cyrius-safe but NOT AAPCS64-

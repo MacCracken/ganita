@@ -13,10 +13,6 @@ include "lib/freelist.cyr"   # fork_safe (fork_with_pre_exec, which agnos does n
 # that replace common closure uses: for_each, filter, map, pre_exec.
 
 # Apply fn(item) to each element of a vec.
-# Speculative iterator-style API; no current downstream consumer
-# claims it (audited v5.11.21). Revisit at v5.12.x agent-runtime
-# work; v6.0.0 dead-code sweep is the deprecation window if
-# unclaimed. See docs/audit/2026-05-11-zero-call-stdlib.md.
 fn for_each(v, fp): i64 {
     var len = vec_len(v);
     var fi = 0;

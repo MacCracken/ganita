@@ -49,7 +49,8 @@ enum SysNr {
     SYS_READLINKAT = 1078;
     SYS_LINKAT = 1037;
     SYS_RENAMEAT = 264;   # x86_64's number: riscv64 has renameat2 alone, and gets it with flags 0
-    SYS_RENAMEAT2 = 1276;
+    SYS_RENAMEAT2 = 1276;   # → sys_renameat2 (6.8.7)
+    SYS_UMASK = 1166;       # → sys_umask (6.8.7)
     SYS_FACCESSAT = 1048;
     SYS_FCHMOD = 1052;
     SYS_FCHMODAT = 1053;

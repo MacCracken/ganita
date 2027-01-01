@@ -51,8 +51,7 @@
 # v5.4.14 added key_type to fix the Str-struct key collision bug
 # surfaced by majra's soak test (hash_str was byte-walking a Str
 # struct's raw bytes until NUL, producing address-derived hashes
-# with ~3% entry loss). At v6.0.0 the map collapses to Str-only
-# and this branching goes away (see docs/development/roadmap.md).
+# with ~3% entry loss).
 #
 # v5.5.20 added u64 keys (mabda cache hot-path). Benchmark target:
 # `shader_cache_hit` 553 → ≤ 50 ns (was 15× Rust). Implementation

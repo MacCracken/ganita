@@ -2,11 +2,11 @@
 # Usage: include "lib/tls.cyr"
 # Includes its own definers: fdlopen.cyr (the libssl bridge, 6.6.9) and tls_native.cyr.
 #
-# Formal contract: `docs/development/lib-tls-contract.md` (pinned at 6.6.13).
-# That doc is the invariant layer — verb return semantics, lifecycle
-# ordering, and ABI guarantees. Changes to the per-fn docstrings below
-# MUST preserve those guarantees unless the contract is amended in
-# the same patch.
+# Formal contract: `docs/development/lib-tls-contract.md` (its head names the
+# release it holds for). That doc is the invariant layer — verb return
+# semantics, lifecycle ordering, and ABI guarantees. Changes to the per-fn
+# docstrings below MUST preserve those guarantees unless the contract is
+# amended in the same patch.
 #
 # 6.6.9: this file INCLUDES lib/fdlopen.cyr (below). It used to tell callers to include it first,
 # on the grounds that the preprocessor's 1 MB output cap could not absorb it; that cap is 24 MB
@@ -40,9 +40,12 @@
 #   tls_set_deadline(ctx, abs_ns) → bound the handshake and every read/write (6.6.13) — 0 / TLS_ERR_*
 #   tls_set_idle_timeout(ctx, ms) → …by inactivity, beside the deadline (6.7.22) — 0 / TLS_ERR_*
 #   tls_pending(ctx)           → plaintext bytes already held for the next tls_read (6.7.22), or TLS_ERR_*
+#   tls_get_last_error(ctx)    → why it failed: a TLS_ERR_*, 0 for a connection that has not (6.8.8)
+#   tls_get_peer_alert(ctx)    → the number of the alert the peer ended it with, 0 for none (6.8.8)
+#   tls_set_fallback(handle)   → in the hook: this is a second try, with TLS 1.2 (6.8.8) — 0 / other
 #   tls_close(ctx)             → 0
 #
-# ctx layout (48 bytes on libssl since 6.7.22, 40 on native):
+# ctx layout (56 bytes on libssl since 6.8.8, 40 on native):
 #   +0   SSL_CTX*  (libssl)  /  native ctx (native backend)
 #   +8   SSL*      (libssl, never 0)  /  0  (native backend) — the backend tag every verb reads
 #        (_tls_shim_native, 6.6.17)
@@ -53,6 +56,7 @@
 #        tls_accept_complete recorded (libssl, 6.6.16 — _tls_libssl_complete_fail)  /  unused,
 #        never written (native: the native ctx keeps its own failure state)
 #   +40  the idle timeout in ms, 0 = none (libssl only, 6.7.22 — _TLS_SHIM_OFF_IDLE)
+#   +48  the number of the peer's alert, 0 = none (libssl only, 6.8.8 — _TLS_SHIM_OFF_ALERT)
 #
 # Backend (.80, Mini-arc E bite 4): lib/tls.cyr keeps BOTH transports.
 #
@@ -90,9 +94,13 @@ include "lib/tls_native.cyr"
 # named no terminal error (_tls_libssl_complete_fail). CHANGELOG [6.6.16]
 var TLS_ERR_NOT_IMPLEMENTED = 0 - 1;
 var TLS_ERR_HANDSHAKE_FAILED = 0 - 2;
+# 6.8.8: why a handshake failed, where OpenSSL says so (_tls_ssl_io_ret)
+var TLS_ERR_CERT_INVALID = 0 - 6;
+var TLS_ERR_CERT_HOSTNAME_MISMATCH = 0 - 7;
 var TLS_ERR_WOULD_BLOCK = 0 - 9;
 var TLS_ERR_INVALID_PARAM = 0 - 10;
 var TLS_ERR_IO = 0 - 12;
+var TLS_ERR_VERSION = 0 - 14;
 var TLS_ERR_ALERT = 0 - 17;
 var TLS_ERR_PROTOCOL = 0 - 19;
 var TLS_ERR_TIMEOUT = 0 - 22;
@@ -199,6 +207,13 @@ enum TlsConst {
     # SSL_CTX_set_session_cache_mode is a MACRO over SSL_CTX_ctrl(ctx, 44, mode, NULL), in
     # OpenSSL 1.1 and 3.x alike: there is no such symbol to dlsym. Private: not a consumer knob.
     _TLS_SSL_CTRL_SET_SESS_CACHE_MODE = 44;
+    # 6.8.8 — three more SSL_CTX_ctrl commands that OpenSSL offers as macros (ssl.h), for tls_set_fallback:
+    # SSL_CTX_set_mode, SSL_CTX_set_min_proto_version and SSL_CTX_set_max_proto_version. And the mode, and TLS 1.2.
+    _TLS_SSL_CTRL_MODE = 33;
+    _TLS_SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
+    _TLS_SSL_CTRL_SET_MAX_PROTO_VERSION = 124;
+    _TLS_SSL_MODE_SEND_FALLBACK_SCSV = 0x80;
+    _TLS_SSL_TLS1_2_VERSION = 0x0303;
     # v5.10.34 — TLS 1.3 0-RTT acceptance status surfaced by
     # tls_get_early_data_status (wraps SSL_get_early_data_status).
     # Mirrors libssl's SSL_EARLY_DATA_NOT_SENT/REJECTED/ACCEPTED.
@@ -215,7 +230,8 @@ enum TlsConst {
 enum TlsLibsslShim {
     _TLS_SHIM_OFF_ERR = 32;
     _TLS_SHIM_OFF_IDLE = 40;       # the idle timeout in ms, 0 = none (tls_set_idle_timeout, 6.7.22)
-    _TLS_LIBSSL_SHIM_LEN = 48;
+    _TLS_SHIM_OFF_ALERT = 48;      # the number of the peer's alert, 0 = none (tls_get_peer_alert, 6.8.8)
+    _TLS_LIBSSL_SHIM_LEN = 56;
 }
 
 # _tls_init's latch: 0 not tried / 1 resolving / 2 done (6.6.14). _tls_ok is the verdict.
@@ -303,6 +319,8 @@ var _fn_SSL_pending = 0;       # tls_pending's (6.7.22). Optional: without it tl
 # failure (_tls_ssl_io_ret). Optional: without them a failed read or write is TLS_ERR_PROTOCOL.
 var _fn_ERR_peek_last_error = 0;
 var _fn_ERR_clear_error = 0;
+# 6.8.8 — what was wrong with the peer's certificate. Optional: without it such a failure is TLS_ERR_PROTOCOL.
+var _fn_SSL_get_verify_result = 0;
 # 6.7.21 (a22) — libc's errno, which tells a blocking socket's expired timeout (EAGAIN) from the
 # other would-blocks OpenSSL reports (_tls_ssl_nodl_ret). Optional: without it a no-deadline
 # would-block stays TLS_ERR_WOULD_BLOCK, the 6.7.20 answer.
@@ -460,6 +478,7 @@ fn _tls_init_resolve(): i64 {
     _fn_SSL_pending                      = fncall2(fn_dlsym, h, "SSL_pending");
     _fn_ERR_peek_last_error              = fncall2(fn_dlsym, h, "ERR_peek_last_error");
     _fn_ERR_clear_error                  = fncall2(fn_dlsym, h, "ERR_clear_error");
+    _fn_SSL_get_verify_result            = fncall2(fn_dlsym, h, "SSL_get_verify_result");
     # libc's, reached through libssl's dependency scope (6.7.21, a22).
     _fn_errno_location                   = fncall2(fn_dlsym, h, "__errno_location");
     # 6.6.13 (CYRIUS-2026-0015) — host binding; the X509_VERIFY_PARAM_* three live in
@@ -761,6 +780,44 @@ fn tls_set_verify(handle, mode, callback): i64 {
     if (_tls_libssl_thread_ok() == 0) { return 0 - 1; }
     fncall3(_fn_SSL_CTX_set_verify, handle, mode, callback);
     return 0;
+}
+
+# Say, in the hook, that this connection is a second try with TLS 1.2: the server refused TLS 1.3 on one before it. The
+# client then offers TLS 1.2 and nothing else, and announces it, so that a server that has TLS 1.3 refuses it instead
+# of speaking the older version. That is what makes a second try safe: the first one may have failed because
+# somebody on the way broke it. What the caller sees then: tls_connect_complete 0, and tls_get_last_error TLS_ERR_ALERT
+# with tls_get_peer_alert 86 (inappropriate_fallback), or TLS_ERR_VERSION for a server that does not know the
+# announcement and says in its random that it has TLS 1.3. The whole of it:
+#   1. connect as ever; it fails, and tls_get_last_error is TLS_ERR_ALERT with tls_get_peer_alert 70 (protocol_version)
+#      or 40 (handshake_failure: what servers say that are older than TLS 1.3, but also one with no suite in common);
+#   2. close it and its socket, open another, and connect with a hook that calls this.
+# Native: tls_native_set_version_range(handle, 1.2, 1.2) and tls_native_set_fallback. libssl: the same with OpenSSL's
+# own means, both its versions set to TLS 1.2 and SSL_MODE_SEND_FALLBACK_SCSV, with which OpenSSL refuses the random too
+# (measured on 3.5.10; without the mode it takes it). A libssl client left alone offers both versions at once and needs
+# no second try. For a client's hook only. Returns 0, -1 for a null handle, a libssl without SSL_CTX_ctrl or one that
+# refuses the version, or off the main thread, and TLS_ERR_INVALID_PARAM for a native server's handle, unchanged. Any
+# answer but 0 has to end the connect (the hook returns it): without the announcement the second try is not safe.
+# CHANGELOG [6.8.8]
+fn tls_set_fallback(handle): i64 {
+    if (handle == 0) { return 0 - 1; }
+    #ifndef CYRIUS_TLS_LIBSSL
+    if (_tls_handle_native(handle) == 1) {
+        if (load64(handle + TLS_CTX_OFF_ROLE) != TLS_ROLE_CLIENT) { return TLS_ERR_INVALID_PARAM; }
+        tls_native_set_version_range(handle, TLS_VERSION_1_2, TLS_VERSION_1_2);
+        return tls_native_set_fallback(handle);
+    }
+    #endif
+    if (_fn_SSL_CTX_ctrl == 0) { return 0 - 1; }
+    if (_tls_libssl_thread_ok() == 0) { return 0 - 1; }
+    var v = _TLS_SSL_TLS1_2_VERSION;
+    if (_tls_ssl_ctx_ctrl(handle, _TLS_SSL_CTRL_SET_MIN_PROTO_VERSION, v) != 1) { return 0 - 1; }
+    if (_tls_ssl_ctx_ctrl(handle, _TLS_SSL_CTRL_SET_MAX_PROTO_VERSION, v) != 1) { return 0 - 1; }
+    var m = _TLS_SSL_MODE_SEND_FALLBACK_SCSV;                  # answers the whole mode, this bit in it
+    if ((_tls_ssl_ctx_ctrl(handle, _TLS_SSL_CTRL_MODE, m) & m) != m) { return 0 - 1; }
+    return 0;
+}
+fn _tls_ssl_ctx_ctrl(handle, cmd, arg): i64 {
+    return fncall4(_fn_SSL_CTX_ctrl, handle, cmd, arg, 0) & 0xFFFFFFFF;
 }
 
 # ---- Typed pre-handshake trust-store + mTLS config verbs (v6.2.8) ----
@@ -1239,7 +1296,7 @@ fn _tls_libssl_connect_alloc(sock, host, hook_fp, hook_ctx): i64 {
     # alloc → complete transition); tls_close handles either
     # state correctly via SSL_free which works on either
     # connected or unconnected SSL handles. +24 is the deadline (6.6.13: 0 = none), +32 the
-    # sticky error (6.6.14: 0 = none yet), +40 the idle timeout (6.7.22: 0 = none).
+    # sticky error (6.6.14: 0 = none yet), +40 the idle timeout (6.7.22: 0 = none), +48 the peer's alert.
     var ctx = alloc(_TLS_LIBSSL_SHIM_LEN);
     if (ctx == 0) {
         if (_fn_SSL_free != 0) { fncall1(_fn_SSL_free, ssl); }
@@ -1252,6 +1309,7 @@ fn _tls_libssl_connect_alloc(sock, host, hook_fp, hook_ctx): i64 {
     store64(ctx + 24, 0);
     store64(ctx + _TLS_SHIM_OFF_ERR, 0);
     store64(ctx + _TLS_SHIM_OFF_IDLE, 0);
+    store64(ctx + _TLS_SHIM_OFF_ALERT, 0);
     return ctx;
 }
 
@@ -1314,6 +1372,7 @@ fn _tls_libssl_complete_fail(ctx, code): i64 {
     var c = code;
     if (c >= 0) { c = TLS_ERR_HANDSHAKE_FAILED; }
     if (c == TLS_ERR_WOULD_BLOCK) { c = TLS_ERR_HANDSHAKE_FAILED; }
+    if (c == TLS_ERR_ALERT) { store64(ctx + _TLS_SHIM_OFF_ALERT, _tls_ssl_alert_number()); }
     store64(ctx + _TLS_SHIM_OFF_ERR, c);
     return 0;
 }
@@ -1395,6 +1454,44 @@ fn tls_pending(ctx): i64 {
     var n = fncall1(_fn_SSL_pending, ssl) & 0xFFFFFFFF;      # a C int (see _tls_ssl_io_ret)
     if (n > 0x7FFFFFFF) { return 0; }
     return n;
+}
+
+# Why the connection failed: the TLS_ERR_* that ended its handshake or a later read or write, or 0 for one that has not
+# failed. Asked before tls_close, of the ctx whose *_complete answered 0 (tls_connect and tls_connect_with_ctx_hook
+# close theirs: use the two halves). It reads what was recorded, and touches neither the socket nor libssl. What each
+# backend can tell of a client's handshake:
+#                                          native                            libssl
+#   the certificate's chain, its dates     TLS_ERR_CERT_INVALID              TLS_ERR_CERT_INVALID
+#   the certificate is another name's      TLS_ERR_CERT_HOSTNAME_MISMATCH    TLS_ERR_CERT_HOSTNAME_MISMATCH
+#   the server refuses TLS 1.3             TLS_ERR_ALERT, and the alert's    does not happen: it offers TLS 1.2 too
+#                                          number (tls_get_peer_alert)
+#   no version in common                   the same, or TLS_ERR_VERSION: a   the same
+#                                          TLS 1.2 hello, an older answer
+#   a second try, and it has TLS 1.3       TLS_ERR_ALERT with 86, or         the same
+#                                          TLS_ERR_VERSION
+#   no clock to judge the dates by         TLS_ERR_CLOCK                     not known: OpenSSL reads the clock itself,
+#                                                                            and a wrong one is TLS_ERR_CERT_INVALID
+#   the socket, the time                   TLS_ERR_IO, TLS_ERR_TIMEOUT       the same
+# Returns TLS_ERR_INVALID_PARAM for ctx 0. CHANGELOG [6.8.8]
+fn tls_get_last_error(ctx): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    #ifndef CYRIUS_TLS_LIBSSL
+    if (_tls_shim_native(ctx) == 1) { return tls_native_get_last_error(load64(ctx)); }
+    #endif
+    return load64(ctx + _TLS_SHIM_OFF_ERR);
+}
+
+# Which alert the peer ended the connection with, when tls_get_last_error is TLS_ERR_ALERT: its number, 70 for
+# protocol_version, 40 for handshake_failure, 48 for unknown_ca, 86 for inappropriate_fallback (RFC 8446 §6; TLS_AD_*
+# where the native stack is built in). 0 for no alert, or a close_notify in the middle of a handshake, whose number is
+# 0. Native: tls_native_get_peer_alert; libssl: what OpenSSL recorded. Asked as tls_get_last_error is, and like it
+# touches nothing. TLS_ERR_INVALID_PARAM for ctx 0. CHANGELOG [6.8.8]
+fn tls_get_peer_alert(ctx): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    #ifndef CYRIUS_TLS_LIBSSL
+    if (_tls_shim_native(ctx) == 1) { return tls_native_get_peer_alert(load64(ctx)); }
+    #endif
+    return load64(ctx + _TLS_SHIM_OFF_ALERT);
 }
 
 # 1 when the libssl shim `ctx` has a deadline (+24) or an idle timeout (+40): its calls then run through
@@ -1494,9 +1591,9 @@ fn _tls_native_accept_complete(ctx): i64 {
 
 # Phase 1: build a server ctx from DER cert/key (+ optional config hook; the native backend takes a PEM key
 # too), check that the key is the certificate's (6.8.1: 0 when it is not, on both backends), return
-# the standard backend shim (40B native [nctx,0,sock,NATIVE] / 48B libssl
-# [ssl_ctx,ssl,sock,deadline,sticky error,idle timeout]) or 0. Configure ALPN/verify in the hook, then drive the
-# handshake with tls_accept_complete.
+# the standard backend shim (40B native [nctx,0,sock,NATIVE] / 56B libssl
+# [ssl_ctx,ssl,sock,deadline,sticky error,idle timeout,peer alert]) or 0. Configure ALPN/verify in the hook, then
+# drive the handshake with tls_accept_complete.
 fn tls_accept_alloc(sock, creds, hook_fp, hook_ctx): i64 {
     #ifndef CYRIUS_TLS_LIBSSL
     if (_tls_backend == 1) { return _tls_native_accept_alloc(sock, creds, hook_fp, hook_ctx); }
@@ -1553,6 +1650,7 @@ fn tls_accept_alloc(sock, creds, hook_fp, hook_ctx): i64 {
     store64(ctx + 24, 0);                       # deadline: none (6.6.13)
     store64(ctx + _TLS_SHIM_OFF_ERR, 0);        # sticky error: none yet (6.6.14)
     store64(ctx + _TLS_SHIM_OFF_IDLE, 0);       # idle timeout: none (6.7.22)
+    store64(ctx + _TLS_SHIM_OFF_ALERT, 0);      # the peer's alert: none (6.8.8)
     return ctx;
 }
 
@@ -1696,6 +1794,7 @@ fn tls_read(ctx, buf, maxlen): i64 {
 # CYRIUS-2026-0016's "Not covered"; CHANGELOG [6.6.14].
 fn _tls_libssl_sticky(ctx, r): i64 {
     if (r < 0) {
+        if (r == TLS_ERR_ALERT) { store64(ctx + _TLS_SHIM_OFF_ALERT, _tls_ssl_alert_number()); }
         if (r != TLS_ERR_WOULD_BLOCK) { store64(ctx + _TLS_SHIM_OFF_ERR, r); }
     }
     return r;
@@ -1718,6 +1817,10 @@ fn _tls_libssl_sticky(ctx, r): i64 {
 #   SSL_ERROR_SYSCALL (5)              -> TLS_ERR_IO
 #   SSL_ERROR_SSL (1), a received alert (lib SSL, reason 1000 + description) -> TLS_ERR_ALERT
 #   SSL_ERROR_SSL, unexpected EOF (reason 294: the stream ended with no close_notify) -> TLS_ERR_IO
+#   SSL_ERROR_SSL, the peer's certificate did not verify (reason 134)        -> _tls_ssl_cert_err (6.8.8)
+#   SSL_ERROR_SSL, no version in common (258, or 396 for a client older than every version this OpenSSL was built
+#                  with), or a lowered one (373: a second try, tls_set_fallback, at a server that says it has TLS
+#                  1.3; and any client that offered it)                      -> TLS_ERR_VERSION (6.8.8)
 #   SSL_ERROR_SSL, anything else (a bad record MAC, a protocol violation)    -> TLS_ERR_PROTOCOL
 #   anything else, or no SSL_get_error -> TLS_ERR_IO (never 0: fail closed)
 # Issue 2026-09-30-tls-client-memory-and-alert-gaps (c); CHANGELOG [6.6.13].
@@ -1745,7 +1848,31 @@ fn _tls_ssl_io_ret(ssl, r): i64 {
         if (reason < 1256) { return TLS_ERR_ALERT; }                   # SSL_AD_REASON_OFFSET + desc
     }
     if (reason == 294) { return TLS_ERR_IO; }                          # SSL_R_UNEXPECTED_EOF_WHILE_READING
+    if (reason == 134) { return _tls_ssl_cert_err(ssl); }              # SSL_R_CERTIFICATE_VERIFY_FAILED
+    # SSL_R_UNSUPPORTED_PROTOCOL, _VERSION_TOO_LOW, _INAPPROPRIATE_FALLBACK
+    if (reason == 258 || reason == 396 || reason == 373) { return TLS_ERR_VERSION; }
     return TLS_ERR_PROTOCOL;
+}
+
+# What was wrong with the certificate that OpenSSL refused on `ssl`, in the native backend's terms: the name
+# (X509_V_ERR_HOSTNAME_MISMATCH 62, X509_V_ERR_IP_ADDRESS_MISMATCH 64), else the chain, its dates among it.
+# TLS_ERR_PROTOCOL where OpenSSL cannot be asked. 6.8.8 — WHY: it was TLS_ERR_PROTOCOL for each of them, and a program
+# could not tell its user whether the site's certificate is for another name or from nobody it trusts. CHANGELOG [6.8.8]
+fn _tls_ssl_cert_err(ssl): i64 {
+    if (_fn_SSL_get_verify_result == 0) { return TLS_ERR_PROTOCOL; }
+    var v = fncall1(_fn_SSL_get_verify_result, ssl) & 0xFFFFFFFF;
+    if (v == 62 || v == 64) { return TLS_ERR_CERT_HOSTNAME_MISMATCH; }
+    return TLS_ERR_CERT_INVALID;
+}
+
+# The number of the peer's alert that the last libssl call failed with, read from libcrypto's error queue before
+# anything else touches it (called where TLS_ERR_ALERT is recorded): reason 1000 + the number. 0 for none.
+# CHANGELOG [6.8.8]
+fn _tls_ssl_alert_number(): i64 {
+    if (_fn_ERR_peek_last_error == 0) { return 0; }
+    var reason = fncall0(_fn_ERR_peek_last_error) & 0x7FFFFF;
+    if (reason < 1000 || reason >= 1256) { return 0; }
+    return reason - 1000;
 }
 
 # The answer for one SSL_connect / SSL_accept / SSL_read / SSL_write made with NO deadline, on the

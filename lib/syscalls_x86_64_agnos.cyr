@@ -970,6 +970,10 @@ fn sys_symlinkat(target, dirfd, linkpath): i64 { return 0 - 38; }
 fn sys_readlinkat(dirfd, path, buf, bufsize): i64 { return 0 - 38; }
 # Change a mode with flags. Declines, as sys_symlinkat. CHANGELOG [6.7.22]
 fn sys_fchmodat2(dirfd, path, mode, flags): i64 { return 0 - 38; }
+# sys_renameat2's flags: Linux's values.
+enum RenameFlag { RENAME_NOREPLACE = 1; RENAME_EXCHANGE = 2; RENAME_WHITEOUT = 4; }
+# Rename with flags. Declines, as sys_symlinkat; the names have Linux's values. CHANGELOG [6.8.7]
+fn sys_renameat2(olddirfd, oldpath, newdirfd, newpath, flags): i64 { return 0 - 38; }
 
 # fchownat — NOT IMPLEMENTED on agnos. Returns -ENOSYS (-38).
 #
@@ -1270,6 +1274,9 @@ fn sys_close(fd): i64 {
 # is the pre-authorized stub so consumers that chmod (agnsh history.cyr)
 # build + run without a ud2. See the agnos args+io gap issue / CHANGELOG.
 fn sys_chmod(path, mode): i64 { return 0; }
+# umask: agnos has none (a new file keeps the mode it is given, sys_open_mode), so the old mask is always 0. ⛔ Never
+# Linux's number here: 95 is sys_uptime_us. CHANGELOG [6.8.7]
+fn sys_umask(mask): i64 { return 0; }
 
 # Open `name` (length `namelen`) with agnos AO_* `flags`. Returns a
 # fd, or -1. Frozen open(7) is 2-arg (name, namelen); the flags arg
@@ -2959,6 +2966,10 @@ fn sys_accept4(fd, srcaddr, srcaddrlen, flags): i64 {
 # rides `len` on a4=r10; #53 rides the optional 16-byte `addr_out` on
 # a4=r10 (peer src_ip@+0, src_port@+8; pass 0 to skip). recv: 0 = none
 # yet, -1 = bad arg. Always udp_unbind after a query (8-slot table).
+# An address is the kernel's ip4() form here, (oct1<<24)|…|oct4, as #47's and net_config's: the other
+# byte order than lib/net.cyr's, whose lookup turns it round. A listener keeps ONE datagram, the newest
+# (proposals/archived/2026-06-14-agnos-net-entropy-clock-syscalls.md). For a name use net_resolve_ipv4,
+# which does all of this since 6.8.8.
 fn sys_udp_bind(port): i64 { return syscall(SYS_UDP_BIND, port); }
 # Send a datagram (#52): dst_ip + packed (src<<16|dst) ports; `len` rides
 # a4=r10. Returns the FRAME length accepted (payload + 42, agnos 1.57.7 — not the payload

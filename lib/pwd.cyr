@@ -55,8 +55,7 @@ var _pwd_slot: i64[4];
 
 # Force a re-read of /etc/passwd on the next call. Caller can
 # invoke this after they know the file changed (useshell edits
-# /etc/passwd, e.g.). NSS cache-invalidation trio — see
-# grp_invalidate_cache for full rationale + revisit window.
+# /etc/passwd, e.g.).
 # ⚠ Not while another thread looks something up here: the text it is reading becomes 0. Lookups from several threads at
 # once are fine, the first ones too: one thread reads the file and the others wait for it. CHANGELOG [6.8.3]
 fn pwd_invalidate_cache(): i64 { return _io_keep_drop(&_pwd_slot); }

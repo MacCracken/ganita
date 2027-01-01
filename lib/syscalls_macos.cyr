@@ -234,6 +234,8 @@ enum SysNr {
     SYS_FCHMODAT = 268;
     SYS_UTIMENSAT = 280;
     SYS_FCHMODAT2 = 452;    # NO route: Darwin has no fchmodat2, the wrapper declines -78 (6.7.22)
+    SYS_UMASK = 95;         # → Darwin umask 60 (EMACHO_SYSXLAT) → sys_umask (6.8.7)
+    SYS_RENAMEAT2 = 316;    # NO route: Darwin's renameatx_np has other flags. sys_renameat2 issues 1488 (6.8.7)
     # v6.5.16: sysctl + gettimeofday, backing lib/sys.cyr's macOS sys_uname /
     # sys_sysinfo (Darwin has neither uname(2) nor sysinfo(2)). These are the ONLY
     # two entries in this enum that are NOT Linux numbers: this peer's convention

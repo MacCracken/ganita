@@ -119,6 +119,40 @@ fn sys_linkat(olddirfd, oldpath, newdirfd, newpath, flags): i64 {
 fn sys_renameat(olddirfd, oldpath, newdirfd, newpath): i64 {
     return syscall(SYS_RENAMEAT, olddirfd, oldpath, newdirfd, newpath);
 }
+# sys_renameat2's flags, with Linux's values on every target.
+# An enum and no const: a program that has a RENAME_NOREPLACE of its own keeps compiling.
+enum RenameFlag { RENAME_NOREPLACE = 1; RENAME_EXCHANGE = 2; RENAME_WHITEOUT = 4; }
+# renameat2(olddirfd, oldpath, newdirfd, newpath, flags) — renameat with one of these, or 0 for renameat itself:
+#   RENAME_NOREPLACE  a name that exists is not replaced: -EEXIST (-17). The file system asks inside the call, so
+#                     nothing can appear between a check and the rename (`mv -n`, setting a backup aside)
+#   RENAME_EXCHANGE   the two names swap what they name; both must exist (-ENOENT)
+#   RENAME_WHITEOUT   for Linux's overlay file systems (before Linux 5.8 it needs CAP_MKNOD)
+# Returns 0 or -errno. ⚠ A file system that does not know the flag answers -EINVAL (-22) on Linux and -ENOTSUP (-45)
+# on macOS: the caller falls back to a check and a plain sys_renameat, which can race. macOS has the call as
+# renameatx_np, whose flags are its own (4 and 2), so the names have Linux's values everywhere and are mapped here; a
+# flag it has no like of is -EINVAL. ⛔ It is issued by the private alias 1488, and Linux's own numbers have no route
+# there: Linux's 1 is a flag of Darwin's that replaces, so a raw syscall(316, .., 1) would take the file it was to
+# spare. CHANGELOG [6.8.7]
+fn sys_renameat2(olddirfd, oldpath, newdirfd, newpath, flags): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    if (flags == RENAME_NOREPLACE) { flags = 4; }                      # RENAME_EXCL
+    elif (flags != 0 && flags != RENAME_EXCHANGE) { return 0 - 22; }   # RENAME_SWAP is 2 too
+    return syscall(1488, olddirfd, oldpath, newdirfd, newpath, flags);
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_RENAMEAT2, olddirfd, oldpath, newdirfd, newpath, flags);
+    #endif
+}
+# umask(mask) — set the process's file mode creation mask to `mask` & 0777 and return the old one: the bits taken from
+# the mode a new file or directory is given. It cannot fail, and no call reads the mask alone: set one, and set the old
+# one back. It is the process's, so every thread's. A cx guest's is its runner's. Windows and agnos take nothing from a
+# mode: 0 there. CHANGELOG [6.8.7]
+fn sys_umask(mask): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    mask = mask & 511;                             # Linux's kernel does this; Darwin's keeps 07777
+    #endif
+    return syscall(SYS_UMASK, mask);
+}
 # fchmodat(dirfd, path, mode, flags) — symlink-aware chmod.
 fn sys_fchmodat(dirfd, path, mode, flags): i64 {
     return syscall(SYS_FCHMODAT, dirfd, path, mode, flags);

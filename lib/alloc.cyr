@@ -8,7 +8,6 @@
 # alloc() call; new code can omit it. Existing code that calls
 # alloc_init() explicitly continues to work (the explicit call
 # becomes a no-op-equivalent: it re-initialises the heap, same as before).
-# v6.0.0 closeout will sweep the explicit calls out of consumers.
 #
 # Bump allocator: fast, no individual free.
 # alloc(size) returns aligned pointer or 0 on failure.

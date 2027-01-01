@@ -563,21 +563,13 @@ fn is_symlink(path: Str): i64 {
     #ifdef CYRIUS_TARGET_WIN
     # Exactly the Str's bytes (a Str need not be NUL-terminated), as a NARROW UTF-8 path the
     # emitter decodes and, past 247 units, `\\?\`-prefixes (6.6.12 — it was widened here with
-    # no prefix and refused past 519 bytes, so a link on a long path answered 0). Both buffers
+    # no prefix and refused past 519 bytes, so a link on a long path answered 0). The buffers
     # are on the STACK — dir_walk called this for every entry, and a bump-allocated pair per call
     # leaked ~600 B + 2x the path each time. A path that is not valid UTF-8 answers 0.
     var zb[32776];
     var p = _fs_zpath(path, 0, &zb, 32776);
     if (p == 0) { return 0; }
-    var attrs = syscall(61465, p);                  # GetFileAttributesW (no final-link follow)
-    if (attrs == 4294967295) { return 0; }          # INVALID_FILE_ATTRIBUTES
-    if ((attrs & 1024) == 0) { return 0; }          # not FILE_ATTRIBUTE_REPARSE_POINT
-    var fd[592];                                    # WIN32_FIND_DATAW
-    var h = syscall(61462, p, &fd);                 # FindFirstFileW on the name itself
-    if (h == 0 - 1) { return 0; }
-    syscall(61464, h);                              # FindClose
-    if ((load32(&fd + 36) & 0x20000000) != 0) { return 1; }   # dwReserved0 = tag; name surrogate
-    return 0;
+    return _win_name_is_link(p);                    # lib/syscalls_windows.cyr: xreadlink asks it too (6.8.7)
     #endif
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_AGNOS

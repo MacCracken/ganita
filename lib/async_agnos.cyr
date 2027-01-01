@@ -34,6 +34,8 @@ include "lib/freelist.cyr"   # fork_safe (async_timeout)
 # 6.6.19: async_await_readable_ms's deadline reads chrono's monotonic clock (#95 first, latched
 # fallback to #40 — agnos_monotonic_clock_rdtsc.sh).
 include "lib/chrono.cyr"
+# 6.8.8: async_resolve is lib/net.cyr's lookup.
+include "lib/net.cyr"
 #endif
 
 # Task states (mirror lib/async.cyr).
@@ -233,10 +235,32 @@ fn _async_send_task(ctx): i64 {
 # yields the byte count. Mirror of async.cyr's reactor send, degraded to serial. v6.4.39.
 fn async_send(rt, fd, buf, len): i64 { return _async_io_spawn(rt, &_async_send_task, fd, buf, len); }
 
-# Async DNS resolve (agnos): no reactor UDP round-trip on the serial client model —
-# unsupported, returns 0 (no handle). Present so consumers stay target-agnostic. v6.4.40.
+# async_resolve's ctx: the nameserver, its port and the name, a copy of the caller's.
+const _AAR_NS = 0;
+const _AAR_PORT = 8;
+const _AAR_HOST = 16;
+
+# The resolve task: lib/net.cyr's lookup, run to its end.
+fn _async_resolve_task(ctx): i64 {
+    return net_dns_query_ipv4(ctx + _AAR_HOST, load64(ctx + _AAR_NS), load64(ctx + _AAR_PORT));
+}
+
+# Async DNS A-record resolution via the nameserver `ns_addr`:`ns_port`, with lib/async.cyr's contract: a
+# task whose result (via task_join) is the address in network byte order, or -1; 0 when no task could be
+# allocated. `host` is read here, not later. SERIAL on agnos: the loop does nothing else while the lookup
+# waits, 4 s at most. The kernel's own nameserver is net_resolve_ipv4's to ask; sys_net_dns_server gives it
+# in the other byte order.
+# ⛔ It answered 0, no task, until 6.8.8. CHANGELOG [6.8.8]
 fn async_resolve(rt, ns_addr, ns_port, host): i64 {
-    return 0;
+    var n = strlen(host);
+    if (n > 255) { n = 255; }        # over 253 bytes is no DNS name, and the lookup refuses what is kept of it
+    var ctx = alloc_via(load64(rt + 32), _AAR_HOST + n + 1);
+    if (ctx == 0) { return 0; }
+    store64(ctx + _AAR_NS, ns_addr);
+    store64(ctx + _AAR_PORT, ns_port);
+    memcpy(ctx + _AAR_HOST, host, n);
+    store8(ctx + _AAR_HOST + n, 0);
+    return async_spawn(rt, &_async_resolve_task, ctx);
 }
 
 # Sleep for `ms` milliseconds. AGNOS has a real sleep primitive (#41,

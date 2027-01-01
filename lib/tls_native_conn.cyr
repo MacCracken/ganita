@@ -290,7 +290,8 @@ fn tls_native_client_verify_hostname(ctx): i64 {
 # in the pre-handshake hook under lib/tls.cyr:
 #   tls_native_set_version_range(handle, TLS_VERSION_1_2, TLS_VERSION_1_2)
 # TLS 1.3 alone stays the default and the using program asks for 1.2 itself (6.7.22's D6, the user,
-# 2026-12-18). A SERVER at its default accepts 1.2 and 1.3 clients; both at 1.3 refuses a 1.2 client
+# 2026-12-18), and says so when it had tried TLS 1.3 before (tls_native_set_fallback).
+# A SERVER at its default accepts 1.2 and 1.3 clients; both at 1.3 refuses a 1.2 client
 # (protocol_version), both at 1.2 answers every client with 1.2. Returns TLS_OK or
 # TLS_ERR_INVALID_PARAM. CHANGELOG [6.7.22]
 fn tls_native_set_version_range(ctx, min_ver, max_ver): i64 {
@@ -304,6 +305,28 @@ fn tls_native_set_version_range(ctx, min_ver, max_ver): i64 {
     if (min_ver > max_ver) { return TLS_ERR_INVALID_PARAM; }
     store64(ctx + TLS_CTX_OFF_MIN_VER, min_ver);
     store64(ctx + TLS_CTX_OFF_MAX_VER, max_ver);
+    return TLS_OK;
+}
+
+# Announce that the client `ctx`, which is set to TLS 1.2, is a second try: the server has refused TLS 1.3 on another
+# connection, or seemed to (tls_native_get_peer_alert). Before the handshake, after the version:
+#   tls_native_set_version_range(ctx, TLS_VERSION_1_2, TLS_VERSION_1_2);
+#   tls_native_set_fallback(ctx);
+# ⛔ WHY. Whoever can break the first connection, with a forged alert or by cutting it, would else make two sides that
+# both have TLS 1.3 speak TLS 1.2. With the call the second try fails at a server that has TLS 1.3, and both ways to
+# find out are the server's word, which nobody on the way can change:
+#   - the ClientHello lists TLS_FALLBACK_SCSV (RFC 7507), which such a server answers with inappropriate_fallback:
+#     TLS_ERR_ALERT, and tls_native_get_peer_alert is 86;
+#   - a ServerHello whose random says that the server has TLS 1.3 (RFC 8446 §4.1.3, _tn_random_lowered) is refused with
+#     illegal_parameter: TLS_ERR_VERSION. This one holds where a server does not know the SCSV, or it was taken out.
+# At a server that has no TLS 1.3 the handshake goes on as without the call. A client that asks for TLS 1.2 first makes
+# no call, and accepts the mark: it asked for no more. Returns TLS_OK, or TLS_ERR_INVALID_PARAM for a null ctx, a
+# server's, or one that may do TLS 1.3. CHANGELOG [6.8.8]
+fn tls_native_set_fallback(ctx): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    if (load64(ctx + TLS_CTX_OFF_ROLE) != TLS_ROLE_CLIENT) { return TLS_ERR_INVALID_PARAM; }
+    if (load64(ctx + TLS_CTX_OFF_MAX_VER) != TLS_VERSION_1_2) { return TLS_ERR_INVALID_PARAM; }
+    store64(ctx + TLS_CTX_OFF_LOWERED, 1);
     return TLS_OK;
 }
 
@@ -670,10 +693,13 @@ fn _tn_alert_disposition(level, desc, len): i64 {
 # A handshake read site's content type `ct` (a plaintext record's outer type, or an opened
 # record's inner type) against the type the handshake needs next (`want`): TLS_OK, else the ctx
 # failed with TLS_ERR_ALERT for an alert (any alert aborts a handshake, whatever its level) and
-# TLS_ERR_BAD_RECORD for anything else.
-fn _tn_hs_expect_ct(ctx, ct, want): i64 {
+# TLS_ERR_BAD_RECORD for anything else. `body` is what the record held, `n` bytes: the alert's number is in it.
+fn _tn_hs_expect_ct(ctx, ct, want, body, n): i64 {
     if (ct == want) { return TLS_OK; }
-    if (ct == TLS_CT_ALERT) { return _tn_ctx_fail(ctx, TLS_ERR_ALERT); }
+    if (ct == TLS_CT_ALERT) {
+        _tn_keep_alert(ctx, body, n);
+        return _tn_ctx_fail(ctx, TLS_ERR_ALERT);
+    }
     return _tn_ctx_fail(ctx, TLS_ERR_BAD_RECORD);
 }
 
@@ -692,6 +718,7 @@ fn _tn_hs_expect_ct(ctx, ct, want): i64 {
 fn _tn_hs_plain_alert(ctx, rec, rl): i64 {
     if ((load8(rec) & 0xFF) != TLS_CT_ALERT) { return TLS_OK; }
     if (rl != TLS_RECORD_HEADER_LEN + 2) { return TLS_OK; }
+    _tn_keep_alert(ctx, rec + TLS_RECORD_HEADER_LEN, 2);
     return _tn_ctx_fail(ctx, TLS_ERR_ALERT);
 }
 
@@ -1391,7 +1418,10 @@ fn _tn_read_rec(ctx, fd, buf, cap, policy): i64 {
     var ct = load8(buf) & 0xFF;
     if (ct != TLS_CT_CHANGE_CIPHER_SPEC) {
         if (policy == _TN_CCS_MUST) {
-            if (ct == TLS_CT_ALERT) { return _tn_ctx_fail(ctx, TLS_ERR_ALERT); }
+            if (ct == TLS_CT_ALERT) {
+                _tn_keep_alert(ctx, buf + TLS_RECORD_HEADER_LEN, rl - TLS_RECORD_HEADER_LEN);
+                return _tn_ctx_fail(ctx, TLS_ERR_ALERT);
+            }
             return _tn_ccs_violation(ctx, fd);                  # e.g. a Finished with no CCS
         }
         return rl;
@@ -1438,9 +1468,9 @@ const _TN_SERVER_HELLO_MAX = 65611;                  # 4 + 2 + 32 + 1 + 32 + 2 +
 fn _tn_read_hello(ctx, fd, rec, cap, policy, want, msgp): i64 {
     var rl = _tn_read_rec(ctx, fd, rec, cap, policy);
     if (rl < 0) { return _tn_read_fail(ctx, rl); }
-    var hx = _tn_hs_expect_ct(ctx, load8(rec) & 0xFF, TLS_CT_HANDSHAKE);
-    if (hx != TLS_OK) { return hx; }
     var n = rl - TLS_RECORD_HEADER_LEN;
+    var hx = _tn_hs_expect_ct(ctx, load8(rec) & 0xFF, TLS_CT_HANDSHAKE, rec + TLS_RECORD_HEADER_LEN, n);
+    if (hx != TLS_OK) { return hx; }
     if (n == 0) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_RECORD); }
     if (_tn_hello_wants_more(rec + TLS_RECORD_HEADER_LEN, n, want) == 1) {
         return _tn_hello_join(ctx, fd, rec, cap, n, want, msgp);
@@ -1493,6 +1523,7 @@ fn _tn_hello_join(ctx, fd, rec, cap, n, want, msgp): i64 {
         n = rl - TLS_RECORD_HEADER_LEN;
         var ct = load8(rec) & 0xFF;
         if (ct == TLS_CT_ALERT) {
+            _tn_keep_alert(ctx, body, n);
             var ad = _tn_alert_disposition(load8(body) & 0xFF, load8(body + 1) & 0xFF, n);
             if (ad == _TN_ALERT_EOF) { return _tn_ctx_fail(ctx, TLS_ERR_ALERT); }
             return _tn_ctx_fail(ctx, TLS_ERR_PROTOCOL);
@@ -1648,8 +1679,11 @@ fn _tn_accept_hs(ctx, sock_fd): i64 {
     if (is13 == 0) {
         if (load64(ctx + TLS_CTX_OFF_MIN_VER) == TLS_VERSION_1_3) {
             _tn_send_fatal_alert(ctx, sock_fd, TLS_AD_PROTOCOL_VERSION);
-            return _tn_ctx_fail(ctx, TLS_ERR_PROTOCOL);
+            return _tn_ctx_fail(ctx, TLS_ERR_VERSION);         # TLS_ERR_PROTOCOL before. CHANGELOG [6.8.8]
         }
+        # TLS 1.2 from a server that has TLS 1.3 as well: it says so in its random, and takes no second try that is
+        # announced as one (_tn_12_server_hs, _tn_12_parse_client_hello). CHANGELOG [6.8.8]
+        if (load64(ctx + TLS_CTX_OFF_MAX_VER) == TLS_VERSION_1_3) { store64(ctx + TLS_CTX_OFF_LOWERED, 1); }
         return _tn_12_server_drive(ctx, sock_fd, ch_msg, ch_len);
     }
     if (load64(ctx + TLS_CTX_OFF_MAX_VER) == TLS_VERSION_1_2) {
@@ -1856,7 +1890,10 @@ fn _tn_queued_app(ctx, fd, inbuf, rl, hs): i64 {
         if (n == TLS_ERR_ALERT) { return TLS_ERR_ALERT; }
         if (n < 0) { return TLS_ERR_IO; }
         if (ict == TLS_CT_ALERT) {
-            if (hs == 1) { return TLS_ERR_ALERT; }
+            if (hs == 1) {
+                _tn_keep_alert(ctx, plain, 2);                 # one of the two warnings, or `n` were TLS_ERR_ALERT
+                return TLS_ERR_ALERT;
+            }
             if (n == _TN_ALERT_EOF) { return TLS_ERR_IO; }
         }
         if (ict == TLS_CT_HANDSHAKE) {
@@ -1905,7 +1942,10 @@ fn _tn_hs_queued_alert(ctx, fd, phase): i64 {
         if (rl == 0) { return TLS_ERR_IO; }
     }
     if (sealed == 0) {
-        if ((load8(inbuf) & 0xFF) == TLS_CT_ALERT) { return TLS_ERR_ALERT; }
+        if ((load8(inbuf) & 0xFF) == TLS_CT_ALERT) {
+            _tn_keep_alert(ctx, inbuf + TLS_RECORD_HEADER_LEN, rl - TLS_RECORD_HEADER_LEN);
+            return TLS_ERR_ALERT;
+        }
         return TLS_ERR_IO;
     }
     var is12 = 0;
@@ -1921,7 +1961,10 @@ fn _tn_hs_queued_alert(ctx, fd, phase): i64 {
     } else {
         n = tls_native_server_open_handshake(ctx, inbuf, rl, plain, TLS_RECORD_MAX_CIPHERTEXT, &ct);
     }
-    if (n >= 0 && ct == TLS_CT_ALERT) { return TLS_ERR_ALERT; }
+    if (n >= 0 && ct == TLS_CT_ALERT) {
+        _tn_keep_alert(ctx, plain, n);
+        return TLS_ERR_ALERT;
+    }
     if (phase == _TN_WR_FIN && n == TLS_ERR_DECRYPT) {
         # Not the server's handshake keys: its application keys, which this client installs after the write.
         if (tls_native_install_app_keys(ctx) != TLS_OK) { return TLS_ERR_IO; }
@@ -2212,4 +2255,17 @@ fn tls_native_get_version(ctx): i64 {
 fn tls_native_get_last_error(ctx): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     return load64(ctx + TLS_CTX_OFF_LAST_ERR);
+}
+
+# What the peer said when it ended the connection: the number of its alert (TLS_AD_*, RFC 8446 §6 — 70 is
+# protocol_version, 40 handshake_failure, 48 unknown_ca, 86 inappropriate_fallback), in a handshake and after it, in
+# both versions, on a client and on a server. 0: it sent none. A close_notify has the number 0 itself, so with
+# tls_native_get_last_error TLS_ERR_ALERT a 0 says that the peer closed in the middle of a handshake.
+# TLS_ERR_INVALID_PARAM for a null ctx.
+# ⚠ Before the handshake is over an alert proves nothing: anyone on the way can write one, and its reads take one in the
+# clear where a sealed record is due too (_tn_hs_plain_alert). A client that answers protocol_version with a second
+# connection and TLS 1.2 announces it (tls_native_set_fallback). CHANGELOG [6.8.8]
+fn tls_native_get_peer_alert(ctx): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    return load64(ctx + TLS_CTX_OFF_PEER_ALERT);
 }

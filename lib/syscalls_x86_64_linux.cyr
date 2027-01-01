@@ -212,6 +212,8 @@ enum SysNr {
     SYS_FCHMODAT = 268;
     SYS_UTIMENSAT = 280;
     SYS_FCHMODAT2 = 452;    # Linux 6.6; one number on every arch → sys_fchmodat2 (6.7.22)
+    SYS_UMASK = 95;         # → sys_umask (6.8.7)
+    SYS_RENAMEAT2 = 316;    # → sys_renameat2 (6.8.7)
 }
 
 # ================================================================

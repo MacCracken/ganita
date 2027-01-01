@@ -41,6 +41,10 @@
 # and `Some(v)` on another IS pair-returning (the flag propagates through `return`), and on the
 # None path the payload register is simply not read — the tag says there is nothing there.
 #
+# ⭐ `?` ON AN OPTION (6.8.8): `var v = f()?;` goes on with the value of a `Some` and returns the
+# `None` early. Through 6.8.7 it compared the tag with 0, whatever the enum, and did the opposite.
+# On an Either it is refused by name: neither variant is the one to go on with. CHANGELOG [6.8.8]
+#
 # History: v5.8.23 migrated Option/Either from hand-rolled tags to compiler-generated sum types;
 # v5.8.28 carved Result out into lib/result.cyr; v6.5.55 shipped the `: stack` capability;
 # v6.5.67 made it safe and allowed nullary variants; v6.5.74 taught `?` to propagate the pair.

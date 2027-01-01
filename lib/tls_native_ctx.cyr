@@ -21,14 +21,14 @@
 # after it hold the parsed credentials, the traffic keys and sequence
 # numbers, the record buffers and the 6.6.13 additions, up to TLS_CTX_LEN.
 
-# 672 = 84 i64 slots. 512 held +3 record partial-read hold buffer, +1 (v6.2.25) ALLOC,
+# 688 = 86 i64 slots. 512 held +3 record partial-read hold buffer, +1 (v6.2.25) ALLOC,
 # +1 (v6.2.8) CERT_REQUESTED; 6.6.13 added +512..+568 (see the block after READ_HOLD_OFF), 6.6.14
 # filled +560 and +568 and added +576 (NOSIGPIPE), 6.6.15 the key-exchange block from +584, 6.6.17
 # the backend tag at +616, 6.7.12 the trust policy at +624, 6.7.18 the KeyUpdate count at +632, 6.7.22
-# the idle timeout at +640 and the unchecked-dates flag at +648, 6.8.3 the split message at +656 (at the end of
-# the list; +664 is free).
+# the idle timeout at +640 and the unchecked-dates flag at +648, 6.8.3 the split message at +656, 6.8.8 the peer's
+# alert at +664 and the lowered version at +672 (at the end of the list; +680 is free).
 # Nothing outside _tn_ctx_new_in reads this; a new slot goes INSIDE it, never past it.
-var TLS_CTX_LEN          = 672;
+var TLS_CTX_LEN          = 688;
 var TLS_CTX_OFF_ROLE       = 0;   # TlsRole (CLIENT/SERVER)
 var TLS_CTX_OFF_STATE      = 8;   # TlsState
 var TLS_CTX_OFF_VERSION    = 16;  # negotiated TlsProtocolVersion (0 until SH)
@@ -191,6 +191,13 @@ var TLS_CTX_OFF_TIME_UNCHECKED = 648; # 1 = certificate dates are not checked; 0
 #   bits 40..63  how many bytes of the body are still to come
 # 0 = between messages, as _tn_ctx_new_in leaves it. CHANGELOG [6.8.3]
 var TLS_CTX_OFF_HS_SPLIT       = 656; # a post-handshake message split over records; 0 = none
+# 6.8.8 — TLS_CTX_LEN 672 -> 688. +664: the number of the alert the peer ended the connection with
+# (tls_native_get_peer_alert; _tn_keep_alert writes it where the alert is read). CHANGELOG [6.8.8]
+var TLS_CTX_OFF_PEER_ALERT     = 664; # TLS_AD_*; 0 = none, or a close_notify, whose number is 0
+# +672: 1 when this TLS 1.2 handshake is below what our side can do. A client's: the caller said that TLS 1.3 was tried
+# before (tls_native_set_fallback). A server's: tls_native_accept took a TLS 1.2 ClientHello and could have done TLS 1.3
+# (tls_native_accept_12, and a ctx set to TLS 1.2, could not).
+var TLS_CTX_OFF_LOWERED        = 672; # 1 = TLS 1.2, though this side has TLS 1.3
 
 # Handshake state-machine events. The protocol-message build/parse
 # that fires each event lands in .16-.19; this slot validates the
@@ -332,6 +339,18 @@ fn _tn_ctx_fail(ctx, err): i64 {
     store64(ctx + TLS_CTX_OFF_LAST_ERR, err);
     store64(ctx + TLS_CTX_OFF_STATE, TLS_STATE_ERROR);
     return err;
+}
+
+# The peer's alert ends this connection: keep its number for tls_native_get_peer_alert. `al` is what its record held,
+# `n` bytes; an alert is two, its level and its number, and one of another length has none to keep. Returns 0.
+# Every place that reads an alert calls it: the handshake's reads, in the clear (_tn_read_rec, _tn_hello_join,
+# _tn_hs_plain_alert) and opened (_tn_hs_expect_ct), a read after the handshake (_tn_open_alert), and a write that
+# failed and finds the alert queued (_tn_hs_queued_alert, _tn_queued_app).
+# 6.8.8 — WHY. TLS_ERR_ALERT is every alert. A client that is to try again with TLS 1.2 has to tell "not this version"
+# from "not this certificate". CHANGELOG [6.8.8]
+fn _tn_keep_alert(ctx, al, n): i64 {
+    if (n == 2) { store64(ctx + TLS_CTX_OFF_PEER_ALERT, load8(al + 1) & 0xFF); }
+    return 0;
 }
 
 # A handshake step refusing its peer: record the fatal alert `desc` (TLS_AD_*) the step's driver is

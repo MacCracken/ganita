@@ -572,7 +572,7 @@ fn tls_native_client_parse_server_hello(ctx, sh, sh_len): i64 {
         }
         return _tn_hs_refuse(ctx, TLS_AD_UNEXPECTED_MESSAGE, TLS_ERR_HANDSHAKE_FAILED);
     }
-    if (_tn_ct_eq(rnd + 24, "DOWNGRD", 7) == 1) {
+    if (_tn_random_lowered(rnd) == 1) {
         return _tn_hs_refuse(ctx, TLS_AD_ILLEGAL_PARAMETER, TLS_ERR_VERSION);   # §4.1.3
     }
     pos = pos + 32;
@@ -826,7 +826,7 @@ fn tls_native_client_recv_flight(ctx, record, record_len): i64 {
     if (pa_first != TLS_OK) { return pa_first; }
     var plen = tls_native_client_open_handshake(ctx, record, record_len, plain, pcap, &ct);
     if (plen < 0) { return _tn_ctx_fail(ctx, plen); }   # 6.6.14: every negative result fails the ctx
-    var hx_ct = _tn_hs_expect_ct(ctx, ct, TLS_CT_HANDSHAKE);
+    var hx_ct = _tn_hs_expect_ct(ctx, ct, TLS_CT_HANDSHAKE, plain, plen);
     if (hx_ct != TLS_OK) { return hx_ct; }
     # A handshake record with nothing in it ends the connection (RFC 8446 §5.4). Every further one was passed over, so a
     # server that sent nothing else held the client here for as long as it liked. CHANGELOG [6.8.3]
@@ -847,7 +847,7 @@ fn tls_native_client_recv_flight(ctx, record, record_len): i64 {
         var ct2 = 0;
         var more = tls_native_client_open_handshake(ctx, inbuf, rl, plain + plen, pcap - plen, &ct2);
         if (more < 0) { return _tn_ctx_fail(ctx, more); }
-        var hx_ct2 = _tn_hs_expect_ct(ctx, ct2, TLS_CT_HANDSHAKE);
+        var hx_ct2 = _tn_hs_expect_ct(ctx, ct2, TLS_CT_HANDSHAKE, plain + plen, more);
         if (hx_ct2 != TLS_OK) { return hx_ct2; }
         if (more == 0) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_RECORD); }
         plen = plen + more;
@@ -1246,10 +1246,13 @@ fn tls_native_seal_app(ctx, buf, len, out, out_max): i64 {
 
 # An opened alert record's disposition (the read path's error table, lib/tls_native_conn.cyr):
 # _TN_ALERT_EOF, _TN_ALERT_IGNORE or a negative TLS_ERR_*. Its two bytes are read only when it has
-# exactly two. CHANGELOG [6.6.13]
-fn _tn_open_alert(out, n): i64 {
+# exactly two. The number of one that ends the connection is kept (_tn_keep_alert, 6.8.8), not a user_canceled's,
+# which does not. CHANGELOG [6.6.13]
+fn _tn_open_alert(ctx, out, n): i64 {
     if (n != 2) { return _tn_alert_disposition(0, 0, n); }
-    return _tn_alert_disposition(load8(out) & 0xFF, load8(out + 1) & 0xFF, n);
+    var d = _tn_alert_disposition(load8(out) & 0xFF, load8(out + 1) & 0xFF, n);
+    if (d == TLS_ERR_ALERT) { _tn_keep_alert(ctx, out, n); }
+    return d;
 }
 
 # Internal record-open: decrypt one peer record (with the PEER's
@@ -1272,7 +1275,7 @@ fn _tn_open_record(ctx, record, record_len, out, out_max, out_inner_ct): i64 {
         var n12 = tls_native_12_open(ctx, record, record_len, out, out_max, &oct12);
         if (n12 < 0) { return n12; }
         if (out_inner_ct != 0) { store64(out_inner_ct, oct12); }
-        if (oct12 == TLS_CT_ALERT) { return _tn_open_alert(out, n12); }
+        if (oct12 == TLS_CT_ALERT) { return _tn_open_alert(ctx, out, n12); }
         return n12;
     }
     var key = load64(ctx + TLS_CTX_OFF_CLI_APP_KEY);
@@ -1289,7 +1292,7 @@ fn _tn_open_record(ctx, record, record_len, out, out_max, out_inner_ct): i64 {
       ctx + seqoff, record, record_len, out, out_max, &oct);
     if (n < 0) { return n; }
     if (out_inner_ct != 0) { store64(out_inner_ct, oct); }
-    if (oct == TLS_CT_ALERT) { return _tn_open_alert(out, n); }
+    if (oct == TLS_CT_ALERT) { return _tn_open_alert(ctx, out, n); }
     return n;
 }
 
@@ -2391,6 +2394,13 @@ fn _tn_hrr_random(out): i64 {
     return 32;
 }
 
+# 1 if a ServerHello's random (32 bytes at `rnd`) ends in RFC 8446 §4.1.3's marker, else 0: the server has TLS 1.3 and
+# answers with less, "DOWNGRD" and a 1 for TLS 1.2, a 0 for what is older. The server's signature covers the random, so
+# nobody on the way can take the marker out.
+fn _tn_random_lowered(rnd): i64 {
+    return _tn_ct_eq(rnd + 24, "DOWNGRD", 7);
+}
+
 # Serialize the ServerHello (or HelloRetryRequest if is_hrr) as a full handshake message (4-byte
 # header + body) into `out`. Returns the total length, or TLS_ERR_BUFFER_FULL. A ServerHello's
 # key_share is our key on GROUP (EPH_PUB: 32, 65 or 97 bytes); a HelloRetryRequest carries the
@@ -2730,7 +2740,7 @@ fn _tn_sign(ctx, msg, msg_len, sig_out, sig_max, scheme_out): i64 {
         sig_len = 64;
         store64(scheme_out, TLS_SIG_ED25519);
     } else {
-        return TLS_ERR_KEY_UNSUPPORTED;   # RSA signing awaits sigil
+        return TLS_ERR_KEY_UNSUPPORTED;   # RSA: sigil has the signers, nothing here calls them
     }
     if (sig_len <= 0) { return TLS_ERR_AUTHN; }
     return sig_len;

@@ -38,9 +38,8 @@ include "lib/args_agnos.cyr"
 # IoOther absorbs everything else (including positive-fd-but-EINTR
 # style transient failures). The kernel's raw errno can be retrieved
 # from `Err`'s payload only when IoOther fires; the common cases get
-# named variants. Per `Migration policy` in roadmap §v5.8.28-32: the
-# original int-returning `file_*` fns stay callable through v5.8.x
-# for back-compat; v6.0.0 closeout removes them.
+# named variants. The int-returning `file_*` fns are there beside the
+# `_r` ones.
 enum IoError {
     IoNotFound;
     IoAccessDenied;
@@ -145,7 +144,7 @@ fn xunlink(path): i64 {
     #endif
     #ifdef CYRIUS_TARGET_WIN
     # v6.4.58: kernel32!DeleteFileW reroute (EDELETEF_PE); a directory is -21, as Linux, where
-    # DeleteFileW's refusal read -13 (6.7.16's D95). CHANGELOG [6.7.16]
+    # DeleteFileW's refusal read -13 (6.7.16's D95); a link to one is taken away. CHANGELOG [6.7.16] [6.8.7]
     # A NULL path is -14 (-EFAULT), as sys_unlink answers it: the route read it as a path it could
     # not widen, -1. CHANGELOG [6.7.20]
     # A file another cyrius descriptor holds open unlinks, as on Linux: every open shares delete
@@ -310,8 +309,12 @@ fn xsymlink(target, linkpath): i64 {
 # Returns the byte count written, or negative on error. NOT NUL-terminated — that
 # is readlink(2)'s contract and callers already expect it.
 #
-# AGNOS is 4-arg length-carrying; POSIX is 3-arg. Windows degrades to -1.
-# CHANGELOG [6.5.7]
+# AGNOS is 4-arg length-carrying; POSIX is 3-arg. Windows reads the reparse point of a symlink or a junction
+# (`_win_readlink`, lib/syscalls_windows.cyr) since 6.8.7: through 6.8.6 it answered -1 for every path, so a program
+# whose test for a link is `xreadlink(p, b, n) > 0` saw none there, and its recursive removal took what a link names.
+# ⚠ "No link" is -22 (or -2, nothing by that name) and no other answer: a link whose text cannot be read (an ACL, a
+# kind of link not known here) is negative too. lib/fs.cyr's `is_symlink` asks the one question.
+# CHANGELOG [6.5.7] [6.8.7]
 fn xreadlink(path, buf, bufsize): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
@@ -319,7 +322,7 @@ fn xreadlink(path, buf, bufsize): i64 {
     return sys_readlink(path, rn, buf, bufsize);
     #endif
     #ifdef CYRIUS_TARGET_WIN
-    return 0 - 1;   # no reroute wired
+    return _win_readlink(path, buf, bufsize);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     #ifndef CYRIUS_TARGET_WIN
@@ -1277,9 +1280,14 @@ fn _io_link_join(link, target, tn): i64 {
 
 # The path a REPLACE of `path` must write: `path` itself, or — when it is a symlink — the file
 # the chain finally names (40 hops, then -ELOOP (-40)). A negative errno or a NUL-terminated
-# path. Windows has no readlink route, so there it is always `path`. CHANGELOG [6.6.6]
+# path. On Windows it is always `path`: MoveFileExW replaces a link itself, and this walk takes a target that does not
+# begin with `/` for a relative one, which `C:/x` is not. CHANGELOG [6.6.6] [6.8.7]
 # A refused allocation is -ENOMEM (-12); all three were stored through unchecked. CHANGELOG [6.6.8]
 fn _io_replace_target(path): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return path;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     var cur = path;
     var lb = alloc(4097);
     if (lb == 0) { return 0 - 12; }
@@ -1300,6 +1308,7 @@ fn _io_replace_target(path): i64 {
         hops += 1;
     }
     return 0 - 40;
+    #endif
 }
 
 # Crash-safe write of `len` bytes from `buf` to `path`. Writes a unique sibling
@@ -1364,8 +1373,8 @@ fn file_replace_atomic(path, buf, len): i64 {
 # project, and a write there is code execution (core.fsmonitor, hooks, commondir). Anything else is refused:
 # -EXDEV (-18), with the link, the target it names and why in _io_contain_*, which
 # _io_contain_refusal prints. A chain past 40 hops is -ELOOP (-40); a refused alloc -ENOMEM.
-# Windows has no readlink route, so there the named path is always the answer (MoveFileExW
-# replaces a link at the destination; it does not write through it). CHANGELOG [6.6.20]
+# On Windows the named path is always the answer: MoveFileExW replaces a link at the
+# destination and does not write through it. CHANGELOG [6.6.20]
 var _io_contain_link = 0;     # the link whose target was refused (NUL-terminated), or 0
 var _io_contain_target = 0;   # the target bytes it names (NUL-terminated)
 var _io_contain_why = 0;      # 1 absolute · 2 climbs out with .. · 3 passes a directory link · 4 too long
@@ -1483,6 +1492,12 @@ fn _io_replace_target_in(root, rel): i64 {
     _io_contain_root = 0;
     _io_contain_req = 0;
     if (load8(rel) == 47) { return 0 - 22; }   # `rel` is RELATIVE to `root` (-EINVAL: a misuse)
+    #ifdef CYRIUS_TARGET_WIN
+    _io_contain_req = _io_under(root, rel, strlen(rel));   # the named path, as `_io_replace_target` answers there
+    if (_io_contain_req == 0) { return 0 - 12; }
+    return _io_contain_req;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     var lb = alloc(4097);
     if (lb == 0) { return 0 - 12; }
     var cur = rel;                     # the current name, relative to `root`
@@ -1561,6 +1576,7 @@ fn _io_replace_target_in(root, rel): i64 {
         hops += 1;
     }
     return 0 - 40;
+    #endif
 }
 
 # file_replace_atomic, following a link only inside `root` (_io_replace_target_in). 0, or a
@@ -1966,9 +1982,7 @@ include "lib/args_macos.cyr"
 
 var _env_blk = 0;      # cached environ bytes (0 = not loaded yet)
 var _env_len = 0 - 1;  # cached length; -1 = not loaded, 0 = loaded-but-empty/unavailable
-#ifdef CYRIUS_TARGET_CX
-var _env_resets = 0;   # cx: the heap's alloc_reset() count when the block was read
-#endif
+var _env_resets = 0;   # cx, agnos: the heap's alloc_reset() count when the block was read (`_io_keep_resets`)
 
 # `n` bytes a module keeps for the life of the process (the environment block; the files lib/pwd.cyr,
 # grp.cyr and shadow.cyr read): a private anonymous mapping, which alloc_reset() never rewinds; 0
@@ -2300,11 +2314,10 @@ fn _env_load_vec(envp): i64 {
 }
 
 fn _env_load(): i64 {
-    #ifdef CYRIUS_TARGET_CX
-    # A reset since the read zeroed the block and issues its memory again. CHANGELOG [6.7.19]
-    if (_env_len >= 0) { if (_env_resets != _cx_heap_resets) { _env_blk = 0; _env_len = 0 - 1; } }
-    _env_resets = _cx_heap_resets;
-    #endif
+    # On cx and agnos the block is heap: a reset since the read zeroed it, and its memory is issued again.
+    # CHANGELOG [6.7.19] [6.8.7]
+    if (_env_len >= 0) { if (_env_resets != _io_keep_resets()) { _env_blk = 0; _env_len = 0 - 1; } }
+    _env_resets = _io_keep_resets();
     if (_env_len >= 0) { return 0; }
     _env_len = 0;
     # A cx guest was the fourth member of the class below: compiled for x86_64 Linux, it took the
@@ -2362,6 +2375,14 @@ fn _env_load(): i64 {
     var lsp = _args_sp0;
     if (lsp != 0) { return _env_load_vec(lsp + 8 + (load64(lsp) + 1) * 8); }
     #endif
+    # agnos stages the environment behind argv on the entry stack, whose address the landing parks in r15
+    # (lib/args_agnos.cyr). The same block, for a program that lists the variables or hands them on; `getenv`
+    # finds one name on that stack without it. CHANGELOG [6.8.7]
+    #ifdef CYRIUS_TARGET_AGNOS
+    var ab = _agnos_argv_base();
+    if (ab == 0) { return 0; }
+    return _env_load_vec(ab + 8 + (load64(ab) + 1) * 8);
+    #endif
     # ⚠ 6.6.7: EVERY failure on the /proc path — the open, either allocation, a read error —
     # leaves the cache UNSET (`_env_len = -1`) so a later call retries. `_env_len = 0` is
     # stored at the top, so a bare `return 0` here CACHES an empty environment for the life of
@@ -2408,22 +2429,19 @@ fn _env_load(): i64 {
 }
 
 # The whole environment `getenv` reads, as one block of NUL-terminated `NAME=value` entries (read
-# once and cached: the entry-stack envp on Linux (6.7.21; /proc/self/environ where no landing ran)
-# and macOS, and on cx the block cxvm serves — its own environment, on every host, 6.7.20's D16).
+# once and cached: the entry-stack envp on Linux (6.7.21; /proc/self/environ where no landing ran),
+# macOS and agnos (6.8.7), and on cx the block cxvm serves — its own environment, on every host, 6.7.20's D16).
 # Answers the block's address and stores its length in bytes at `lenp` (when `lenp` is not 0);
-# answers 0, storing 0, when there is no block: an empty or unreadable environment, and on Windows
-# and agnos, where `getenv` asks the system one name at a time (on Windows a `/proc/self/environ`
-# read would open `\proc\self\environ` on the current drive, a path any local user can create). The
-# block is shared: read it, never write it. It is not on the alloc() heap, so alloc_reset() leaves
-# it whole (6.7.19; on cx, whose block is heap, a call after a reset reads the environment again and
-# answers the new block). A program forwarding its environment to a child builds the child's envp
+# answers 0, storing 0, when there is no block: an empty or unreadable environment, and on Windows,
+# where `getenv` asks the system one name at a time (a `/proc/self/environ` read would open
+# `\proc\self\environ` on the current drive, a path any local user can create). The block is shared:
+# read it, never write it. It is not on the alloc() heap, so alloc_reset() leaves it whole (6.7.19;
+# on cx and agnos, whose block is heap, a call after a reset reads the environment again and answers
+# the new block). A program forwarding its environment to a child builds the child's envp
 # from it rather than opening /proc itself, which macOS does not have. CHANGELOG [6.7.16] [6.7.21]
 fn env_block(lenp): i64 {
     if (lenp != 0) { store64(lenp, 0); }
     #ifdef CYRIUS_TARGET_WIN
-    return 0;
-    #endif
-    #ifdef CYRIUS_TARGET_AGNOS
     return 0;
     #endif
     _env_load();
@@ -2472,7 +2490,8 @@ fn _getenv_win(name): i64 {
 # not found (or if that copy could not be allocated — v6.6.8). A variable that is set and empty
 # answers "" (a pointer to a NUL), on Windows too since 6.7.19 (`_getenv_win`; it answered 0).
 # Reads the entry stack's envp on Linux (6.7.21; /proc/self/environ where no landing ran) and
-# macOS, once, as null-separated KEY=VALUE pairs: the block `env_block` answers. alloc_reset()
+# macOS, once, as null-separated KEY=VALUE pairs: the block `env_block` answers. On agnos it finds
+# the name on that stack itself, the environment `env_block` copies there. alloc_reset()
 # does not disturb it, so a call after a reset answers what a call before it did (only the copies
 # already handed out are the reset's). Windows has no such block: each call asks the system for
 # the one name (`_getenv_win`), so a variable this process set since is seen. A cx guest asks
