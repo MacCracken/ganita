@@ -1,4 +1,5 @@
-# crmath.bcyr — ns per call of every function of the correctly rounded tier (src/crmath_api.cyr).
+# crmath.bcyr — ns per call of every function of the correctly rounded tier (src/crmath_api.cyr), and of the steps with
+# two and three f64s below it (src/crmath_wide.cyr, 1.6.1).
 #
 # Each row times one public function over the same 1,024 seeded arguments (a fixed LCG, spread over the function's
 # typical range: the ranges of the filing's measurements where it has one), in windows of one pass each, after a
@@ -6,16 +7,21 @@
 # call is dead. These are the fast paths' costs on varied arguments: an argument the fast path cannot decide (about
 # one in 10^3 to 10^5 on these ranges; at fl(k·π/2) for sin and cos) costs its accurate path, 10 to 100 times more.
 #
-# Carries its own includes: the stdlib leaves and the three crmath files, nothing else of ganita's.
+# A row of the steps takes its numbers in parts from the same arguments, (x, x·2^-54, x·2^-108): two products a number
+# are in it. `a normal number` is the formula of docs/examples/08-a-formula-rounded-once.cyr.
+#
+# Carries its own includes: the stdlib leaves, the crmath files and exact_sum, nothing else of ganita's.
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
 include "lib/fmt.cyr"
 include "lib/vec.cyr"
 include "lib/bench.cyr"
+include "src/exact_sum.cyr"
 include "src/crmath_data.cyr"
 include "src/crmath.cyr"
 include "src/crmath_api.cyr"
+include "src/crmath_wide.cyr"
 
 var CRB_N = 1024;
 var CRB_WINDOWS = 60;
@@ -99,6 +105,75 @@ fn crb_call32(fid, x, y): i64 {
     return ganita_f32_log2_cr(x);
 }
 
+# A standard normal number from two draws of 32 bits.
+fn crb_normal(first, second): f64 {
+    var part: f64 = 0x3DF0000000000000;
+    var half: f64 = 0x3E00000000000000;
+    var pi: f64 = 0x400921FB54442D18;
+    var pi_rest: f64 = 0x3CA1A62633145C07;
+    var h, l = ganita_f64_ln_dd(f64_from(first) * part);
+    h = -2.0 * h;
+    l = -2.0 * l;
+    var long: f64 = f64_sqrt(h);
+    var p, q = ganita_f64_two_prod(long, long);
+    var long_rest: f64 = ((h - p) - q + l) / (2.0 * long);
+    var quarter = (second + 0x20000000) >> 30;
+    var turn: f64 = f64_from(second - (quarter << 30)) * half;
+    var x, y = ganita_f64_two_prod(turn, pi);
+    y = y + turn * pi_rest;
+    var c: f64 = 0.0;
+    var d: f64 = 0.0;
+    if ((quarter & 1) == 0) { c, d = ganita_f64_cos_dd(x, y); } else { c, d = ganita_f64_sin_dd(-x, -y); }
+    if ((quarter & 3) >= 2) {
+        c = -c;
+        d = -d;
+    }
+    var r, s = ganita_f64_two_prod(long, c);
+    return r + (s + (long * d + long_rest * c));
+}
+
+# The words of three f64s as one, so that no part of a result is dead.
+fn crb_fold(a: f64, b: f64, c: f64): i64 { return load64(&a) ^ load64(&b) ^ load64(&c); }
+
+# One call of a step with two or three f64s, fid from 200 on, at the bit patterns xb and yb.
+fn crb_callw(fid, xb, yb): i64 {
+    var x: f64 = xb;
+    var y: f64 = yb;
+    var h: f64 = 0.0;
+    var m: f64 = 0.0;
+    var l: f64 = 0.0;
+    if (fid == 200) { h, m = ganita_f64_two_prod(x, y); }
+    if (fid == 201) { h = ganita_f64_sum3_cr(x, y, x); }
+    if (fid > 201 && fid < 206) {
+        var u54: f64 = 0x3C90000000000000;
+        var x1: f64 = x * u54;
+        var x2: f64 = x1 * u54;
+        if (fid == 205) { h, m, l = ganita_td_sqrt(x, x1, x2); } else {
+            var y1: f64 = y * u54;
+            var y2: f64 = y1 * u54;
+            if (fid == 202) { h, m, l = ganita_td_add(x, x1, x2, y, y1, y2); }
+            if (fid == 203) { h, m, l = ganita_td_mul(x, x1, x2, y, y1, y2); }
+            if (fid == 204) { h, m, l = ganita_td_div(x, x1, x2, y, y1, y2); }
+        }
+    }
+    if (fid == 210) { h, m = ganita_f64_ln_dd(x); }
+    if (fid == 211) { h, m = ganita_f64_exp_dd(x, 0.0); }
+    if (fid == 212) { h, m = ganita_f64_sin_dd(x, 0.0); }
+    if (fid == 213) { h, m = ganita_f64_cos_dd(x, 0.0); }
+    if (fid == 220) { h, m, l = ganita_f64_ln_td(x); }
+    if (fid == 221) { h, m, l = ganita_f64_log2_td(x); }
+    if (fid == 222) { h, m, l = ganita_f64_exp_td(x, 0.0, 0.0); }
+    if (fid == 223) { h, m, l = ganita_f64_expm1_td(x); }
+    if (fid == 224) {
+        var o: f64[6];
+        ganita_f64_sincos_td(x, 0.0, 0.0, &o);
+        h = o[0];
+        m = o[3];
+    }
+    if (fid == 230) { h = crb_normal(xb & 0xFFFFFFFF | 1, yb & 0xFFFFFFFF); }
+    return crb_fold(h, m, l);
+}
+
 # One pass of function fid over the n argument pairs at xs and ys; folds every result into the sink.
 fn crb_pass(fid, xs, ys): i64 {
     var acc = 0;
@@ -106,7 +181,9 @@ fn crb_pass(fid, xs, ys): i64 {
     while (i < CRB_N) {
         var x = load64(xs + i * 8);
         var y = load64(ys + i * 8);
-        if (fid >= 100) {
+        if (fid >= 200) {
+            acc = acc ^ crb_callw(fid, x, y);
+        } elif (fid >= 100) {
             acc = acc ^ crb_call32(fid, x, y);
         } else {
             acc = acc ^ crb_call64(fid, x, y);
@@ -152,6 +229,25 @@ fn crb_row(fid, name, namef, lo: f64, hi: f64, lo2: f64, hi2: f64): i64 {
     return 0;
 }
 
+# Times step fid on arguments x in [lo, hi) and y in [lo2, hi2), one row.
+fn crb_wide(fid, name, lo: f64, hi: f64, lo2: f64, hi2: f64): i64 {
+    var xs = alloc(CRB_N * 8);
+    var ys = alloc(CRB_N * 8);
+    var spare = alloc(CRB_N * 8);
+    if (xs == 0 || ys == 0 || spare == 0) { return 0 - 1; }
+    crb_fill(xs, spare, lo, hi);
+    crb_fill(ys, spare, lo2, hi2);
+    var b = bench_new(name);
+    crb_pass(fid, xs, ys);
+    for (var w = 0; w < CRB_WINDOWS; w += 1) {
+        bench_batch_start(b);
+        crb_pass(fid, xs, ys);
+        bench_batch_stop(b, CRB_N);
+    }
+    bench_report(b);
+    return 0;
+}
+
 alloc_init();
 crb_row(0, "ganita_f64_exp_cr, x in [-20, 20)", "ganita_f32_exp_cr", -20.0, 20.0, 0.0, 1.0);
 crb_row(2, "ganita_f64_expm1_cr, x in [-1, 1)", "ganita_f32_expm1_cr", -1.0, 1.0, 0.0, 1.0);
@@ -170,6 +266,22 @@ crb_row(8, "ganita_f64_atan2_cr, y, x in [-10, 10)", "ganita_f32_atan2_cr", -10.
 crb_row(12, "ganita_f64_hypot_cr, x, y in [-10, 10)", "ganita_f32_hypot_cr", -10.0, 10.0, -10.0, 10.0);
 crb_row(5, "ganita_f64_pow_cr, x in [0.01, 100), y in [-10, 10)", "ganita_f32_pow_cr", 0.01, 100.0, -10.0, 10.0);
 crb_row(40, "ganita_f64_tanh_cr, x in [-5, 5)", "ganita_f32_tanh_cr", -5.0, 5.0, 0.0, 1.0);
+crb_wide(200, "ganita_f64_two_prod", -10.0, 10.0, -10.0, 10.0);
+crb_wide(201, "ganita_f64_sum3_cr", -10.0, 10.0, -10.0, 10.0);
+crb_wide(202, "ganita_td_add", 1.0, 2.0, 1.0, 2.0);
+crb_wide(203, "ganita_td_mul", 1.0, 2.0, 1.0, 2.0);
+crb_wide(204, "ganita_td_div", 1.0, 2.0, 1.0, 2.0);
+crb_wide(205, "ganita_td_sqrt", 1.0, 2.0, 1.0, 2.0);
+crb_wide(210, "ganita_f64_ln_dd, x in [0.01, 100)", 0.01, 100.0, 0.0, 1.0);
+crb_wide(211, "ganita_f64_exp_dd, x in [-20, 20)", -20.0, 20.0, 0.0, 1.0);
+crb_wide(212, "ganita_f64_sin_dd, x in [-10, 10)", -10.0, 10.0, 0.0, 1.0);
+crb_wide(213, "ganita_f64_cos_dd, x in [-10, 10)", -10.0, 10.0, 0.0, 1.0);
+crb_wide(220, "ganita_f64_ln_td, x in [0.01, 100)", 0.01, 100.0, 0.0, 1.0);
+crb_wide(221, "ganita_f64_log2_td, x in [0.01, 100)", 0.01, 100.0, 0.0, 1.0);
+crb_wide(222, "ganita_f64_exp_td, x in [-20, 20)", -20.0, 20.0, 0.0, 1.0);
+crb_wide(223, "ganita_f64_expm1_td, x in [-1, 1)", -1.0, 1.0, 0.0, 1.0);
+crb_wide(224, "ganita_f64_sincos_td, x in [-10, 10)", -10.0, 10.0, 0.0, 1.0);
+crb_wide(230, "a normal number, in two parts and rounded once", 1.0, 2.0, 1.0, 2.0);
 var crb_exit = 0;
 if (CRB_SINK == 1) { crb_exit = 1; }
 syscall(SYS_EXIT, crb_exit);

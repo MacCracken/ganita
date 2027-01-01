@@ -3,7 +3,8 @@
 # WHAT IT DRAWS. Each iteration runs one family of calls, round-robin: the LU family (lu, det, lu_solve, inv,
 # inv_into), Cholesky (cholesky, cholesky_solve), qr, least_squares, gaussian_elim, eigen_sym, the SVD family
 # (svd, rank, condition, pseudo_inv), the matrix carriers, fmod, the f64 functions and their correctly rounded
-# twins, the _cr tier on its own, the f32 tier, and the integer functions with the exact running sums. Every call gets
+# twins, the _cr tier on its own, the f32 tier, and the integer functions with the exact running sums and the steps
+# with two and three f64s. Every call gets
 # VALID-SHAPE arguments with adversarial VALUES: n cycles through 1..8, each matrix takes a binary exponent from the
 # moderate band, the top of the range (2^1000..2^1023), the bottom (2^-1074..2^-900) or anywhere, mixed with ±0,
 # subnormals, near-DBL_MAX and near-DBL_MIN outliers, small integers, NaN (quiet and signaling, any payload) and
@@ -28,7 +29,11 @@
 #     each one (exact: 53 >= 2·24 + 2); cbrt on perfect cubes; binomial and fibonacci exactly;
 #   - the exact running sums (1.6.0) against each other: the same numbers in sums of two widths read and compare
 #     alike, a binary64 sum lies within half a unit of what it reads as, and what is taken away leaves 0. Their
-#     numbers come from a stream of their own and are not in the digest.
+#     numbers come from a stream of their own and are not in the digest;
+#   - the steps with two and three f64s (1.6.1) against the correctly rounded twins: three parts rounded by
+#     ganita_f64_sum3_cr are the _cr function's bits, the first of two parts is at most one step from them, a sum of
+#     three is what a GanitaSum64 reads, and a second or third part that is any number at all does no harm. Their
+#     numbers, too, come from a stream of their own and are not in the digest.
 # A NaN result is checked as a NaN, never by its bits: the fresh-NaN and quieting conventions may change.
 #
 # TIGHTENED AT 1.3.1, as the 1.3.0 gaps closed: Q's entries are checked at every scale (qr lifts a matrix
@@ -69,6 +74,7 @@ include "src/exact_sum.cyr"
 include "src/crmath_data.cyr"
 include "src/crmath.cyr"
 include "src/crmath_api.cyr"
+include "src/crmath_wide.cyr"
 include "src/_compat.cyr"
 
 # Seeds and iterations per seed. The run asserts a floor on the checks made, so it cannot decay to a no-op.
@@ -2642,6 +2648,94 @@ fn t_e_fam_sums(n): i64 {
 }
 
 # ================================================================
+# The steps with two and three f64s (1.6.1)
+# ================================================================
+
+# An argument for them: any pattern, one beside an end of the exponential's range, or one of an ordinary size.
+fn t_e_wide_arg(): i64 {
+    var k = t_e_below(8);
+    if (k == 0) { return t_e_rnd(); }
+    if (k == 1) { return t_e_any(); }
+    if (k == 2) { return t_e_b(f64_add(0x40862E42FEFA39EF, f64_mul(t_e_unit(), 0x3FE0000000000000))); }
+    if (k == 3) { return t_e_b(f64_neg(f64_add(0x4086000000000000, f64_mul(t_e_unit(), 0x4046000000000000)))); }
+    return t_e_make(t_e_below(2), t_e_below(22) - 12, t_e_rnd());
+}
+
+# Three parts, rounded once, must be the function's correctly rounded value, or lie at most n steps from it.
+fn t_e_wide_one(h, m, l, want, n, what): i64 {
+    var r = t_e_b(ganita_f64_sum3_cr(h, m, l));
+    if (t_e_isnan(r) == 1 || t_e_isnan(want) == 1) { return t_e_ok(t_e_isnan(r) == t_e_isnan(want), what); }
+    return t_e_ok(t_e_ulps(r, want) <= n, what);
+}
+
+fn t_e_fam_wide(n): i64 {
+    var keep = E_RNG;
+    E_RNG = keep ^ 0x3C6EF372FE94F82B;
+    var s = t_e_sum(35);
+    for (var i = 0; i < n; i += 1) {
+        var x = t_e_wide_arg();
+        var y = t_e_wide_arg();
+        var z = t_e_wide_arg();
+        if (t_e_below(4) == 0) { y = x ^ 0x8000000000000000; }
+        if (t_e_below(4) == 0) { y = x - (54 << 52); }
+        ganita_sum64_clear(s);
+        var st = ganita_sum64_add(s, x) | ganita_sum64_add(s, y) | ganita_sum64_add(s, z);
+        var r = t_e_b(ganita_f64_sum3_cr(x, y, z));
+        if (st == 0) {
+            t_e_ok(r == t_e_b(ganita_sum64_f64(s)), "sum3_cr: not the sum");
+        } else {
+            var any = t_e_isnan(x) | t_e_isnan(y) | t_e_isnan(z);
+            t_e_ok(any == 0 || t_e_isnan(r) == 1, "sum3_cr: a NaN came back as a number");
+            t_e_ok(t_e_isfin(r) == 0, "sum3_cr: an infinity came back as a number");
+        }
+
+        var h, m, l = ganita_f64_ln_td(x);
+        t_e_wide_one(h, m, l, t_e_b(ganita_f64_ln_cr(x)), 0, "ln_td: not ln_cr");
+        h, m, l = ganita_f64_log2_td(x);
+        t_e_wide_one(h, m, l, t_e_b(ganita_f64_log2_cr(x)), 0, "log2_td: not log2_cr");
+        h, m, l = ganita_f64_expm1_td(x);
+        t_e_wide_one(h, m, l, t_e_b(ganita_f64_expm1_cr(x)), 0, "expm1_td: not expm1_cr");
+        # Below 2^-900 the parts of the exponential are rounded themselves: one step there.
+        h, m, l = ganita_f64_exp_td(x, 0, 0);
+        var e = t_e_b(ganita_f64_exp_cr(x));
+        var low = 0;
+        if (e < 0x07B0000000000000) { low = 1; }
+        t_e_wide_one(h, m, l, e, low, "exp_td: not exp_cr");
+        var o = t_e_sum(6);
+        t_e_ok(ganita_f64_sincos_td(x, 0, 0, o) == 0, "sincos_td: status");
+        t_e_after("sincos_td");
+        var sn, cs = ganita_f64_sincos_cr(x);
+        t_e_wide_one(load64(o), load64(o + 8), load64(o + 16), t_e_b(sn), 0, "sincos_td: not the sine");
+        t_e_wide_one(load64(o + 24), load64(o + 32), load64(o + 40), t_e_b(cs), 0, "sincos_td: not the cosine");
+
+        h, l = ganita_f64_ln_dd(x);
+        t_e_wide_one(h, 0, 0, t_e_b(ganita_f64_ln_cr(x)), 1, "ln_dd: more than a step from ln_cr");
+        h, l = ganita_f64_exp_dd(x, 0);
+        t_e_wide_one(h, 0, 0, e, 1, "exp_dd: more than a step from exp_cr");
+        h, l = ganita_f64_sin_dd(x, 0);
+        t_e_wide_one(h, 0, 0, t_e_b(sn), 1, "sin_dd: more than a step from sin_cr");
+        h, l = ganita_f64_cos_dd(x, 0);
+        t_e_wide_one(h, 0, 0, t_e_b(cs), 1, "cos_dd: more than a step from cos_cr");
+
+        # Any second and third part: the call comes back, and a NaN that matters is not lost.
+        h, l = ganita_f64_sin_dd(x, y);
+        m = ganita_f64_sum3_cr(h, l, 0);
+        t_e_ok(t_e_isnan(y) == 0 || t_e_isnan(t_e_b(m)) == 1, "sin_dd: a NaN as the second part is lost");
+        h, l = ganita_f64_cos_dd(x, y);
+        m = ganita_f64_sum3_cr(h, l, 0);
+        t_e_ok(t_e_isnan(y) == 0 || t_e_isnan(t_e_b(m)) == 1, "cos_dd: a NaN as the second part is lost");
+        h, l = ganita_f64_exp_dd(x, y);
+        h, m, l = ganita_f64_exp_td(x, y, z);
+        ganita_f64_sincos_td(x, y, z, o);
+        t_e_after("the wide functions at any parts");
+        t_e_ok((t_e_isnan(y) | t_e_isnan(z)) == 0 || t_e_isnan(t_e_b(ganita_f64_sum3_cr(load64(o), load64(o + 8),
+                load64(o + 16)))) == 1, "sincos_td: a NaN as a part is lost");
+    }
+    E_RNG = keep;
+    return 0;
+}
+
+# ================================================================
 # Driver
 # ================================================================
 
@@ -2668,6 +2762,7 @@ fn t_e_one(): i64 {
     if (f == 13) {
         t_e_fam_int(n);
         t_e_fam_sums(n);
+        t_e_fam_wide(n);
     }
     if (f == 14) { t_e_fam_lu(n); }
     return 0;
