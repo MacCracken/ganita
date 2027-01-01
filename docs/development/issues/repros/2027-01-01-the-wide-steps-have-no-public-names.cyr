@@ -1,0 +1,55 @@
+# Repro for 2027-01-01-the-wide-steps-have-no-public-names.md (joshua's port, phase 1.1).
+#
+# A standard normal number from two draws of 32 bits, √(-2 ln u) · cos 2πv (Box and Muller, 1958), made of ganita's
+# public functions: each of them is correctly rounded, and the result is still up to 2.5 ulp off, because every one of
+# them rounds. Each row has the f64 nearest to the exact value, from exact fractions and proven bounds.
+#
+# From the ganita root, against the release's bundle:
+#
+#   cyrius build docs/development/issues/repros/2027-01-01-the-wide-steps-have-no-public-names.cyr build/wide-steps
+#   ./build/wide-steps; echo "exit=$?"
+#
+# Exit 1 while a row is more than 1 ulp off; exit 0 once normal() can be written with public names so that none is.
+include "dist/ganita.cyr"
+
+# The normal number of two draws, by public names.
+fn normal(first, second): f64 {
+    var part: f64 = 0x3DF0000000000000;                    # 2^-32
+    var half: f64 = 0x3E00000000000000;                    # 2^-31
+    var pi: f64 = 0x400921FB54442D18;
+    var ln: f64 = ganita_f64_ln_cr(f64_from(first) * part);
+    var long: f64 = f64_sqrt(-2.0 * ln);
+    var quarter = (second + 0x20000000) >> 30;             # the nearest quarter of a turn; what is left is exact
+    var x: f64 = f64_from(second - (quarter << 30)) * half * pi;
+    var c: f64 = 0.0;
+    if ((quarter & 1) == 0) { c = ganita_f64_cos_cr(x); } else { c = -ganita_f64_sin_cr(x); }
+    if ((quarter & 3) >= 2) { c = -c; }
+    return long * c;
+}
+
+# Prints one row. Returns 1 when it is within 1 ulp.
+fn row(first, second, nearest): i64 {
+    var x: f64 = normal(first, second);
+    var off = load64(&x) - nearest;
+    if (off < 0) { off = 0 - off; }
+    fmt_hex0x(load64(&x));
+    sys_write(1, " for ", 5);
+    fmt_hex0x(nearest);
+    sys_write(1, ", ", 2);
+    fmt_int(off);
+    println(" off in the last digit");
+    return off <= 1;
+}
+
+# Runs the rows.
+fn main(): i64 {
+    alloc_init();
+    var right = row(3305234114, 3106388303, 0xBFBEFB6A99F70D27);
+    right = right + row(3116472233, 1277954833, 0xBFCE2C70A8684A94);
+    right = right + row(3185564027, 2748039862, 0xBFDF9417DD58A6F2);
+    right = right + row(4212414301, 863703364, 0x3FAE827E444E2A58);
+    return right != 4;
+}
+
+var r = main();
+sys_exit_group(r);
