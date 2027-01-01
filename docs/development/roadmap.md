@@ -35,7 +35,7 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
       and names the call.
 - [x] **Test coverage adequate for the surface area** (1.3.2) — `cyrius coverage` reports 100 %
       (192/192), and counted on word boundaries with every private helper included the repo is at
-      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0, 286/286 at 1.4.1, 343/343 at 1.6.0; CI's floor is 100). The
+      100 % too (277/277 at 1.3.2, 283/283 at 1.4.0, 286/286 at 1.4.1, 343/343 at 1.6.0, 370/370 at 1.6.1; CI's floor is 100). The
       last nine helpers reached only through their callers (the pow core's five pieces, three
       older linalg helpers and `_ganita_mat_new_raw`) have direct rows from 1.3.2. The vendored crmath kernels are reported,
       not counted: the tests reach them through the 34 public `_cr` names, and their evidence is
@@ -167,6 +167,11 @@ The point at which `ganita_*` becomes load-bearing and cannot change.
   - **The 6.7.x idioms** ✅: `: bool` on the private `_is_` predicates and on `ganita_mat_is_symmetric` with its
     alias, and if-expressions in the branches that only chose a value.
   - **G-7 — decided and announced**: `ganita_f64_tanh` returns `tanh_fast`'s bits from 1.7.0 (the 1.7.x line).
+- **1.6.1 — Public names for the steps with two and three f64s (2027-01-01).** Toolchain 6.8.6 → **6.8.8**. The one open
+  filing closed, joshua's, no roadmap item: `src/crmath_wide.cyr` has 21 names for the sums and products without error,
+  the arithmetic with three f64s and ln, log2, exp, expm1, sin and cos before they are rounded, each with a bound that
+  `scripts/oracle/wide_verify.py` holds it to ([ADR 0010](../adr/0010-the-steps-below-the-rounding-have-names.md)).
+  Public functions 170 → 191. No result changes.
 
 ## 1.4.x — Linear algebra: the range work finished
 
@@ -218,9 +223,9 @@ formats.
 release that makes it. G-6 follows in the line's later releases.
 
 - **G-20 — the workflows split by platform, and CI from release** (asked for 2026-12-29, for 1.7.0). Today
-  `ci.yml` is one job of 29 steps in a row on x86_64 Linux, so the first failure hides the rest;
+  `ci.yml` is one job of 31 steps in a row on x86_64 Linux, so the first failure hides the rest;
   `aarch64.yml` runs the suites under qemu once a week and gates nothing; riscv64, macOS and Windows are
-  run by hand, and 1.6.0 went without any of their hardware; and `release.yml` runs all of `ci.yml` before
+  run by hand, and 1.6.0 and 1.6.1 went without any of their hardware; and `release.yml` runs all of `ci.yml` before
   it looks at whether the tag matches `VERSION`.
   - **Platforms**, one job each, in a workflow of their own that `ci.yml` and `release.yml` can both call (a release
     runs each platform once): the three suites and the fuzz harness on x86_64 Linux, aarch64 Linux, riscv64 Linux (qemu), macOS arm64, macOS
@@ -229,7 +234,7 @@ release that makes it. G-6 follows in the line's later releases.
     need not learn five more. cyrius and sandhi use `ubuntu-26.04-arm`, `macos-26` and `windows-latest` or
     `windows-2025`; cyrius's macOS x86_64 is a self-hosted machine. `aarch64.yml` goes.
   - **`ci.yml`**, jobs that run at once and fail apart: the static checks (pin, version, `lib/`, format, lint, vet);
-    the suites plain, poisoned and bounds-checked; fuzz and bench; coverage; `dist/` and its consumers;
+    the suites plain, optimized, poisoned and bounds-checked; fuzz and bench; coverage; `dist/` and its consumers;
     examples and repros; the oracles and generated files. One last job that needs them all keeps a single
     name for branch protection to require.
   - **`release.yml`**: the tag, `VERSION`, CHANGELOG and bundle header first, then the gate and every platform,
@@ -274,10 +279,13 @@ release is additive.
 
 ## Gated, unscheduled
 
+- **Other functions in two or three parts.** tan, asin, acos, atan, atan2, log1p, log10 and tanh have the same kind of
+  kernel before their rounding as the ones that 1.6.1 gave names to. Each is a few lines in `src/crmath_wide.cyr`, a
+  bound, and a family in `wide_verify.py`, when somebody asks.
 - **Special functions** — in scope, arriving when a second consumer needs them (*Scope decisions*
   below). They would take a 1.N.x line of their own, after 1.7.x's correctly rounded primitives.
 - **G-5 — `_f64_rem_pio2` is a stdlib-private dependency**
-  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.6 pin, and
+  ([ADR 0003](../adr/0003-tan-uses-stdlib-rem-pio2.md)). Still a plain `fn` at the 6.8.8 pin, and
   cyrius's roadmap (*Constraints on any fold release*) names it among the internals it must not make
   `private`. If cyrius ever restricts it, ganita needs a public reducer from cyrius or its own copy. Its large-argument path also reads stdlib's writable
   `F64_*` constants (*Upstream*).
@@ -286,7 +294,7 @@ release is additive.
 ## Upstream
 
 Fixes that belong to other repos, tracked here. The filing drafts are in the 1.3.1 audit report
-(appendix). Re-checked on cyrius 6.8.6 at 1.6.0: the typed f32 → f64 boundary and the re-fold are
+(appendix). Re-checked on cyrius 6.8.8 at 1.6.1: the typed f32 → f64 boundary and the re-fold are
 done, and the constants are part of an open cyrius issue. impetus's two were not filed at 1.5.2, and
 were not looked at again.
 
@@ -308,10 +316,11 @@ were not looked at again.
   and, on aarch64, the exp, ln, log2, exp2 and atan polyfills. A consumer that writes one still
   moves ganita's results there, although math_advanced's own reads are private consts from 1.3.1.
   The fix is stdlib's: make them `const`, or have its kernels read private copies. Still `var`s at
-  6.8.6 (at 6.8.3 F64_HALF = 0.25 moved `f64_cos(0.5)` itself). cyrius has the open issue
+  6.8.8 (at 6.8.3 F64_HALF = 0.25 moved `f64_cos(0.5)` itself). cyrius has the open issue
   `2026-10-08-lib-public-constants-const-migration`, placed in its roadmap.
 - ~~**cyrius — re-fold ganita.**~~ **Done**: cyrius 6.7.19 to 6.7.21 carry 1.5.0, 6.7.22 to 6.8.0
-  carry 1.5.1, 6.8.1 to 6.8.3 carry 1.5.2 and 6.8.4 to 6.8.6 carry 1.5.3, `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
+  carry 1.5.1, 6.8.1 to 6.8.3 carry 1.5.2, 6.8.4 to 6.8.6 carry 1.5.3 and 6.8.7 and 6.8.8 carry 1.6.0,
+  `dist/ganita.cyr` byte for byte. A fold still trails the newest release: a consumer
   that needs one its toolchain does not carry yet vendors `dist/ganita.cyr` and leaves `ganita` out
   of `[deps].stdlib` (README, *Consuming*).
 
@@ -338,11 +347,18 @@ Deliberately not in ganita, so that nobody adds them by accident:
   needs them can build on ganita rather than ganita depending on them.
 - **Complete pivoting.** Partial pivoting only — the O(n³) column search per step
   buys nothing for the use cases in the ecosystem.
-- **Arbitrary precision.** f64 and f32, nothing else.
+- **Arbitrary precision.** f64 and f32, nothing else. The steps with two and three f64s (1.6.1) are steps of a formula
+  that is rounded to one f64, with a fixed number of parts, not a number type.
 
 ---
 
-## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0; at 1.5.3: → 6.8.3; at 1.6.0: → 6.8.6)
+## Pin history — moving the cyrius pin (done at 1.2.7: 6.6.4 → 6.6.7; at 1.2.8: → 6.6.9; at 1.2.9: → 6.6.10; at 1.2.10: → 6.6.11; at 1.2.11: → 6.6.12; at 1.2.12: → 6.6.15; at 1.2.14: → 6.6.18; at 1.2.15: → 6.7.5; at 1.3.0: → 6.7.18; at 1.5.1: → 6.7.21; at 1.5.2: → 6.8.0; at 1.5.3: → 6.8.3; at 1.6.0: → 6.8.6; at 1.6.1: → 6.8.8)
+
+**1.6.1 moved it to `cyrius = "6.8.8"`** by the same sequence, before any other change: the pin, then
+`cyrius lib sync --full --relock` (129 files, byte-identical to the 6.8.8 snapshot: 43 changed against 6.8.6, none new) and
+`cyrius deps --verify`. 1.6.0's own source was green on it as it stood, plain and as an optimized build, with the same
+fuzz digest and no new warning. ganita has no `?`, no `Str` and no `CYRIUS_IR`, which 6.8.8 changes. `_f64_rem_pio2` is
+still a plain `fn` (G-5).
 
 **1.6.0 moved it to `cyrius = "6.8.6"`** by the same sequence, before any other change: the pin, then
 `cyrius lib sync --full --relock` (129 files, byte-identical to the 6.8.6 snapshot, whose `lib/` and

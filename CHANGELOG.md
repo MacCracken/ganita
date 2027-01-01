@@ -4,6 +4,86 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.6.1] — 2027-01-01 — public names for the steps with two and three f64s; cyrius 6.8.8
+
+One filing closed, joshua's request for public names for what the correctly rounded tier works with inside. A formula
+made of several functions can now be rounded once, at its end. Nothing that 1.6.0 had changes: no result, no name.
+- **Assertions:** **11,428** (was 11,002): 426 in the new `tests/crmath_wide.tcyr`, 2,508 in `tests/ganita.tcyr`, 8,493
+  in `tests/crmath.tcyr` and 1 raw-include. Green on x86_64 (plain, optimized, poison and bounds-checked), and on
+  aarch64 and riscv64 (qemu). The suites build for Windows and agnos. Not run on hardware other than x86_64 Linux, nor
+  on Windows or macOS.
+- **Public functions:** 170 → **191**, all 21 in the new module, plus the 55 aliases (`cyrius coverage` 246/246).
+  Word-boundary coverage **370/370**.
+- **Bits:** none change. The fuzz digest is 1.6.0's on x86_64, aarch64 and riscv64.
+- **Toolchain:** pin **6.8.6 → 6.8.8**, the latest release. No library change was needed for it.
+
+### Added
+
+- **21 names for the steps with two and three f64s** (`src/crmath_wide.cyr`,
+  [ADR 0010](docs/adr/0010-the-steps-below-the-rounding-have-names.md)). Each has an error bound and its special values
+  in its comment, and gives the same bits on every target.
+  - *Without error:* `ganita_f64_two_sum`, `ganita_f64_fast_two_sum` and `ganita_f64_two_prod` give a sum or a product
+    and what its rounding lost. `ganita_f64_sum3_cr` is the f64 nearest to a + b + c, for every a, b and c.
+    `ganita_f64_sum2_odd` rounds a sum so that it can be rounded again.
+  - *Arithmetic with three f64s:* `ganita_td_norm`, `_add`, `_add_f64`, `_mul`, `_mul_f64`, `_div` and `_sqrt`, within
+    2^-150 to 2^-157.
+  - *Functions before they are rounded:* `ganita_f64_ln_dd`, `_exp_dd`, `_sin_dd` and `_cos_dd` in two parts, within
+    2^-66 to 2^-69, and `ganita_f64_ln_td`, `_log2_td`, `_exp_td`, `_expm1_td` and `_sincos_td` in three, within
+    2^-135. exp, sin and cos take their argument in parts too.
+  - A standard normal number, √(−2 ln u) · cos 2πv, made of `_cr` functions is up to 3 ulp off. Made of these it was
+    the nearest f64 in 1,000,000 of 1,000,000 draws, with a sixth more instructions and in about the same time.
+  - They are names over the vendored kernels, with guards where a kernel answers wrongly in silence outside its own
+    callers' arguments (the logarithm of 0 was a number, expm1 was wrong below −708.4, a wrong second part of an angle
+    read past a table). The archived filing has a table of which private name each one replaces. The private names
+    stay.
+  - ⚠ What is promised is the bound, not the bits of a later release. `ganita_f64_sum3_cr` is correctly rounded, and
+    its bits never move.
+- **`scripts/oracle/wide_verify.py`** reads the bounds from the comments and holds every function to them, over its
+  whole range, against whole numbers of any length and MPFR: 1,000,000 calls a target on x86_64, plain and optimized,
+  aarch64 and riscv64 (qemu), none wrong, the same bits on each. The suite has the edges: each special value, each
+  guard, and what the kernels do without it. 440 single-change mutants of the module, 420 of which compile: the two
+  catch 368. Of the other 52, 51 keep every promise, and one makes an array on the stack a word too short, which
+  nothing here sees.
+- **The fuzz harness** compares the new functions with their correctly rounded twins on any pattern of bits, and gives
+  them second and third parts that are none. 48 seeds: 13,992,254 calls, 59,687,236 checks, no failure, the same plain,
+  optimized and with redzones. Bench rows in `tests/crmath.bcyr`. Example 08 is the normal number, line by line.
+
+### Changed
+
+- **cyrius 6.8.6 → 6.8.8.** `lib/` is the 129-file 6.8.8 snapshot (43 files changed) and `cyrius.lock` is re-locked.
+  1.6.0's own source passed every suite on it. None of what 6.8.8 refuses or answers differently meets ganita. The
+  bundle still compiles without a warning from cyrius 6.7.8 on, with the same results.
+- **ganita in an optimized build.** `cyrius build --release`, new in cyrius 6.8.8, is your program's own switch: it
+  writes ganita's functions a second time with the rest of the program, their values in registers. The results are the
+  same, bit for bit. It does so on x86_64 Linux, Intel macOS and agnos; elsewhere the switch gives the plain build. On
+  x86_64 Linux, one core, per call, the smallest of five runs in turns:
+
+  | | 1.6.0, cyrius 6.8.6 | 1.6.1, cyrius 6.8.8 | 1.6.1, `--release` |
+  |---|---:|---:|---:|
+  | `mat_mul_into`, 60×60 | 7,519,000 instr · 589 µs | 5,515,000 · 582 µs | 2,435,000 · 172 µs |
+  | `mat_lu`, 40×40 | 864,700 · 34.5 µs | 548,600 · 25.0 µs | 254,200 · 9.4 µs |
+  | `mat_svd_into`, 20×20 | 8,023,000 · 404 µs | 5,330,000 · 328 µs | 2,920,000 · 222 µs |
+  | `mat_inv_into`, 3×3 | 4,222 · 221 ns | 2,665 · 178 ns | 1,401 · 141 ns |
+  | `f64_pow` | 966 · 120 ns | 847 · 105 ns | 566 · 67 ns |
+  | `f64_tanh` | 466 · 61 ns | 426 · 48 ns | 290 · 36 ns |
+  | `f64_exp_cr` | 313 · 17.3 ns | 268 · 14.8 ns | 222 · 12.0 ns |
+  | `f64_sin_cr` | 559 · 36 ns | 484 · 34 ns | 393 · 27 ns |
+  | `sum64`, one add and one comparison | 1,056 · 53 ns | 699 · 35 ns | 435 · 26 ns |
+  | `f32_hypot` | 155 · 6.9 ns | 132 · 5.8 ns | 81 · 4.3 ns |
+  | all of `tests/ganita.bcyr` | 43.19 G | 31.16 G | 19.22 G |
+  | all of `tests/crmath.bcyr` of 1.6.0 | 1.499 G | 1.308 G | 1.039 G |
+
+  The instructions are exact; other work ran on the machine, so a time can be a few percent high. Each row has the loop
+  around the call in it.
+- **The vendoring script's roots are every name that ganita's own files read**, constants too, and `--check` holds the
+  list to that. Before, a new tag of a sibling could have dropped one. Nothing that the script writes changes
+  ([ADR 0006](docs/adr/0006-correctly-rounded-tier-is-opt-in.md)'s 1.6.1 amendment).
+
+### CI
+
+- Two new steps: the suites and the fuzz harness in the optimized build, and `wide_verify.py` with 200,000 calls, plain
+  and optimized.
+
 ## [1.6.0] — 2026-12-29 — exact running sums; a typed f32 tanh_fast; hypot_cr at a signalling NaN; cyrius 6.8.6
 
 One filing closed, kiran's request for running sums that lose nothing, and the 1.6.x line of the roadmap done.

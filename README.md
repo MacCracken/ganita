@@ -13,8 +13,9 @@ Written in [Cyrius](https://github.com/MacCracken/cyrius).
 
 ## Status
 
-**1.6.0** — toolchain 6.8.6. 1.6.0 adds sums that lose nothing, however long they run. 1.3.1 repaired a deep audit's 84 findings (a few only in
-part, the remainder documented): linalg's out-param, range and rank contracts; `pow` for large y
+**1.6.1** — toolchain 6.8.8. 1.6.1 gives names to the steps that carry a number in two or three f64s, so
+that a formula is rounded once. 1.6.0 added sums that lose nothing, however long they run. 1.3.1 repaired a deep
+audit's 84 findings (a few only in part, the remainder documented): linalg's out-param, range and rank contracts; `pow` for large y
 with x near 1; an f32 twin of every `ganita_f64_*` transcendental and a correctly rounded
 `ganita_f32_hypot`; a correctly rounded `atan`; a
 [thread-safety contract](SECURITY.md#thread-safety); and a real fuzz harness, which CI runs in
@@ -24,6 +25,7 @@ Recent releases in brief:
 
 | | |
 |---|---|
+| **1.6.1** | 21 public names for the steps below the correctly rounded tier: sums and products without error, arithmetic with three f64s, and ln, log2, exp, expm1, sin and cos in two or three parts, each with its error bound ([ADR 0010](docs/adr/0010-the-steps-below-the-rounding-have-names.md)); no result changes; toolchain 6.8.8 |
 | **1.6.0** | exact running sums: `GanitaSum32`, `GanitaSumProducts` and `GanitaSum64` add, take away and compare without any error and round once where they are read ([ADR 0009](docs/adr/0009-exact-sums-are-fixed-width-integers.md)); `hypot_cr` of an infinity and a signalling NaN is a quiet NaN (was +∞); `ganita_f32_tanh_fast` takes a typed `f32`; `ganita_mat_is_symmetric` is a `bool`; **announced: `ganita_f64_tanh` returns `ganita_f64_tanh_fast`'s bits from 1.7.0**; toolchain 6.8.6 |
 | **1.5.3** | `ganita_mat_print` returns the negative errno of the first write that failed, and writes nothing after it (it returned 0 for text that was lost); toolchain 6.8.3 |
 | **1.5.2** | `lu_solve`, `cholesky_solve`, `inv`, `gaussian_elim` and `least_squares` no longer lose a term, or a whole row, where some component of the solution passes DBL_MAX: 1.4.1's watched substitution could return a finite wrong component with a success status; toolchain 6.8.0 |
@@ -63,6 +65,7 @@ Recent releases in brief:
 | `crmath_api` | `ganita_f64_*_cr`, `ganita_f32_*_cr`, `ganita_f64_tanh_fast` / `ganita_f32_tanh_fast` | the correctly rounded tier: exp / expm1 / ln / log1p / log2 / log10 / sin / cos / sincos / tan / acos / asin / atan / atan2 / hypot / pow / tanh, RN of the exact value, the same bits on every target; and the opt-in fast tanh built on its exp |
 | `math_f32` | `ganita_f32_*` | single-precision scalar tier: native arithmetic (add/sub/mul/div), comparators (lt/le/gt/ge), shape (abs/neg/sign/min/max/clamp/floor/ceil/trunc/round/lerp), sqrt, fmod, and transcendentals (exp/exp2/ln/log2/sin/cos/tan/asin/acos/atan/atan2/sinh/cosh/tanh/asinh/acosh/atanh/pow/hypot/cbrt), a twin of every `ganita_f64_*` one: most widen onto the f64 function and narrow, while hypot and cbrt are correctly rounded by binary32 methods of their own |
 | `exact_sum` | `ganita_sum32_*`, `ganita_sum_products_*`, `ganita_sum64_*` | exact running sums of binary32 values, of products of two of them and of binary64 values: clear / add / sub / cmp, and a read rounded once to f32 or f64; fixed-size structs, no allocation |
+| `crmath_wide` | `ganita_f64_two_sum`, `_two_prod`, `_sum3_cr`, …; `ganita_td_*`; `ganita_f64_*_dd`, `ganita_f64_*_td` | what a formula needs to be rounded once: sums and products with what their rounding lost, norm / add / mul / div / sqrt on three f64s, and ln / log2 / exp / expm1 / sin / cos in two parts (within 2^-66) or three (2^-135) |
 
 ### Back-compat aliases
 
@@ -117,8 +120,8 @@ include "vendor/ganita.cyr"     # this release's dist/ganita.cyr, copied into yo
 ```
 
 cyrius also folds the bundle into its stdlib as `lib/ganita.cyr`, but a fold trails the
-release: cyrius 6.8.4 to 6.8.6, the toolchain ganita 1.6.0 pins, carry **ganita 1.5.3** (no exact sums),
-6.8.1 to 6.8.3 carry 1.5.2, 6.7.22 to 6.8.0 carry 1.5.1, 6.7.19 to 6.7.21 carry 1.5.0, and 6.7.18 carries 1.2.15, which has none of 1.3.0's additions
+release: cyrius 6.8.7 and 6.8.8, the toolchain ganita 1.6.1 pins, carry **ganita 1.6.0** (no steps with two and
+three f64s), 6.8.4 to 6.8.6 carry 1.5.3 (no exact sums), 6.8.1 to 6.8.3 carry 1.5.2, 6.7.22 to 6.8.0 carry 1.5.1, 6.7.19 to 6.7.21 carry 1.5.0, and 6.7.18 carries 1.2.15, which has none of 1.3.0's additions
 (the `_cr` tier, `fmod`, `tanh_fast`, `inv_into`) and nothing later. `include "lib/ganita.cyr"` gets whatever your
 toolchain folded, and the file's second line says which (`# Version: …`). To use a newer
 ganita than that, vendor the bundle as above, include it instead of `lib/ganita.cyr`, and
@@ -131,7 +134,7 @@ duplicates only warned, and the last definition won.)
 The bundle needs **cyrius 6.7.8 or later** (from 1.3.0): its correctly rounded kernels index typed
 `f64` arrays, which 6.7.7 and earlier reject. A consumer that vendors it and builds with
 `--no-deps` against its toolchain's own `lib/` compiles with no warnings and runs on every
-cyrius from 6.7.8 to 6.8.6, and fails to compile on 6.7.7. Stdlib `math` must be in scope
+cyrius from 6.7.8 to 6.8.8, and fails to compile on 6.7.7. Stdlib `math` must be in scope
 on every target. It holds the software polyfills every target lowers `f64_sin` / `f64_cos`
 to (behind `ganita_f32_sin` and `ganita_f32_cos`), and aarch64 also `f64_exp`, `f64_ln`,
 `f64_exp2`, `f64_log2` and `f64_atan` (x86_64 uses x87 instructions for those five); and
@@ -140,12 +143,17 @@ to (behind `ganita_f32_sin` and `ganita_f32_cos`), and aarch64 also `f64_exp`, `
 [ADR 0003](docs/adr/0003-tan-uses-stdlib-rem-pio2.md)). From 1.3.1 ganita reads none of
 stdlib's `F64_*` constants itself; it keeps private `const` copies.
 
+An optimized build of ganita is your program's own switch: `cyrius build --release` (or `CYRIUS_RELEASE=1`, or
+`release = true` under `[build]`), from cyrius 6.8.8 on, writes ganita's functions a second time with the rest of your
+program: the same results in half to four fifths of the plain build's instructions, on x86_64 Linux, Intel macOS and
+agnos (elsewhere the switch gives the plain build).
+
 ## Examples
 
 Runnable programs in [`docs/examples/`](docs/examples/): matrix basics, the three routes to
 a square solve, least-squares fitting, the decompositions, the f32 bit-pattern contract,
-the correctly rounded tier with the allocation-free solves, and running sums that lose
-nothing. Each checks the results it
+the correctly rounded tier with the allocation-free solves, running sums that lose
+nothing, and a formula that is rounded once. Each checks the results it
 prints and exits non-zero on a wrong one, and CI builds and runs every one, so an example
 that stops being true fails the gate.
 

@@ -31,7 +31,8 @@ done
 cyrius lint src/*.cyr         # always exits 0; gate on its counts: 0 warnings, 0 untracked deferrals
 cyrius vet src/main.cyr       # "N deps, 0 untrusted, 0 missing"
 cyrius build src/main.cyr build/ganita && ./build/ganita   # zero warnings; exits 42
-cyrius test                   # zero warnings, here and in the next three
+cyrius test                   # zero warnings, here and in the next four
+CYRIUS_RELEASE=1 cyrius test && CYRIUS_RELEASE=1 cyrius fuzz   # the same rows in the optimized build
 cyrius test -D CYRIUS_POISON  # every alloc() redzoned: a write past a block exits 86
 cyrius test --bounds          # a[i] subscripts bounds-checked (not raw load64/store64)
 cyrius fuzz --poison          # the seeded harness, redzones swept after every call
@@ -42,6 +43,7 @@ cyrius distlib --all --check && cyrius distlib --all && git diff --exit-code -- 
 ./scripts/consumer-check.sh /tmp/consumer-check
 cyrius build --no-deps tests/ganita_raw_include.tcyr /tmp/raw && /tmp/raw   # zero warnings
 cyrius build --no-deps tests/crmath.tcyr /tmp/crmath && /tmp/crmath > /dev/null   # zero warnings
+cyrius build --no-deps tests/crmath_wide.tcyr /tmp/wide && /tmp/wide > /dev/null   # zero warnings
 for f in docs/examples/*.cyr; do  # each builds with zero warnings and exits 0
     cyrius build --no-deps "$f" /tmp/example && /tmp/example > /dev/null || echo "FAIL $f"
 done
@@ -54,6 +56,9 @@ python3 -I -B scripts/oracle/gen_crmath_tests.py . --check   # tests/crmath.tcyr
 # src/crmath*.cyr against their sha256 record, and with the sibling repos checked out
 # beside this one, against what their tags give
 python3 -I -B scripts/vendor_crmath.py . --check
+# the steps with two and three f64s: the suite's reference rows, and every bound in src/crmath_wide.cyr's comments
+python3 -I -B scripts/oracle/wide_verify.py --rows --check
+python3 -I -B scripts/oracle/wide_verify.py --calls 200000 --targets elf,release
 cyrius audit                  # must exit 0
 ```
 
@@ -79,7 +84,8 @@ folds into its stdlib as `lib/ganita.cyr` (the sandhi pattern). Regenerate it wi
 - **Do not hand-edit the generated files.** `src/crmath.cyr` and `src/crmath_data.cyr` come
   from `scripts/vendor_crmath.py` (sibling code at its git tags), and `tests/crmath.tcyr`
   from `scripts/oracle/gen_crmath_tests.py` (MPFR). Change the generator and regenerate;
-  each file's header gives the command.
+  each file's header gives the command. The rows of `tests/crmath_wide.tcyr` between its two
+  marks are `scripts/oracle/wide_verify.py --rows`'s.
 - **New public functions need a doc comment on the line immediately above `fn`.** A
   section banner documents only the first function beneath it; `cyrius audit` counts the
   rest as undocumented, and it audits `tests/` as well as `src/`.
