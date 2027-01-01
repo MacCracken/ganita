@@ -17,10 +17,11 @@ defaults:
 
 jobs:
   # Every gate in CI runs before anything is published — the verified toolchain
-  # install, build, smoke, tests (plain, poison and bounds-checked), the poison-
-  # mode fuzz harness, bench, lint, format, both coverage floors, lib/-vs-pin,
-  # the four distribution checks, the examples and the archived repros, the
-  # generated-file checks and `cyrius audit`.
+  # install, build, smoke, tests (plain, optimized, poison and bounds-checked),
+  # the fuzz harness (optimized and in poison mode), bench, lint, format, both
+  # coverage floors, lib/-vs-pin, the four distribution checks, the examples and
+  # the archived repros, the generated-file checks, the oracles of the exact sums
+  # and of the steps with two and three f64s, and `cyrius audit`.
   ci:
     name: CI Gate
     uses: ./.github/workflows/ci.yml

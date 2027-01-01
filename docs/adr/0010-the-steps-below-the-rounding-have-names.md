@@ -53,7 +53,8 @@ say nothing: `_gcr_ln_core` gives a number for the logarithm of 0, `_gcr_expm1_t
 
 - **Positive.** A formula of logarithms, roots, exponentials and angles can be the nearest f64 with public names
   alone: of 1,000,000 normal numbers every one is. In two parts it takes a sixth more instructions than the same
-  formula made of `_cr` functions, and about the same time. Three parts take 50 to 80 times as long as two.
+  formula made of `_cr` functions, and about the same time. Three parts take about 50 to 80 times as long as two for a
+  logarithm or an exponential, and 20 to 30 times for the sine and the cosine, which come from one call.
 - **Positive.** The private names stay for now, so the three libraries move when they like.
 - **Negative.** A caller has to know what a number in parts is. The module's head says it, and example 08 shows it.
 - **Negative.** A sibling's new tag now has a public promise to keep: `wide_verify.py` has to pass on it
