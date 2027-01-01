@@ -40,6 +40,7 @@ cyrius bench
 cyrius coverage --min 100     # the floors of ci.yml's two coverage steps,
 ./scripts/coverage-honest.sh 100  # which only ever ratchet up
 cyrius distlib --all --check && cyrius distlib --all && git diff --exit-code -- dist/
+python3 -I -B scripts/notice_check.py   # Sun's notices, in src/ and dist/ as in LICENSE-THIRD-PARTY
 ./scripts/consumer-check.sh /tmp/consumer-check
 cyrius build --no-deps tests/ganita_raw_include.tcyr /tmp/raw && /tmp/raw   # zero warnings
 cyrius build --no-deps tests/crmath.tcyr /tmp/crmath && /tmp/crmath > /dev/null   # zero warnings

@@ -302,6 +302,11 @@ jobs:
           fi
           echo "committed dist/ is byte-identical to a fresh regeneration"
 
+      # Sun's notices (1.6.2), word for word as in LICENSE-THIRD-PARTY, above the functions ported from fdlibm. The
+      # bundle has them too, since distlib keeps comments, and with it whoever folds or vendors dist/ganita.cyr.
+      - name: Third-party notices stand in src/ and in dist/
+        run: python3 -I -B scripts/notice_check.py
+
       # The other half of the contract: --check proves the bundle comes from
       # src/, this proves a downstream repo can actually consume it from the
       # leaves its .deps sidecar declares. See the script header for why it
